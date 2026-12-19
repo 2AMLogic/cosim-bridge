@@ -1,0 +1,59 @@
+# cargo-deny licence policy for the cosim-bridge workspace, validated against
+# cargo-deny 0.22.3 (the release CI pins). The gate
+# (scripts/licence-gate.sh, run by CI) executes:
+#
+#     cargo deny check licenses -D parse-error
+#
+# Permissive licences only. Under `version = 2` every licence a crate in the
+# dependency graph declares must be on `allow` or covered by an `exceptions`
+# entry; anything else fails the check, including a crate that declares no
+# licence at all. Strong and weak copyleft licences (the GPL, LGPL, AGPL, MPL,
+# EPL, CDDL and EUPL families) are therefore rejected without being listed.
+# An expression is satisfied when one branch of it is, so a dual-licensed crate
+# such as `MIT OR GPL-3.0-only` passes on its permissive branch, the reading
+# used for the common `MIT OR Apache-2.0`. `-D parse-error` fails a crate whose
+# licence expression cannot be parsed rather than skipping it.
+#
+# Adding a licence is a policy change: keep it permissive, keep `exceptions`
+# empty unless one crate needs a documented exception, and keep the rejected
+# cases in scripts/licence-gate-selftest.sh in step.
+
+[graph]
+# Optional dependencies behind a feature flag are part of the graph.
+all-features = true
+
+[licenses]
+version = 2
+
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Unlicense",
+    "Zlib",
+]
+
+exceptions = []
+
+# Build and dev dependencies carry the same licence obligation as normal ones.
+include-build = true
+include-dev = true
+
+# A crate declaring only `license-file` is matched against known licence texts.
+confidence-threshold = 0.8
+
+# Allow-list entries no crate currently uses are expected, not worth a warning.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Workspace members are held to the same allowlist as third-party crates.
+ignore = false

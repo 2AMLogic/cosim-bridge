@@ -1,0 +1,12 @@
+[package]
+name = "cosim-bridge"
+description = "Clean-room MIT Rust mixed-signal event/analog boundary scheduler and connect-module engine. Placeholder release: no functionality yet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["mixed-signal", "cosimulation", "spice", "verilog", "eda"]
+categories = ["science", "simulation"]

@@ -184,6 +184,12 @@ put CONTRIBUTING.md "GPL and LGPL sources are read only through the spec route."
 commit "edit policy prose"
 expect "policy prose may change with code" 0 - --base main
 
+new_repo docs-prose-notice
+add_code_change
+put docs/notes.md "Reference tools are GPL-3.0 and AGPL licensed; see the GNU General Public License."
+commit "name copyleft licences in docs prose"
+expect "copyleft licence names in docs/ Markdown pass" 0 - --base main
+
 new_repo spec-only
 add_spec_change
 commit "add spec"
@@ -201,6 +207,11 @@ pub fn later() {}"
 commit "code after the fork point"
 expect "diff is taken from the merge base, not the base tip" 0 - --base main
 
+new_repo quoted-spec-only
+put "docs/specs/the \"fast\" mode.md" "$SPEC"
+commit "add a spec whose name has double quotes"
+expect "a spec-only change with a quoted name passes" 0 - --base main
+
 permissive_notices=(
   "// SPDX-License-Identifier: MIT"
   "// SPDX-License-Identifier: Apache-2.0"
@@ -209,6 +220,11 @@ permissive_notices=(
   "Permission is hereby granted, free of charge, to any person obtaining a copy"
   "Clean-room module: no copyleft source was read."
   "The reference simulator runs as a black box; its sources are not read."
+  "pub struct GPlane;"
+  "pub struct LGPLike;"
+  "pub fn agplot() {}"
+  "// SPDX-License-Identifier: MIT OR GPLane"
+  "// SPDX-License-Identifier: MPLx"
 )
 for index in "${!permissive_notices[@]}"; do
   new_repo "permissive-$index"
@@ -244,6 +260,56 @@ put docs/sources.md "| Example reference tool | v1.0 | GPL-3.0 | specs/example-r
 commit "cite a source alongside code"
 expect "docs/sources.md plus implementation is rejected" 1 "spec-route: FAIL" --base main
 
+new_repo mixed-quoted-name
+put "docs/specs/the \"fast\" mode.md" "$SPEC"
+put cosim-bridge/src/phase.rs "pub fn phase() {}"
+commit "add a quoted-name spec and code"
+expect "a quoted spec name plus implementation is rejected" 1 "spec-route: FAIL" --base main
+output_names "the quoted spec name is reported verbatim" "spec-route: docs/specs/the \"fast\" mode.md"
+output_names "the implementation beside a quoted spec name is reported" "spec-route: cosim-bridge/src/phase.rs"
+
+# --- merge-queue groups ----------------------------------------------------
+
+# queue_group <name>: a spec-only change and an independent implementation-only
+# change, as two commits on one linear group branch.
+queue_group() {
+  new_repo "$1"
+  add_spec_change
+  commit "PR one: spec"
+  add_code_change
+  commit "PR two: implementation"
+}
+
+queue_group queue-linear
+expect "a group of independent changes is rejected as one change" 1 "spec-route: FAIL" --base main
+expect "each change in a group is checked on its own" 0 - --base main --queue
+
+new_repo queue-merge-commits
+gitc checkout -q main
+gitc checkout -q -b pr-one
+add_spec_change
+commit "PR one: spec"
+gitc checkout -q main
+gitc checkout -q -b pr-two
+add_code_change
+commit "PR two: implementation"
+gitc checkout -q -b group main
+gitc merge -q --no-ff -m "merge PR one" pr-one
+gitc merge -q --no-ff -m "merge PR two" pr-two
+expect "a group of merge commits passes per change" 0 - --base main --queue
+
+queue_group queue-mixed
+put docs/specs/second-reference-tool.md "$SPEC"
+put cosim-bridge/src/queued.rs "pub fn queued() {}"
+commit "PR three: spec and implementation"
+expect "a mixed change inside a group is rejected" 1 "spec-route: FAIL" --base main --queue
+output_names "the mixed change is named by its commit" "spec-route: $(gitc rev-parse --short=12 HEAD): "
+
+queue_group queue-notice
+put cosim-bridge/src/imported.rs "// SPDX-License-Identifier: GPL-3.0"
+commit "PR three: copyleft notice"
+expect "a group still has its whole tree scanned for notices" 1 "copyleft-notice: FAIL" --base main --queue
+
 copyleft_notices=(
   "// SPDX-License-Identifier: GPL-3.0-or-later"
   "# SPDX-License-Identifier: LGPL-2.1-only"
@@ -272,6 +338,16 @@ new_repo notice-in-fixture
 put cosim-bridge/tests/fixtures/oracle.sp "* SPDX-License-Identifier: CDDL-1.0"
 commit "add fixture"
 expect "copyleft notice in a fixture is rejected" 1 "copyleft-notice: FAIL" --base main
+
+new_repo notice-in-docs-example
+put docs/examples/driver.rs "// SPDX-License-Identifier: GPL-3.0-only"
+commit "add a docs example"
+expect "copyleft notice in a docs/ source example is rejected" 1 "copyleft-notice: FAIL" --base main
+
+new_repo notice-in-docs-fixture
+put docs/fixtures/oracle.sp "* SPDX-License-Identifier: CDDL-1.0"
+commit "add a docs fixture"
+expect "copyleft notice in a docs/ fixture is rejected" 1 "copyleft-notice: FAIL" --base main
 
 new_repo notice-in-manifest
 put Cargo.toml '[package]

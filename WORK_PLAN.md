@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-19T22:28:50Z (snapshot; compare against live labels)_
+_Generated: 2026-12-20T00:43:25Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -24,13 +24,13 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
-_None._
+- **#6**: Implement supply-referenced E2L hysteresis, X grace and inertial filtering
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#7**: Implement deterministic mixed-signal synchronization engine traits and coordinator
+- **#6**: Implement supply-referenced E2L hysteresis, X grace and inertial filtering
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -42,13 +42,13 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#5**: Enforce permissive dependency licences and clean-room spec-route isolation in CI
+- **#7**: Implement deterministic mixed-signal synchronization engine traits and coordinator
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#11**: chore: add licence gate with permissive-only dependency allowlist
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -60,7 +60,7 @@ _None._
 
 Issues carrying `loom:curated`.
 
-- **#5**: Enforce permissive dependency licences and clean-room spec-route isolation in CI *(curated)*
+- **#6**: Implement supply-referenced E2L hysteresis, X grace and inertial filtering *(curated)*
 - **#7**: Implement deterministic mixed-signal synchronization engine traits and coordinator *(curated)*
 
 ## Proposed (Architect / Hermit)
@@ -77,11 +77,11 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 1 |
-| Important | 0 |
+| Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
 | In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 6 |
-| PRs awaiting review | 1 |
+| PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
 | Curated | 2 |
 | Architect / Hermit proposals | 0 |

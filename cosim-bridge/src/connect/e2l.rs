@@ -105,15 +105,19 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-type Timers = (Option<(Logic, u64)>, Option<u64>);
+/// The output an armed timer will produce, and the tick it takes effect.
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    target: Logic,
+    deadline: u64,
+}
 
 /// A single pin receiver whose output starts at X at tick zero.
 #[derive(Debug)]
 pub struct E2lReceiver {
     params: Parameters,
     output: Logic,
-    candidate: Option<(Logic, u64)>,
-    x_deadline: Option<u64>,
+    pending: Option<Pending>,
     last_fs: u64,
 }
 
@@ -152,8 +156,7 @@ impl E2lReceiver {
         Ok(Self {
             params,
             output: Logic::X,
-            candidate: None,
-            x_deadline: None,
+            pending: None,
             last_fs: 0,
         })
     }
@@ -166,9 +169,7 @@ impl E2lReceiver {
     /// The tick at which the armed timer changes the output, or `None` when
     /// only another sample can.
     pub fn next_wakeup_fs(&self) -> Option<u64> {
-        self.candidate
-            .map(|(_, deadline)| deadline)
-            .or(self.x_deadline)
+        self.pending.map(|pending| pending.deadline)
     }
 
     /// Resolve `(v_il, v_ih)` against the sample's supply rails.
@@ -229,18 +230,17 @@ impl E2lReceiver {
             None
         };
         let fired = self.due(at_fs);
-        let (output, candidate, x_deadline) = match fired {
-            Some((_, level)) => (level, None, None),
-            None => (self.output, self.candidate, self.x_deadline),
+        let (output, pending) = match fired {
+            Some(fired) => (fired.target, None),
+            None => (self.output, self.pending),
         };
-        let (candidate, x_deadline) = self.plan(output, candidate, x_deadline, at_fs, level)?;
+        let pending = self.plan(output, pending, at_fs, level)?;
         self.last_fs = at_fs;
-        if let Some((deadline, level)) = fired {
-            emit(deadline, level);
+        if let Some(fired) = fired {
+            emit(fired.deadline, fired.target);
         }
         self.output = output;
-        self.candidate = candidate;
-        self.x_deadline = x_deadline;
+        self.pending = pending;
         self.fire_due(at_fs, &mut emit);
         Ok(())
     }
@@ -248,61 +248,36 @@ impl E2lReceiver {
     fn plan(
         &self,
         output: Logic,
-        candidate: Option<(Logic, u64)>,
-        x_deadline: Option<u64>,
+        pending: Option<Pending>,
         at_fs: u64,
         level: Option<Logic>,
-    ) -> Result<Timers, Error> {
-        let Some(level) = level else {
-            let x_deadline = if output == Logic::X {
-                None
-            } else {
-                match (x_deadline, self.params.t_x_grace) {
-                    (Some(deadline), _) => Some(deadline),
-                    (None, Some(grace)) => {
-                        Some(at_fs.checked_add(grace).ok_or(Error::TimeOverflow)?)
-                    }
-                    (None, None) => None,
-                }
-            };
-            return Ok((None, x_deadline));
+    ) -> Result<Option<Pending>, Error> {
+        let (target, delay) = match level {
+            Some(level) => (level, Some(self.params.t_glitch)),
+            None => (Logic::X, self.params.t_x_grace),
         };
-        let candidate = if output == level {
-            None
-        } else {
-            match candidate {
-                Some((target, deadline)) if target == level => Some((target, deadline)),
-                _ => Some((
-                    level,
-                    at_fs
-                        .checked_add(self.params.t_glitch)
-                        .ok_or(Error::TimeOverflow)?,
-                )),
-            }
-        };
-        Ok((candidate, None))
+        if output == target {
+            return Ok(None);
+        }
+        Ok(match (pending, delay) {
+            (Some(pending), _) if pending.target == target => Some(pending),
+            (_, Some(delay)) => Some(Pending {
+                target,
+                deadline: at_fs.checked_add(delay).ok_or(Error::TimeOverflow)?,
+            }),
+            (_, None) => None,
+        })
     }
 
-    fn due(&self, at_fs: u64) -> Option<(u64, Logic)> {
-        if let Some((level, deadline)) = self.candidate {
-            if deadline <= at_fs {
-                return Some((deadline, level));
-            }
-        }
-        if let Some(deadline) = self.x_deadline {
-            if deadline <= at_fs {
-                return Some((deadline, Logic::X));
-            }
-        }
-        None
+    fn due(&self, at_fs: u64) -> Option<Pending> {
+        self.pending.filter(|pending| pending.deadline <= at_fs)
     }
 
     fn fire_due(&mut self, at_fs: u64, emit: &mut impl FnMut(u64, Logic)) {
-        if let Some((deadline, level)) = self.due(at_fs) {
-            self.candidate = None;
-            self.x_deadline = None;
-            self.output = level;
-            emit(deadline, level);
+        if let Some(pending) = self.due(at_fs) {
+            self.pending = None;
+            self.output = pending.target;
+            emit(pending.deadline, pending.target);
         }
     }
 }

@@ -8,10 +8,12 @@ toward one deliverable: a deterministic time-synchronization scheduler plus
 parameterized electrical/logic connect modules (`L2E`, `E2L`, `Bidir`), bound
 by a declarative partition manifest, that can run a digital design against an
 analog plant and emit a time-aligned VCD + SPICE `.raw` bundle
-([`README.md` §The plan](README.md#the-plan)). Every piece is checked against
-analytical cases with known exact answers and, differentially, against external
-black-box `ngspice` and Icarus Verilog runs
-([`README.md` §Correctness](README.md#correctness)).
+([`README.md` §The plan](README.md#the-plan)). The correctness goal is for
+every piece to be tested against analytical cases with known exact answers and
+checked differentially against external black-box `ngspice` and Icarus Verilog
+runs ([`README.md` §Correctness](README.md#correctness)). That is the target,
+not the present state: [Where it stands](#where-it-stands) records how much of
+it runs today.
 
 Status as of 2026-12-21, `main` @ `7232074`. This file orders the work. It is
 not the evidence: the plan of record is [`README.md`](README.md), the licence
@@ -72,8 +74,10 @@ Three things on `main` lag this state and should be read with care:
   DAC/comparator loop, run through the real scheduler and compared with
   closed-form switching times and voltages to `1e-6` relative error. Waits on
   #7.
-- **#1, the parent of plan item 1.** Closes when #7 and #9 land; its licence
-  gate half (#5) is already done.
+- **#1, the parent of plan item 1.** Closes on its recorded acceptance
+  criteria, which #7 and #9 deliver; its licence gate half (#5) is already
+  done. #1 and #7 both record checkpoint rollback as optional, so speculative
+  rollback is not a condition for closing #1.
 
 ## Later
 
@@ -114,14 +118,14 @@ Only what the repository already rules out:
   the benchmark, hardware, reference version and reproducing command
   ([`CLAUDE.md`](CLAUDE.md)). No benchmark exists on `main`, so none is made.
 - **Unbounded or non-deterministic report output.** Query and report surfaces
-  emit deterministic JSON with explicit pagination or truncation bounds
-  ([`CLAUDE.md`](CLAUDE.md)).
+  must emit deterministic JSON with explicit pagination or truncation bounds
+  ([`CLAUDE.md`](CLAUDE.md)). No such surface exists on `main` yet.
 - **Duplicate ad-hoc interchange schemas** where a sibling project already
   defines one ([`CLAUDE.md`](CLAUDE.md), "Siblings first").
 
 ## Open direction questions
 
-1. The README plan names a "lockstep and speculative-rollback" coordinator, but #7 makes checkpoint/restore and rollback optional. Is plan item 1 complete with a conservative lockstep scheduler alone, or must speculative rollback land before #1 closes?
+1. The README plan names a "lockstep and speculative-rollback" coordinator, while #1 and #7 record checkpoint/restore and rollback as optional, so #1 closes on its recorded criteria with a conservative lockstep scheduler. If #7 lands without speculative rollback, when is the README's broader rollback goal delivered, and under which issue? No open issue requires it today.
 2. Plan item 4 (adapters for `iapyx`, `capsaicin` and black-box external simulators) has no issue. Which adapter comes first, in-process or IPC, and should it be scoped before or after the manifest and trace work in #3?
 3. The README promises differential checks against black-box `ngspice` and Icarus Verilog, yet no test on `main` runs either and CI installs neither. At which plan item do those external oracles become a required gate, and should they run in CI?
 4. `CLAUDE.md` refers to "CLI and library query/report surfaces", but the README plan describes a library only. Is a command-line front end planned, and if so where does it fall in the order?

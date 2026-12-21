@@ -1,5 +1,6 @@
 //! Electrical/logic boundary models.
 
+pub mod bidir;
 pub mod e2l;
 pub mod l2e;
 

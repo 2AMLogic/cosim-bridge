@@ -10,6 +10,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-21
+
+- **PR #19**: feat: add bidirectional open-drain and tri-state connect module
+- **PR #18**: feat: add supply-referenced electrical-to-logic receiver
+- **Issue #8** (closed): Implement Bidir open-drain and tri-state electrical boundary resolution
+- **Issue #6** (closed): Implement supply-referenced E2L hysteresis, X grace and inertial filtering
+- **Issue #2** (closed): Implement parameterized L2E, E2L, and bidirectional Thevenin connect modules for 4-state digital / electrical boundaries
+
 ### 2026-12-19
 
 - **PR #11**: chore: add licence gate with permissive-only dependency allowlist

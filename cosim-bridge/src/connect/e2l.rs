@@ -38,6 +38,7 @@ pub enum Threshold {
     /// A fixed voltage in volts.
     Fixed(f64),
     /// A fraction of the supply span above the low rail, in `[0, 1]`.
+    /// The endpoints resolve exactly to the sample's low and high rails.
     SupplyRelative(f64),
 }
 
@@ -128,6 +129,8 @@ impl Threshold {
     fn resolve(self, v_dd: f64, v_ss: f64) -> f64 {
         match self {
             Self::Fixed(v) => v,
+            Self::SupplyRelative(0.0) => v_ss,
+            Self::SupplyRelative(1.0) => v_dd,
             Self::SupplyRelative(alpha) => v_ss + alpha * (v_dd - v_ss),
         }
     }
@@ -433,6 +436,29 @@ mod tests {
             events,
             [(0, Logic::Zero), (3, Logic::One), (8, Logic::Zero)]
         );
+    }
+
+    #[test]
+    fn full_span_receiver_switches_high_exactly_at_vdd() {
+        let params = Parameters {
+            v_il: Threshold::SupplyRelative(0.0),
+            v_ih: Threshold::SupplyRelative(1.0),
+            ..parameters()
+        };
+        for (v_ss, v_dd) in [(0.3, 0.9), (f64::MIN, f64::MAX)] {
+            let mut receiver = E2lReceiver::new(params).unwrap();
+            let sample = |v_in| Sample { v_in, v_dd, v_ss };
+            assert_eq!(receiver.thresholds(sample(v_ss)).unwrap(), (v_ss, v_dd));
+            let events = run(
+                &mut receiver,
+                &[
+                    (0, sample(v_ss)),
+                    (1, sample(v_dd.next_down())),
+                    (2, sample(v_dd)),
+                ],
+            );
+            assert_eq!(events, [(0, Logic::Zero), (2, Logic::One)]);
+        }
     }
 
     #[test]

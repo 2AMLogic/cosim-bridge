@@ -1,0 +1,1059 @@
+//! End-to-end trace bundle. A logic-to-electrical driver charges a capacitor
+//! that an electrical-to-logic receiver watches, with both engines behind the
+//! trace recorders and the real coordinator between them. Each test reads the
+//! files back with a minimal reader of its own and derives what it expects
+//! from the circuit: the driver's ramp corners from the source voltage in the
+//! rawfile, the receiver's crossings from the node voltage in the rawfile,
+//! and the digital events from the VCD file.
+
+use cosim_bridge::connect::e2l::{self, E2lReceiver, Sample, Threshold};
+use cosim_bridge::connect::l2e::{self, L2eDriver, XPolicy};
+use cosim_bridge::connect::Logic;
+use cosim_bridge::scheduler::{
+    AnalogEngine, AnalogStep, Coordinator, Crossing, DigitalEngine, Options, RunSummary,
+};
+use cosim_bridge::trace::{
+    write_bundle, AnalogProbe, AnalogTrace, BundleOptions, DigitalProbe, DigitalTrace, Quantity,
+    RawEncoding, RecordingAnalog, RecordingDigital, Summary, Timescale, RAW_FILE, SUMMARY_FILE,
+    VCD_FILE,
+};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const V_DD: f64 = 1.8;
+const V_IL: f64 = 0.6;
+const V_IH: f64 = 1.2;
+/// 1 kOhm into 1 pF: a time constant of 1 ns.
+const R_OUT: f64 = 1.0e3;
+const C_LOAD: f64 = 1.0e-12;
+const T_RISE_FS: u64 = 300_000;
+const T_FALL_FS: u64 = 200_000;
+/// Ten time constants, and not a whole number of picoseconds.
+const HALF_PERIOD_FS: u64 = 10_000_123;
+const STOP_FS: u64 = 45_000_000;
+/// Spacing of the solution points the plant reports inside one advance.
+const GRID_FS: u64 = 250_000;
+const FS_PER_SECOND: f64 = 1.0e15;
+
+const MANIFEST: &[u8] = b"timescale = \"1fs\"\nstop_time = 45000000\n";
+/// `sha256sum` of [`MANIFEST`], from coreutils.
+const MANIFEST_SHA256: &str = "1362db5aaa05399cc0a65e0c8113c0e57b31fea051aa88650c00f744ac26d11b";
+
+/// The digital side: a free-running clock on the boundary output, and a
+/// two-bit counter of the level changes it is shown as its internal state.
+#[derive(Debug)]
+struct Clock {
+    started: bool,
+    next_edge_fs: u64,
+    level: Logic,
+    count: u8,
+    events: Vec<(u64, [Logic; 2])>,
+    toggles: Vec<u64>,
+    seen: Vec<(u64, Logic)>,
+}
+
+impl Clock {
+    fn new() -> Self {
+        Self {
+            started: false,
+            next_edge_fs: HALF_PERIOD_FS,
+            level: Logic::Zero,
+            count: 0,
+            events: Vec::new(),
+            toggles: Vec::new(),
+            seen: Vec::new(),
+        }
+    }
+}
+
+impl DigitalEngine for Clock {
+    fn next_event_fs(&self) -> Option<u64> {
+        Some(self.next_edge_fs)
+    }
+
+    fn run_until(&mut self, until_fs: u64, mut request_breakpoint: impl FnMut(u64)) {
+        if !self.started {
+            // The first drive takes the released pin to a driven low.
+            self.started = true;
+            request_breakpoint(0);
+            request_breakpoint(T_RISE_FS);
+        }
+        while self.next_edge_fs <= until_fs {
+            let edge_fs = self.next_edge_fs;
+            self.next_edge_fs += HALF_PERIOD_FS;
+            let (level, ramp_fs) = match self.level {
+                Logic::One => (Logic::Zero, T_FALL_FS),
+                _ => (Logic::One, T_RISE_FS),
+            };
+            self.level = level;
+            self.toggles.push(edge_fs);
+            request_breakpoint(edge_fs);
+            request_breakpoint(edge_fs + ramp_fs);
+        }
+    }
+
+    fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
+        let [level] = inputs else {
+            panic!("expected one receiver level, got {inputs:?}");
+        };
+        self.seen.push((at_fs, *level));
+        self.count = (self.count + 1) % 4;
+        let bit = |mask: u8| match self.count & mask {
+            0 => Logic::Zero,
+            _ => Logic::One,
+        };
+        self.events.push((at_fs, [bit(2), bit(1)]));
+    }
+
+    fn outputs(&self) -> Vec<Logic> {
+        vec![self.level]
+    }
+}
+
+impl DigitalProbe for Clock {
+    fn internal_signals(&self) -> Vec<(String, Vec<Logic>)> {
+        vec![("edges".to_owned(), vec![Logic::Zero, Logic::Zero])]
+    }
+
+    fn drain_internal_events(&mut self, mut emit: impl FnMut(u64, usize, &[Logic])) {
+        for (tick_fs, value) in self.events.drain(..) {
+            emit(tick_fs, 0, &value);
+        }
+    }
+}
+
+/// The analog side: the driver's Thevenin source into its load capacitance,
+/// `C dv/dt = G (V - v)`, solved in closed form over each linear piece of the
+/// driver's waveform and watched by the receiver.
+///
+/// A conservative plant stops at the first receiver crossing. A speculative
+/// one runs to the end of the proposal, reports the crossing it passed and
+/// offers a checkpoint; it leaves the receiver alone on such an advance,
+/// since the coordinator is about to rewind it.
+#[derive(Debug)]
+struct Pin {
+    driver: L2eDriver,
+    receiver: E2lReceiver,
+    speculative: bool,
+    time_fs: u64,
+    voltage: f64,
+    /// Start and end tick of the driver's latest ramp and its slopes in volts
+    /// and siemens per femtosecond.
+    ramp: (u64, u64),
+    slopes: (f64, f64),
+    fresh: Vec<(u64, [f64; 3])>,
+    ramps: Vec<(u64, u64)>,
+    breakpoints: Vec<u64>,
+    crossings: Vec<u64>,
+    abandoned: Vec<u64>,
+    restores: usize,
+}
+
+/// One advance: the node voltage from `from_fs` on, while the driver stays
+/// on one linear piece of its waveform.
+struct Piece {
+    from_fs: u64,
+    start: f64,
+    source: f64,
+    conductance: f64,
+    slopes: (f64, f64),
+}
+
+impl Piece {
+    fn voltage(&self, at_fs: u64) -> f64 {
+        let dt = (at_fs - self.from_fs) as f64;
+        let (dv, dg) = self.slopes;
+        if dg == 0.0 {
+            // A source ramp through a fixed conductance.
+            let tau = C_LOAD / self.conductance * FS_PER_SECOND;
+            let lag = dv * tau;
+            self.source + dv * dt - lag + (self.start - self.source + lag) * (-dt / tau).exp()
+        } else {
+            // A conductance ramp at a fixed source voltage.
+            assert_eq!(dv, 0.0, "the plant solves one ramp at a time");
+            let mean = self.conductance + dg * dt / 2.0;
+            let charge = mean * dt / FS_PER_SECOND / C_LOAD;
+            self.source + (self.start - self.source) * (-charge).exp()
+        }
+    }
+}
+
+impl Pin {
+    fn new(speculative: bool) -> Self {
+        let driver = L2eDriver::new(l2e::Parameters {
+            v_low: 0.0,
+            v_high: V_DD,
+            r_out_low: R_OUT,
+            r_out_high: R_OUT,
+            r_off: 1.0e9,
+            c_load: C_LOAD,
+            t_rise: T_RISE_FS,
+            t_fall: T_FALL_FS,
+            x_policy: XPolicy::Fault,
+        })
+        .unwrap();
+        let receiver = E2lReceiver::new(e2l::Parameters {
+            v_il: Threshold::Fixed(V_IL),
+            v_ih: Threshold::Fixed(V_IH),
+            t_glitch: 0,
+            t_x_grace: None,
+        })
+        .unwrap();
+        let mut pin = Self {
+            driver,
+            receiver,
+            speculative,
+            time_fs: 0,
+            voltage: 0.0,
+            ramp: (0, 0),
+            slopes: (0.0, 0.0),
+            fresh: Vec::new(),
+            ramps: Vec::new(),
+            breakpoints: Vec::new(),
+            crossings: Vec::new(),
+            abandoned: Vec::new(),
+            restores: 0,
+        };
+        pin.report(0, 0.0);
+        pin.observe(0, 0.0);
+        pin
+    }
+
+    /// Queue the solution point at `at_fs` for the trace.
+    fn report(&mut self, at_fs: u64, voltage: f64) {
+        let stamp = self.driver.stamp_at(at_fs).unwrap();
+        let current = stamp.conductance * (stamp.voltage - voltage);
+        self.fresh.push((at_fs, [voltage, stamp.voltage, current]));
+    }
+
+    /// Show the receiver the node voltage at `at_fs`.
+    fn observe(&mut self, at_fs: u64, voltage: f64) {
+        let sample = Sample {
+            v_in: voltage,
+            v_dd: V_DD,
+            v_ss: 0.0,
+        };
+        self.receiver.sample(at_fs, sample, |_, _| {}).unwrap();
+    }
+
+    /// Whether a node at `voltage` would change the receiver's level.
+    fn trips(&self, voltage: f64) -> bool {
+        match self.receiver.output() {
+            Logic::One => voltage <= V_IL,
+            Logic::Zero => voltage >= V_IH,
+            _ => voltage <= V_IL || voltage >= V_IH,
+        }
+    }
+}
+
+impl AnalogEngine for Pin {
+    type Checkpoint = (u64, f64);
+
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+        assert_eq!(from_fs, self.time_fs);
+        let (ramp_start, ramp_end) = self.ramp;
+        let ramping = ramp_start <= from_fs && from_fs < ramp_end;
+        assert!(
+            !ramping || until_fs <= ramp_end,
+            "advance {from_fs}->{until_fs} runs through the ramp corner at {ramp_end}"
+        );
+        let stamp = self.driver.stamp_at(from_fs).unwrap();
+        let piece = Piece {
+            from_fs,
+            start: self.voltage,
+            source: stamp.voltage,
+            conductance: stamp.conductance,
+            slopes: if ramping { self.slopes } else { (0.0, 0.0) },
+        };
+        let mut points: Vec<u64> = (1..)
+            .map(|step| from_fs + step * GRID_FS)
+            .take_while(|point| *point < until_fs)
+            .collect();
+        points.push(until_fs);
+
+        // The first tick at which the receiver trips: bracket it between two
+        // solution points, then halve the bracket down to one tick.
+        let mut crossing = None;
+        let mut below = from_fs;
+        for &point in &points {
+            if self.trips(piece.voltage(point)) {
+                let mut at = point;
+                while at - below > 1 {
+                    let middle = below + (at - below) / 2;
+                    if self.trips(piece.voltage(middle)) {
+                        at = middle;
+                    } else {
+                        below = middle;
+                    }
+                }
+                crossing = Some(at);
+                break;
+            }
+            below = point;
+        }
+
+        let passed = crossing.filter(|tick_fs| self.speculative && *tick_fs < until_fs);
+        let reached_fs = match (crossing, passed) {
+            (Some(tick_fs), None) => tick_fs,
+            _ => until_fs,
+        };
+        points.retain(|point| *point < reached_fs);
+        points.push(reached_fs);
+        for point in points {
+            let voltage = piece.voltage(point);
+            self.report(point, voltage);
+            match passed {
+                Some(tick_fs) if point > tick_fs => self.abandoned.push(point),
+                Some(_) => {}
+                None => self.observe(point, voltage),
+            }
+        }
+        self.voltage = piece.voltage(reached_fs);
+        self.time_fs = reached_fs;
+        if passed.is_none() && crossing.is_some() {
+            self.crossings.push(reached_fs);
+        }
+        AnalogStep {
+            reached_fs,
+            crossing: crossing.map(|tick_fs| Crossing {
+                tick_fs,
+                comparator: 0,
+            }),
+        }
+    }
+
+    fn add_breakpoint(&mut self, at_fs: u64) {
+        self.breakpoints.push(at_fs);
+    }
+
+    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
+        assert_eq!(at_fs, self.time_fs);
+        let mut corners = Vec::new();
+        self.driver
+            .drive(at_fs, outputs[0], |tick_fs| corners.push(tick_fs))
+            .unwrap();
+        let [start_fs, end_fs] = corners[..] else {
+            panic!("expected a ramp with two corners, got {corners:?}");
+        };
+        let from = self.driver.stamp_at(start_fs).unwrap();
+        let to = self.driver.stamp_at(end_fs).unwrap();
+        let span = (end_fs - start_fs) as f64;
+        self.ramp = (start_fs, end_fs);
+        self.slopes = (
+            (to.voltage - from.voltage) / span,
+            (to.conductance - from.conductance) / span,
+        );
+        self.ramps.push((start_fs, end_fs));
+    }
+
+    fn comparator_levels(&self) -> Vec<Logic> {
+        vec![self.receiver.output()]
+    }
+
+    fn checkpoint(&self) -> Option<(u64, f64)> {
+        self.speculative.then_some((self.time_fs, self.voltage))
+    }
+
+    fn restore(&mut self, (time_fs, voltage): (u64, f64)) {
+        self.time_fs = time_fs;
+        self.voltage = voltage;
+        self.restores += 1;
+    }
+}
+
+impl AnalogProbe for Pin {
+    fn variables(&self) -> Vec<(String, Quantity)> {
+        vec![
+            ("v(pin)".to_owned(), Quantity::Voltage),
+            ("v(drv)".to_owned(), Quantity::Voltage),
+            ("i(l2e)".to_owned(), Quantity::Current),
+        ]
+    }
+
+    fn drain_samples(&mut self, mut emit: impl FnMut(u64, &[f64])) {
+        for (tick_fs, values) in self.fresh.drain(..) {
+            emit(tick_fs, &values);
+        }
+    }
+}
+
+struct Run {
+    summary: RunSummary,
+    clock: Clock,
+    pin: Pin,
+    digital: DigitalTrace,
+    analog: AnalogTrace,
+}
+
+fn simulate(speculative: bool) -> Run {
+    let mut digital = RecordingDigital::new(Clock::new(), &["drive"], &["sense"]).unwrap();
+    let mut analog = RecordingAnalog::new(Pin::new(speculative)).unwrap();
+    let summary = Coordinator::new(Options::default())
+        .run_to(&mut digital, &mut analog, STOP_FS)
+        .unwrap();
+    assert_eq!(summary.final_fs, STOP_FS);
+    let (clock, digital) = digital.finish().unwrap();
+    let (pin, analog) = analog.finish().unwrap();
+    Run {
+        summary,
+        clock,
+        pin,
+        digital,
+        analog,
+    }
+}
+
+/// A fresh bundle directory under the test target directory.
+fn bundle_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("trace-bundles")
+        .join(name);
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    dir
+}
+
+struct Bundle {
+    summary: Summary,
+    vcd: Vec<u8>,
+    raw: Vec<u8>,
+    json: String,
+}
+
+fn bundle(run: &Run, name: &str, timescale: Timescale, raw_encoding: RawEncoding) -> Bundle {
+    let dir = bundle_dir(name);
+    let options = BundleOptions {
+        timescale,
+        raw_encoding,
+    };
+    let summary = write_bundle(&dir, &run.digital, &run.analog, MANIFEST, options).unwrap();
+    let mut names: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, [SUMMARY_FILE, RAW_FILE, VCD_FILE]);
+    Bundle {
+        summary,
+        vcd: fs::read(dir.join(VCD_FILE)).unwrap(),
+        raw: fs::read(dir.join(RAW_FILE)).unwrap(),
+        json: fs::read_to_string(dir.join(SUMMARY_FILE)).unwrap(),
+    }
+}
+
+/// What a minimal reader takes from a VCD file.
+struct Vcd {
+    timescale: String,
+    /// Name and width of each signal, in declaration order.
+    signals: Vec<(String, usize)>,
+    /// The `$dumpvars` values, by signal name.
+    initial: Vec<(String, String)>,
+    /// Timestamp, signal name and value of each change after `$dumpvars`.
+    changes: Vec<(u64, String, String)>,
+    /// The last timestamp in the file.
+    end: u64,
+}
+
+impl Vcd {
+    /// Timestamps at which the named signal changes.
+    fn times(&self, name: &str) -> Vec<u64> {
+        self.changes
+            .iter()
+            .filter(|(_, signal, _)| signal == name)
+            .map(|(timestamp, _, _)| *timestamp)
+            .collect()
+    }
+
+    fn values(&self, name: &str) -> Vec<&str> {
+        self.changes
+            .iter()
+            .filter(|(_, signal, _)| signal == name)
+            .map(|(_, _, value)| value.as_str())
+            .collect()
+    }
+}
+
+fn read_vcd(bytes: &[u8]) -> Vcd {
+    let text = std::str::from_utf8(bytes).unwrap();
+    let (header, body) = text.split_once("$enddefinitions $end\n").unwrap();
+    let mut timescale = String::new();
+    let mut codes = Vec::new();
+    let mut signals = Vec::new();
+    let mut tokens = header.split_whitespace();
+    while let Some(token) = tokens.next() {
+        match token {
+            "$timescale" => timescale = tokens.next().unwrap().to_owned(),
+            "$var" => {
+                assert_eq!(tokens.next(), Some("wire"));
+                let width: usize = tokens.next().unwrap().parse().unwrap();
+                codes.push(tokens.next().unwrap().to_owned());
+                signals.push((tokens.next().unwrap().to_owned(), width));
+            }
+            _ => {}
+        }
+    }
+    let name_of = |code: &str| {
+        let index = codes.iter().position(|known| known == code).unwrap();
+        signals[index].0.clone()
+    };
+    let mut initial = Vec::new();
+    let mut changes = Vec::new();
+    let mut timestamp = None;
+    let mut dumping = false;
+    for line in body.lines() {
+        if let Some(digits) = line.strip_prefix('#') {
+            let next: u64 = digits.parse().unwrap();
+            assert!(
+                timestamp.is_none_or(|last| next > last),
+                "timestamps must increase"
+            );
+            timestamp = Some(next);
+        } else if line == "$dumpvars" {
+            dumping = true;
+        } else if line == "$end" {
+            dumping = false;
+        } else {
+            let (value, code) = match line.strip_prefix('b') {
+                Some(vector) => vector.split_once(' ').unwrap(),
+                None => line.split_at(1),
+            };
+            assert!(value.chars().all(|bit| "01xz".contains(bit)), "{line}");
+            let at = timestamp.expect("a value before the first timestamp");
+            if dumping {
+                assert_eq!(at, 0);
+                initial.push((name_of(code), value.to_owned()));
+            } else {
+                changes.push((at, name_of(code), value.to_owned()));
+            }
+        }
+    }
+    Vcd {
+        timescale,
+        signals,
+        initial,
+        changes,
+        end: timestamp.unwrap(),
+    }
+}
+
+/// What a minimal reader takes from a rawfile.
+struct Raw {
+    plot: String,
+    flags: String,
+    /// Name and type of each variable, `time` first.
+    variables: Vec<(String, String)>,
+    /// One row per point, one value per variable.
+    points: Vec<Vec<f64>>,
+}
+
+impl Raw {
+    fn column(&self, name: &str) -> Vec<f64> {
+        let index = self
+            .variables
+            .iter()
+            .position(|(known, _)| known == name)
+            .unwrap();
+        self.points.iter().map(|point| point[index]).collect()
+    }
+
+    /// The femtosecond tick of every point.
+    fn ticks(&self) -> Vec<u64> {
+        self.column("time")
+            .iter()
+            .map(|time| (time * FS_PER_SECOND).round() as u64)
+            .collect()
+    }
+}
+
+fn read_raw(bytes: &[u8]) -> Raw {
+    let section = |marker: &[u8]| {
+        bytes
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .map(|at| (at, at + marker.len()))
+    };
+    let (binary, (header_end, data_start)) = match section(b"\nBinary:\n") {
+        Some(found) => (true, found),
+        None => (false, section(b"\nValues:\n").unwrap()),
+    };
+    let header = std::str::from_utf8(&bytes[..header_end]).unwrap();
+    let field = |key: &str| {
+        header
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let count: usize = field("No. Variables:").parse().unwrap();
+    let length: usize = field("No. Points:").parse().unwrap();
+    let variables: Vec<(String, String)> = header
+        .split_once("Variables:\n")
+        .unwrap()
+        .1
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(fields[0], index.to_string());
+            (fields[1].to_owned(), fields[2].to_owned())
+        })
+        .collect();
+    assert_eq!(variables.len(), count);
+    let data = &bytes[data_start..];
+    let values: Vec<f64> = if binary {
+        assert_eq!(data.len(), 8 * count * length);
+        (0..count * length)
+            .map(|index| {
+                let mut double = [0u8; 8];
+                double.copy_from_slice(&data[8 * index..8 * index + 8]);
+                f64::from_le_bytes(double)
+            })
+            .collect()
+    } else {
+        let mut tokens = std::str::from_utf8(data).unwrap().split_whitespace();
+        let mut values = Vec::new();
+        for point in 0..length {
+            assert_eq!(tokens.next(), Some(point.to_string().as_str()));
+            for _ in 0..count {
+                values.push(tokens.next().unwrap().parse().unwrap());
+            }
+        }
+        assert_eq!(tokens.next(), None);
+        values
+    };
+    Raw {
+        plot: field("Plotname:"),
+        flags: field("Flags:"),
+        variables,
+        points: (0..length)
+            .map(|point| values[point * count..(point + 1) * count].to_vec())
+            .collect(),
+    }
+}
+
+/// Read from the rawfile alone: the tick at which each source ramp leaves
+/// its rail, the tick at which it arrives at the other, and the tick of each
+/// point that first carries the node across a receiver threshold.
+struct Analog {
+    ramp_starts: Vec<u64>,
+    ramp_ends: Vec<u64>,
+    crossings: Vec<u64>,
+}
+
+fn analog_events(raw: &Raw) -> Analog {
+    let ticks = raw.ticks();
+    let source = raw.column("v(drv)");
+    let node = raw.column("v(pin)");
+    let at_rail = |voltage: f64| voltage == 0.0 || voltage == V_DD;
+    let mut events = Analog {
+        ramp_starts: Vec::new(),
+        ramp_ends: Vec::new(),
+        crossings: Vec::new(),
+    };
+    for index in 1..ticks.len() {
+        let (before, after) = (source[index - 1], source[index]);
+        if at_rail(before) && after != before {
+            events.ramp_starts.push(ticks[index - 1]);
+        }
+        if at_rail(after) && after != before {
+            events.ramp_ends.push(ticks[index]);
+        }
+    }
+    let mut high = false;
+    for (tick_fs, voltage) in ticks.iter().zip(node) {
+        if (!high && voltage >= V_IH) || (high && voltage <= V_IL) {
+            high = !high;
+            events.crossings.push(*tick_fs);
+        }
+    }
+    events
+}
+
+/// The femtosecond time of each VCD timestamp.
+fn to_fs(vcd: &Vcd, timestamps: &[u64]) -> Vec<u64> {
+    let unit_fs = match vcd.timescale.as_str() {
+        "1fs" => 1,
+        "1ps" => 1000,
+        other => panic!("unexpected timescale {other}"),
+    };
+    timestamps
+        .iter()
+        .map(|timestamp| timestamp * unit_fs)
+        .collect()
+}
+
+fn hex(digest: [u8; 32]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[test]
+fn a_cosimulation_writes_a_bundle_whose_two_waveform_files_align_to_the_femtosecond() {
+    let run = simulate(false);
+    let bundle = bundle(
+        &run,
+        "conservative-fs-binary",
+        Timescale::Femtosecond,
+        RawEncoding::Binary,
+    );
+    let vcd = read_vcd(&bundle.vcd);
+    let raw = read_raw(&bundle.raw);
+
+    // The VCD file: a four-state dump of the boundary and the internal counter.
+    assert_eq!(vcd.timescale, "1fs");
+    assert_eq!(
+        vcd.signals,
+        [
+            ("drive".to_owned(), 1),
+            ("sense".to_owned(), 1),
+            ("edges".to_owned(), 2)
+        ]
+    );
+    assert_eq!(
+        vcd.initial,
+        [
+            ("drive".to_owned(), "0".to_owned()),
+            ("sense".to_owned(), "x".to_owned()),
+            ("edges".to_owned(), "00".to_owned())
+        ]
+    );
+    assert_eq!(vcd.values("drive"), ["1", "0", "1", "0"]);
+    assert_eq!(vcd.values("sense"), ["0", "1", "0", "1", "0"]);
+    assert_eq!(vcd.values("edges"), ["01", "10", "11", "00", "01"]);
+    assert_eq!(vcd.times("edges"), vcd.times("sense"));
+    assert_eq!(vcd.end, STOP_FS);
+
+    // The rawfile: one real transient plot from the same origin to the same end.
+    assert_eq!(raw.plot, "Transient Analysis");
+    assert_eq!(raw.flags, "real");
+    let variables: Vec<(&str, &str)> = raw
+        .variables
+        .iter()
+        .map(|(name, kind)| (name.as_str(), kind.as_str()))
+        .collect();
+    assert_eq!(
+        variables,
+        [
+            ("time", "time"),
+            ("v(pin)", "voltage"),
+            ("v(drv)", "voltage"),
+            ("i(l2e)", "current")
+        ]
+    );
+    let ticks = raw.ticks();
+    assert_eq!(raw.column("time")[0], 0.0);
+    assert_eq!(ticks.last(), Some(&STOP_FS));
+    assert!(ticks.windows(2).all(|pair| pair[0] < pair[1]));
+    // The branch current is the driver's own: (V - v) through 1 kOhm. It
+    // peaks when a falling ramp ends with the node still lagging by
+    // V_DD (tau / t_fall) (1 - exp(-t_fall / tau)), about 1.63 V.
+    let mut peak = 0.0_f64;
+    for point in &raw.points {
+        let expected = (point[2] - point[1]) / R_OUT;
+        assert!((point[3] - expected).abs() <= 1e-12 * expected.abs());
+        peak = peak.max(point[3].abs());
+    }
+    let tau_fs = R_OUT * C_LOAD * FS_PER_SECOND;
+    let ramp = T_FALL_FS as f64 / tau_fs;
+    let lag = V_DD / ramp * (1.0 - (-ramp).exp());
+    assert!(
+        (peak - lag / R_OUT).abs() <= 1e-3 * lag / R_OUT,
+        "peak current {peak} A, expected {} A",
+        lag / R_OUT
+    );
+
+    // Every driver ramp starts on the tick of the digital edge that caused
+    // it, and every threshold crossing is the tick of the level change the
+    // receiver showed the digital side.
+    let analog = analog_events(&raw);
+    let edges = to_fs(&vcd, &vcd.times("drive"));
+    let levels = to_fs(&vcd, &vcd.times("sense"));
+    assert_eq!(edges.len(), 4);
+    assert_eq!(analog.ramp_starts, edges);
+    assert_eq!(levels[0], 0, "the receiver resolves the pin at tick 0");
+    assert_eq!(analog.crossings.len(), 4);
+    assert_eq!(analog.crossings, levels[1..]);
+
+    // The same events as the engines saw them.
+    assert_eq!(edges, run.clock.toggles);
+    assert_eq!(
+        edges,
+        (1..=4).map(|n| n * HALF_PERIOD_FS).collect::<Vec<_>>()
+    );
+    assert_eq!(analog.crossings, run.pin.crossings);
+    let seen: Vec<u64> = run.clock.seen.iter().map(|(tick_fs, _)| *tick_fs).collect();
+    assert_eq!(levels, seen);
+    let (starts, ends): (Vec<u64>, Vec<u64>) = run.pin.ramps[1..].iter().copied().unzip();
+    assert_eq!(analog.ramp_starts, starts);
+    assert_eq!(analog.ramp_ends, ends);
+    for (rising, (start_fs, end_fs)) in [true, false, true, false]
+        .into_iter()
+        .zip(&run.pin.ramps[1..])
+    {
+        assert_eq!(
+            end_fs - start_fs,
+            if rising { T_RISE_FS } else { T_FALL_FS }
+        );
+    }
+
+    // The sidecar carries the run's counts and the manifest's hash.
+    let breakpoints: BTreeSet<u64> = run.pin.breakpoints.iter().copied().collect();
+    assert_eq!(breakpoints.len(), 10);
+    assert_eq!(run.summary.crossings, 4);
+    assert_eq!(
+        bundle.summary,
+        Summary {
+            manifest_sha256: bundle.summary.manifest_sha256,
+            final_fs: STOP_FS,
+            step_count: run.summary.commits as u64,
+            breakpoint_count: 10,
+            rollback_count: 0,
+            timescale: Timescale::Femtosecond,
+            signal_count: 3,
+            change_count: vcd.changes.len() as u64,
+            raw_encoding: RawEncoding::Binary,
+            variable_count: 4,
+            point_count: raw.points.len() as u64,
+        }
+    );
+    assert_eq!(hex(bundle.summary.manifest_sha256), MANIFEST_SHA256);
+    assert_eq!(bundle.json, bundle.summary.to_json());
+    for member in [
+        "\"schema\": \"cosim-bridge.trace-summary\"".to_owned(),
+        "\"schema_version\": 1".to_owned(),
+        format!("\"manifest_sha256\": \"{MANIFEST_SHA256}\""),
+        format!("\"step_count\": {}", run.summary.commits),
+        "\"breakpoint_count\": 10".to_owned(),
+        "\"rollback_count\": 0".to_owned(),
+    ] {
+        assert!(bundle.json.contains(&member), "{member} in {}", bundle.json);
+    }
+}
+
+#[test]
+fn picosecond_timestamps_stay_within_one_picosecond_of_the_rawfile() {
+    let run = simulate(false);
+    let bundle = bundle(
+        &run,
+        "conservative-ps-ascii",
+        Timescale::Picosecond,
+        RawEncoding::Ascii,
+    );
+    let vcd = read_vcd(&bundle.vcd);
+    let raw = read_raw(&bundle.raw);
+    assert_eq!(vcd.timescale, "1ps");
+    assert!(bundle.json.contains("\"timescale\": \"1ps\""));
+    assert!(bundle.json.contains("\"encoding\": \"ascii\""));
+
+    let analog = analog_events(&raw);
+    let edges = to_fs(&vcd, &vcd.times("drive"));
+    let levels = to_fs(&vcd, &vcd.times("sense"));
+    assert_eq!(edges.len(), 4);
+    assert_eq!(levels.len(), 5);
+    assert_eq!(analog.ramp_starts.len(), 4);
+    assert_eq!(analog.crossings.len(), 4);
+    let pairs: Vec<(u64, u64)> = edges
+        .iter()
+        .zip(&analog.ramp_starts)
+        .chain(levels[1..].iter().zip(&analog.crossings))
+        .map(|(vcd_fs, raw_fs)| (*vcd_fs, *raw_fs))
+        .collect();
+    for &(vcd_fs, raw_fs) in &pairs {
+        // Rounded up to the next picosecond, never down and never further.
+        assert!(
+            vcd_fs >= raw_fs && vcd_fs - raw_fs < 1000,
+            "VCD at {vcd_fs} fs, rawfile at {raw_fs} fs"
+        );
+    }
+    // None of the edges, and not every crossing, sits on a whole picosecond,
+    // so the rounding rule is what keeps them aligned.
+    assert!(analog.ramp_starts.iter().all(|tick_fs| tick_fs % 1000 != 0));
+    assert!(analog.crossings.iter().any(|tick_fs| tick_fs % 1000 != 0));
+    assert!(pairs.iter().any(|(vcd_fs, raw_fs)| vcd_fs != raw_fs));
+    assert_eq!(vcd.end, STOP_FS / 1000);
+}
+
+#[test]
+fn ascii_and_binary_rawfiles_read_back_to_the_same_values() {
+    let run = simulate(false);
+    let ascii = bundle(
+        &run,
+        "encoding-ascii",
+        Timescale::Femtosecond,
+        RawEncoding::Ascii,
+    );
+    let binary = bundle(
+        &run,
+        "encoding-binary",
+        Timescale::Femtosecond,
+        RawEncoding::Binary,
+    );
+    assert_ne!(ascii.raw, binary.raw);
+    assert_eq!(ascii.vcd, binary.vcd);
+    let (text, bits) = (read_raw(&ascii.raw), read_raw(&binary.raw));
+    assert_eq!(text.variables, bits.variables);
+    assert_eq!(text.points.len(), bits.points.len());
+    assert!(bits.points.len() > 100);
+    for (from_text, from_bits) in text.points.iter().zip(&bits.points) {
+        let from_text: Vec<u64> = from_text.iter().map(|value| value.to_bits()).collect();
+        let from_bits: Vec<u64> = from_bits.iter().map(|value| value.to_bits()).collect();
+        assert_eq!(from_text, from_bits);
+    }
+}
+
+#[test]
+fn a_rolled_back_interval_leaves_no_sample_in_either_file() {
+    let conservative = simulate(false);
+    let speculative = simulate(true);
+    let kept = bundle(
+        &conservative,
+        "rollback-conservative",
+        Timescale::Femtosecond,
+        RawEncoding::Binary,
+    );
+    let rewound = bundle(
+        &speculative,
+        "rollback-speculative",
+        Timescale::Femtosecond,
+        RawEncoding::Binary,
+    );
+
+    // The speculative plant ran past every crossing and was rewound each time.
+    assert_eq!(conservative.pin.restores, 0);
+    assert_eq!(speculative.pin.restores, 4);
+    assert_eq!(rewound.summary.rollback_count, 4);
+    assert!(rewound.json.contains("\"rollback_count\": 4"));
+    assert_eq!(kept.summary.rollback_count, 0);
+
+    // It reported solution points beyond those crossings. None of them is in
+    // the rawfile, bar the end of each abandoned advance, a tick the run
+    // commits later on its own account.
+    let ticks: BTreeSet<u64> = read_raw(&rewound.raw).ticks().into_iter().collect();
+    let (committed, dropped): (Vec<u64>, Vec<u64>) = speculative
+        .pin
+        .abandoned
+        .iter()
+        .partition(|tick_fs| ticks.contains(tick_fs));
+    assert!(dropped.len() > 100, "only {} points dropped", dropped.len());
+    assert_eq!(committed.len(), speculative.pin.restores);
+    for tick_fs in committed {
+        assert!(tick_fs % HALF_PERIOD_FS == 0 || tick_fs == STOP_FS);
+    }
+
+    // What is left is the conservative run, byte for byte and count for count.
+    assert_eq!(rewound.raw, kept.raw);
+    assert_eq!(rewound.vcd, kept.vcd);
+    assert_eq!(speculative.summary, conservative.summary);
+    assert_eq!(
+        Summary {
+            rollback_count: 0,
+            ..rewound.summary
+        },
+        kept.summary
+    );
+}
+
+#[test]
+fn identical_inputs_give_byte_identical_bundles() {
+    for (index, (timescale, raw_encoding, speculative)) in [
+        (Timescale::Femtosecond, RawEncoding::Binary, false),
+        (Timescale::Picosecond, RawEncoding::Ascii, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let first = bundle(
+            &simulate(speculative),
+            &format!("repeat-{index}-a"),
+            timescale,
+            raw_encoding,
+        );
+        let second = bundle(
+            &simulate(speculative),
+            &format!("repeat-{index}-b"),
+            timescale,
+            raw_encoding,
+        );
+        assert_eq!(first.vcd, second.vcd);
+        assert_eq!(first.raw, second.raw);
+        assert_eq!(first.json, second.json);
+        assert_eq!(first.summary, second.summary);
+    }
+}
+
+/// Black-box read-back: ngspice loads both rawfiles and writes them out
+/// again, and its copies must hold the points that were written. Skipped
+/// where ngspice is not installed, which includes CI.
+#[test]
+fn ngspice_reads_both_rawfile_encodings_when_it_is_installed() {
+    if Command::new("ngspice").arg("--version").output().is_err() {
+        eprintln!("skipped: ngspice is not installed");
+        return;
+    }
+    let run = simulate(false);
+    let dir = bundle_dir("ngspice");
+    fs::create_dir_all(&dir).unwrap();
+    let written = |name: &str, encoding| {
+        let path = dir.join(name);
+        run.analog
+            .write_raw(fs::File::create(&path).unwrap(), encoding)
+            .unwrap();
+        path
+    };
+    let ascii = written("ascii.raw", RawEncoding::Ascii);
+    let binary = written("binary.raw", RawEncoding::Binary);
+    let deck = dir.join("readback.cir");
+    fs::write(
+        &deck,
+        format!(
+            "rawfile read-back\nv1 1 0 1\nr1 1 0 1k\n.op\n.control\nset filetype=binary\n\
+             load {}\nwrite {} all\nload {}\nwrite {} all\n.endc\n.end\n",
+            ascii.display(),
+            dir.join("ascii.back.raw").display(),
+            binary.display(),
+            dir.join("binary.back.raw").display(),
+        ),
+    )
+    .unwrap();
+    let output = Command::new("ngspice")
+        .arg("-b")
+        .arg(&deck)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "ngspice failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected = read_raw(&fs::read(&binary).unwrap());
+    for name in ["ascii.back.raw", "binary.back.raw"] {
+        let back = read_raw(&fs::read(dir.join(name)).unwrap());
+        assert_eq!(back.points.len(), expected.points.len(), "{name}");
+        let names: Vec<String> = back
+            .variables
+            .iter()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect();
+        for (variable, _) in &expected.variables {
+            let index = names
+                .iter()
+                .position(|known| known == variable)
+                .unwrap_or_else(|| panic!("{name} has no {variable} among {names:?}"));
+            let read: Vec<u64> = back
+                .points
+                .iter()
+                .map(|point| point[index].to_bits())
+                .collect();
+            let wrote: Vec<u64> = expected
+                .column(variable)
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(read, wrote, "{variable} in {name}");
+        }
+    }
+}

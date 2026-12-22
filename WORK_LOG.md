@@ -10,6 +10,19 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-22
+
+- **PR #32**: feat: commit analog timer wakeups in the coordinator horizon
+- **PR #31**: test: verify scheduler timing with three switched-RC circuits
+- **PR #30**: fix: reject negative times before rounding in commit_tick
+- **PR #17**: Bump Repo Skills 0.29.27 -> 0.29.29
+- **PR #28**: feat: add deterministic mixed-signal synchronization coordinator
+- **Issue #23** (closed): Deliver receiver timer expiries to digital feedback before the scheduler advances past them
+- **Issue #1** (closed): Add licence gate and deterministic mixed-signal event/continuous-time synchronization scheduler with switched-RC oracle tests
+- **Issue #9** (closed): Verify mixed-signal scheduler with switched-RC analytical oracle circuits
+- **Issue #29** (closed): Reject negative fractional times in scheduler commit_tick
+- **Issue #7** (closed): Implement deterministic mixed-signal synchronization engine traits and coordinator
+
 ### 2026-12-21
 
 - **PR #26**: refactor: track the E2L receiver's pending transition with one timer

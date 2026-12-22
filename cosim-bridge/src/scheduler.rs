@@ -42,7 +42,7 @@ use std::num::NonZeroU32;
 /// negative or out-of-range time.
 pub fn commit_tick(time_fs: f64) -> Option<u64> {
     let tick = time_fs.ceil();
-    (tick.is_finite() && tick >= 0.0 && tick < u64::MAX as f64).then_some(tick as u64)
+    (time_fs >= 0.0 && tick.is_finite() && tick < u64::MAX as f64).then_some(tick as u64)
 }
 
 /// A comparator threshold crossing found while advancing an analog engine.
@@ -739,7 +739,10 @@ mod tests {
         assert_eq!(commit_tick(10.9), Some(11));
         assert_eq!(commit_tick(0.25), Some(1));
         assert_eq!(commit_tick((1u64 << 63) as f64), Some(1 << 63));
+        assert_eq!(commit_tick(0.0), Some(0));
+        assert_eq!(commit_tick(-0.0), Some(0));
         assert_eq!(commit_tick(-1.0), None);
+        assert_eq!(commit_tick(-0.5), None);
         assert_eq!(commit_tick(f64::NAN), None);
         assert_eq!(commit_tick(1.0e30), None);
     }

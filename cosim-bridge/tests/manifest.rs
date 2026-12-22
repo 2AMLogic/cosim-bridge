@@ -1052,3 +1052,588 @@ fn a_default_diagnostic_cap_bounds_a_manifest_with_many_errors() {
         (4, true, 0)
     );
 }
+
+/// `text` with the stop time and the timescale of a fixture replaced, kept as
+/// raw text so that no number passes through a float on the way in.
+fn with_stop_time(text: &str, timescale: &str, stop_time: &str) -> String {
+    let toml = text.contains("stop_time = 1000");
+    let (old_scale, new_scale, old_stop, new_stop) = if toml {
+        (
+            "timescale = \"1ps\"".to_string(),
+            format!("timescale = \"{timescale}\""),
+            "stop_time = 1000".to_string(),
+            format!("stop_time = {stop_time}"),
+        )
+    } else {
+        (
+            "\"timescale\": \"1ps\"".to_string(),
+            format!("\"timescale\": \"{timescale}\""),
+            "\"stop_time\": 1000".to_string(),
+            format!("\"stop_time\": {stop_time}"),
+        )
+    };
+    assert!(text.contains(&old_scale) && text.contains(&old_stop));
+    text.replace(&old_scale, &new_scale)
+        .replace(&old_stop, &new_stop)
+}
+
+type Parse = fn(&str) -> Result<Manifest, Report>;
+
+const FORMS: [(&str, &str, Parse); 2] = [
+    ("TOML", SINGLE_DOMAIN_TOML, parse_toml),
+    ("JSON", SINGLE_DOMAIN_JSON, parse_json),
+];
+
+#[test]
+fn a_time_keeps_every_digit_the_document_spelled() {
+    for (form, text, parse) in FORMS {
+        let manifest = parse(&with_stop_time(text, "1fs", "9007199254740993.0"))
+            .unwrap_or_else(|report| panic!("{form}: {}", report.to_json()));
+        assert_eq!(manifest.stop_time_fs, 9_007_199_254_740_993, "{form}");
+
+        let report = parse(&with_stop_time(text, "1fs", "1.00000000000000001"))
+            .expect_err("not a whole number of femtoseconds");
+        assert_eq!(codes(&report), [Code::TimeNotRepresentable], "{form}");
+        assert!(is_reported(
+            &report,
+            Code::TimeNotRepresentable,
+            "stop_time"
+        ));
+    }
+}
+
+#[test]
+fn a_missing_timescale_is_reported() {
+    let json = r#"{"stop_time":0,"profiles":{},"supply_domains":[],"bindings":[]}"#;
+    let toml = "stop_time = 0\nsupply_domains = []\nbindings = []\n[profiles]\n";
+    for (form, text, parse) in [
+        ("JSON", json, parse_json as Parse),
+        ("TOML", toml, parse_toml),
+    ] {
+        let report = parse(text).expect_err("rejected");
+        assert_eq!(codes(&report), [Code::MissingField], "{form}");
+        assert!(is_reported(&report, Code::MissingField, "timescale"));
+        assert_eq!((report.total, report.truncated), (1, false), "{form}");
+    }
+    let report = Manifest::from_json(json, Limits { max_diagnostics: 0 }).expect_err("rejected");
+    assert_eq!(
+        (report.total, report.truncated, report.diagnostics.len()),
+        (1, true, 0)
+    );
+}
+
+#[test]
+fn a_type_error_does_not_hide_the_other_errors_of_a_driver() {
+    let report = rejected_after(|v| {
+        v["profiles"]["clk"]["v_low"] = json!("bad");
+        v["profiles"]["clk"]["r_out_low"] = json!(-1);
+        v["profiles"]["clk"]["t_rise"] = json!(-1);
+    });
+    assert_eq!(report.total, 3, "{}", report.to_json());
+    assert!(is_reported(
+        &report,
+        Code::InvalidType,
+        "profiles.clk.v_low"
+    ));
+    assert!(is_reported(
+        &report,
+        Code::NegativeResistance,
+        "profiles.clk.r_out_low"
+    ));
+    assert!(is_reported(
+        &report,
+        Code::NegativeTime,
+        "profiles.clk.t_rise"
+    ));
+}
+
+#[test]
+fn a_time_is_converted_from_its_decimal_in_both_forms() {
+    let fs = |form: &str, text: &str, parse: Parse, timescale: &str, stop_time: &str| {
+        parse(&with_stop_time(text, timescale, stop_time))
+            .unwrap_or_else(|report| panic!("{form} {stop_time}: {}", report.to_json()))
+            .stop_time_fs
+    };
+    for (form, text, parse) in FORMS {
+        assert_eq!(fs(form, text, parse, "1ps", "1e3"), 1_000_000);
+        assert_eq!(fs(form, text, parse, "1ps", "2.5E-1"), 250);
+        assert_eq!(fs(form, text, parse, "100ps", "1.5e+2"), 15_000_000);
+        assert_eq!(fs(form, text, parse, "1fs", "-0.0"), 0);
+        assert_eq!(
+            fs(form, text, parse, "1fs", "18446744073709551615"),
+            u64::MAX
+        );
+        assert_eq!(
+            fs(form, text, parse, "1s", "18446.744073709551615"),
+            u64::MAX
+        );
+
+        // A float would turn each of these into a time that is accepted.
+        for (timescale, stop_time, code) in [
+            ("1fs", "18446744073709551616", Code::TimeNotRepresentable),
+            ("1s", "18446.744073709551616", Code::TimeNotRepresentable),
+            ("1s", "1e-400", Code::TimeNotRepresentable),
+            (
+                "1ps",
+                "0.00049999999999999999999",
+                Code::TimeNotRepresentable,
+            ),
+            ("1fs", "-1e-400", Code::NegativeTime),
+            ("1s", "-0.000000000000000000001", Code::NegativeTime),
+        ] {
+            let report = parse(&with_stop_time(text, timescale, stop_time))
+                .expect_err("the stop time should be rejected");
+            assert_eq!(codes(&report), [code], "{form} {stop_time}");
+            assert!(is_reported(&report, code, "stop_time"));
+        }
+    }
+
+    // The same conversion serves the times of a profile.
+    let toml = with_stop_time(SINGLE_DOMAIN_TOML, "1fs", "0")
+        .replace("t_rise = 20", "t_rise = 9007199254740993.0");
+    let json = with_stop_time(SINGLE_DOMAIN_JSON, "1fs", "0")
+        .replace("\"t_rise\": 20", "\"t_rise\": 9007199254740993.0");
+    for manifest in [accepted(&toml), parse_json(&json).expect("JSON accepted")] {
+        let Some(Profile::L2e(clk)) = manifest.profiles.get("clk") else {
+            panic!("`clk` should be an `l2e` profile");
+        };
+        assert_eq!(clk.t_rise_fs, 9_007_199_254_740_993);
+    }
+
+    // Spellings only TOML has.
+    for (stop_time, femtoseconds) in [("1_000", 1_000_000), ("+5", 5_000), ("0x10", 16_000)] {
+        let manifest = accepted(&with_stop_time(SINGLE_DOMAIN_TOML, "1ps", stop_time));
+        assert_eq!(manifest.stop_time_fs, femtoseconds, "{stop_time}");
+    }
+    for stop_time in ["inf", "nan", "1979-05-27"] {
+        let report = rejected(&with_stop_time(SINGLE_DOMAIN_TOML, "1ps", stop_time));
+        assert_eq!(codes(&report), [Code::InvalidType], "{stop_time}");
+    }
+}
+
+#[test]
+fn a_number_that_is_not_a_time_rounds_once_in_both_forms() {
+    // The nearest `f64` to this literal is 9007199254740992; the two readers
+    // did not agree on it while each rounded with its own conversion.
+    let toml = SINGLE_DOMAIN_TOML.replace(
+        "r_off = 1.0e9\nc_load = 1.0e-12",
+        "r_off = 9007199254740993.0\nc_load = 1.0e-12",
+    );
+    let json = SINGLE_DOMAIN_JSON.replace(
+        "\"r_off\": 1.0e9,\n      \"c_load\": 1.0e-12",
+        "\"r_off\": 9007199254740993.0,\n      \"c_load\": 1.0e-12",
+    );
+    assert!(toml.contains("9007199254740993.0") && json.contains("9007199254740993.0"));
+    let toml = accepted(&toml);
+    let json = parse_json(&json).expect("JSON accepted");
+    assert_eq!(toml, json);
+    let Some(Profile::L2e(clk)) = toml.profiles.get("clk") else {
+        panic!("`clk` should be an `l2e` profile");
+    };
+    assert_eq!(clk.r_off, 9_007_199_254_740_992.0);
+
+    for (form, text, parse) in FORMS {
+        let report = parse(&text.replace("1.0e9", "1.0e999")).expect_err("out of range");
+        assert_eq!(codes(&report), [Code::SyntaxError], "{form}");
+    }
+}
+
+/// The pointer of every field of `value`, as its table and its key.
+fn fields(value: &Value, pointer: &str, found: &mut Vec<(String, String)>) {
+    match value {
+        Value::Object(table) => {
+            for (key, item) in table {
+                found.push((pointer.to_string(), key.clone()));
+                fields(item, &format!("{pointer}/{key}"), found);
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                fields(item, &format!("{pointer}/{index}"), found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The diagnostic path of a JSON pointer: `/bindings/0/profile` is
+/// `bindings[0].profile`.
+fn diagnostic_path(pointer: &str) -> String {
+    let mut path = String::new();
+    for segment in pointer.split('/').skip(1) {
+        if segment.parse::<usize>().is_ok() {
+            path.push_str(&format!("[{segment}]"));
+        } else {
+            if !path.is_empty() {
+                path.push('.');
+            }
+            path.push_str(segment);
+        }
+    }
+    path
+}
+
+#[test]
+fn a_rejected_manifest_always_says_why() {
+    let document: Value = serde_json::from_str(SINGLE_DOMAIN_JSON).unwrap();
+    let mut found = Vec::new();
+    fields(&document, "", &mut found);
+    assert!(found.len() > 40);
+
+    // Without a field, the manifest is either still valid or says what is wrong.
+    let mut optional = Vec::new();
+    for (table, key) in &found {
+        let mut edited = document.clone();
+        let fields = edited.pointer_mut(table).unwrap().as_object_mut().unwrap();
+        fields.remove(key);
+        for limits in [Limits::default(), Limits { max_diagnostics: 0 }] {
+            match Manifest::from_json(&edited.to_string(), limits) {
+                Ok(_) => optional.push(format!("{table}/{key}")),
+                Err(report) => {
+                    assert!(report.total > 0, "{table}/{key}");
+                    assert_eq!(
+                        report.diagnostics.is_empty(),
+                        limits.max_diagnostics == 0,
+                        "{table}/{key}"
+                    );
+                }
+            }
+        }
+    }
+    optional.dedup();
+    assert_eq!(
+        optional,
+        [
+            "/bindings",
+            "/profiles/clk/x_policy",
+            "/profiles/rx/t_x_grace"
+        ]
+    );
+
+    // A field of the wrong type is reported at its own path.
+    for (table, key) in &found {
+        let pointer = format!("{table}/{key}");
+        let mut edited = document.clone();
+        *edited.pointer_mut(&pointer).unwrap() = json!(true);
+        let report = parse_json(&edited.to_string()).expect_err("rejected");
+        assert!(
+            is_reported(&report, Code::InvalidType, &diagnostic_path(&pointer)),
+            "{pointer}: {}",
+            report.to_json()
+        );
+    }
+}
+
+#[test]
+fn every_malformed_field_of_a_manifest_is_reported_in_one_pass() {
+    let mut document: Value = serde_json::from_str(SINGLE_DOMAIN_JSON).unwrap();
+    let mut found = Vec::new();
+    fields(&document, "", &mut found);
+    // A profile's `kind` says which fields it has, so it stays.
+    let leaves: Vec<String> = found
+        .iter()
+        .map(|(table, key)| format!("{table}/{key}"))
+        .filter(|pointer| {
+            let value = document.pointer(pointer).unwrap();
+            !value.is_object() && !value.is_array() && !pointer.ends_with("/kind")
+        })
+        .collect();
+    for pointer in &leaves {
+        *document.pointer_mut(pointer).unwrap() = json!(true);
+    }
+    let report = parse_json(&document.to_string()).expect_err("rejected");
+    assert_eq!(leaves.len(), 46);
+    assert_eq!(report.total, leaves.len(), "{}", report.to_json());
+    for pointer in &leaves {
+        assert!(
+            is_reported(&report, Code::InvalidType, &diagnostic_path(pointer)),
+            "{pointer}"
+        );
+    }
+}
+
+#[test]
+fn a_malformed_field_does_not_hide_the_other_errors_of_a_receiver() {
+    let report = rejected_after(|v| {
+        v["profiles"]["rx"] = json!({
+            "kind": "e2l",
+            "v_il": "bad",
+            "v_ih": { "supply_relative": 1.5 },
+            "t_glitch": -5,
+            "t_x_grace": -1,
+            "hysteresis": 0.1
+        });
+    });
+    assert_eq!(report.total, 5, "{}", report.to_json());
+    assert!(is_reported(&report, Code::InvalidType, "profiles.rx.v_il"));
+    assert!(is_reported(
+        &report,
+        Code::InvalidParameter,
+        "profiles.rx.v_ih"
+    ));
+    assert!(is_reported(
+        &report,
+        Code::NegativeTime,
+        "profiles.rx.t_glitch"
+    ));
+    assert!(is_reported(
+        &report,
+        Code::NegativeTime,
+        "profiles.rx.t_x_grace"
+    ));
+    assert!(is_reported(
+        &report,
+        Code::UnknownField,
+        "profiles.rx.hysteresis"
+    ));
+}
+
+#[test]
+fn a_malformed_field_does_not_hide_the_other_errors_of_a_bidirectional_pin() {
+    let report = rejected_after(|v| {
+        let pin = &mut v["profiles"]["pin"];
+        pin["mode"] = json!(5);
+        pin["pull"] = json!("up");
+        pin["driver"]["v_low"] = json!("bad");
+        pin["driver"]["r_off"] = json!(-1.0);
+        pin["driver"]["t_fall"] = json!(-1);
+        pin["driver"]["slew"] = json!(1);
+        pin["receiver"]["v_il"] = json!([]);
+        pin["receiver"]["t_glitch"] = json!(-1);
+        pin["receiver"]["hysteresis"] = json!(0.1);
+    });
+    assert_eq!(report.total, 9, "{}", report.to_json());
+    for (code, path) in [
+        (Code::InvalidType, "profiles.pin.mode"),
+        (Code::UnknownField, "profiles.pin.pull"),
+        (Code::InvalidType, "profiles.pin.driver.v_low"),
+        (Code::NegativeResistance, "profiles.pin.driver.r_off"),
+        (Code::NegativeTime, "profiles.pin.driver.t_fall"),
+        (Code::UnknownField, "profiles.pin.driver.slew"),
+        (Code::InvalidType, "profiles.pin.receiver.v_il"),
+        (Code::NegativeTime, "profiles.pin.receiver.t_glitch"),
+        (Code::UnknownField, "profiles.pin.receiver.hysteresis"),
+    ] {
+        assert!(is_reported(&report, code, path), "{code} at {path}");
+    }
+
+    // Without a driver table the receiver is still checked, and the other
+    // way round.
+    let report = rejected_after(|v| {
+        let pin = v["profiles"]["pin"].as_object_mut().unwrap();
+        pin.remove("driver");
+        pin["receiver"]["t_glitch"] = json!(-1);
+    });
+    assert_eq!(codes(&report), [Code::MissingField, Code::NegativeTime]);
+    let report = rejected_after(|v| {
+        let pin = v["profiles"]["pin"].as_object_mut().unwrap();
+        pin.insert("receiver".into(), json!("rx"));
+        pin["driver"]["r_out_low"] = json!(-1.0);
+    });
+    assert_eq!(
+        codes(&report),
+        [Code::InvalidType, Code::NegativeResistance]
+    );
+}
+
+#[test]
+fn a_malformed_field_does_not_hide_the_other_errors_of_a_supply_domain() {
+    let report = rejected_after(|v| {
+        v["supply_domains"][0] = json!({
+            "name": "core",
+            "nominal_voltage": 0.0,
+            "vss_net": 7,
+            "vref_net": "VREF"
+        });
+    });
+    assert_eq!(report.total, 4, "{}", report.to_json());
+    for (code, path) in [
+        (Code::InvalidParameter, "supply_domains[0].nominal_voltage"),
+        (Code::MissingField, "supply_domains[0].vdd_net"),
+        (Code::InvalidType, "supply_domains[0].vss_net"),
+        (Code::UnknownField, "supply_domains[0].vref_net"),
+    ] {
+        assert!(is_reported(&report, code, path), "{code} at {path}");
+    }
+
+    // A domain that is declared but malformed is not an undeclared one, and
+    // its name still collides with a second declaration.
+    let report = rejected_after(|v| {
+        v["supply_domains"] = json!([
+            { "name": "core", "nominal_voltage": 1.2, "vdd_net": "VDD" },
+            { "name": "core", "nominal_voltage": 3.3, "vdd_net": "VDDIO", "vss_net": "VSSIO" }
+        ]);
+    });
+    assert_eq!(codes(&report), [Code::DuplicateName, Code::MissingField]);
+    assert!(is_reported(
+        &report,
+        Code::DuplicateName,
+        "supply_domains[1].name"
+    ));
+    assert!(is_reported(
+        &report,
+        Code::MissingField,
+        "supply_domains[0].vss_net"
+    ));
+}
+
+#[test]
+fn a_malformed_field_does_not_hide_the_other_errors_of_a_binding() {
+    let report = rejected_after(|v| {
+        v["bindings"][0] = json!({
+            "bits": "1:0",
+            "direction": "l2e",
+            "profile": "lvcmos",
+            "analog_node": "clk_core",
+            "supply_domain": "vcx",
+            "drive": "strong"
+        });
+    });
+    assert_eq!(report.total, 5, "{}", report.to_json());
+    for (code, path) in [
+        (Code::MissingField, "bindings[0].digital_port"),
+        (Code::UnknownField, "bindings[0].drive"),
+        (Code::UnknownProfile, "bindings[0].profile"),
+        (Code::UnknownSupplyDomain, "bindings[0].supply_domain"),
+        (Code::WidthMismatch, "bindings[0].analog_node"),
+    ] {
+        assert!(is_reported(&report, code, path), "{code} at {path}");
+    }
+
+    // Each node of a list is checked, and a malformed node is still a node:
+    // it is no width mismatch.
+    let report = rejected_after(|v| {
+        let binding = v["bindings"][0].as_object_mut().unwrap();
+        binding.remove("analog_node");
+        binding.insert("bits".into(), json!("2:0"));
+        binding.insert("analog_nodes".into(), json!([1, "clk_core", ""]));
+    });
+    assert_eq!(codes(&report), [Code::InvalidType, Code::InvalidValue]);
+    assert!(is_reported(
+        &report,
+        Code::InvalidType,
+        "bindings[0].analog_nodes[0]"
+    ));
+    assert!(is_reported(
+        &report,
+        Code::InvalidValue,
+        "bindings[0].analog_nodes[2]"
+    ));
+    let report = rejected_after(|v| v["bindings"][0]["analog_node"] = json!(5));
+    assert_eq!(codes(&report), [Code::InvalidType]);
+
+    // The direction is checked without a supply domain, and the supply
+    // domain without a direction.
+    let report = rejected_after(|v| {
+        let binding = v["bindings"][0].as_object_mut().unwrap();
+        binding.remove("supply_domain");
+        binding.insert("profile".into(), json!("rx"));
+    });
+    assert_eq!(codes(&report), [Code::InvalidValue, Code::MissingField]);
+    let report = rejected_after(|v| {
+        let binding = v["bindings"][0].as_object_mut().unwrap();
+        binding.remove("direction");
+        binding.insert("supply_domain".into(), json!("vcx"));
+    });
+    assert_eq!(
+        codes(&report),
+        [Code::MissingField, Code::UnknownSupplyDomain]
+    );
+}
+
+#[test]
+fn a_malformed_binding_still_counts_as_a_driver() {
+    let report = rejected_after(|v| {
+        v["bindings"][1] = json!({
+            "direction": "l2e",
+            "profile": "clk",
+            "analog_nodes": ["clk_core", 3, "clk_core"],
+            "bits": "2:0",
+            "supply_domain": "core"
+        });
+    });
+    assert_eq!(report.total, 4, "{}", report.to_json());
+    for (code, path) in [
+        (Code::MissingField, "bindings[1].digital_port"),
+        (Code::InvalidType, "bindings[1].analog_nodes[1]"),
+        (Code::DuplicateL2eDriver, "bindings[1].analog_nodes[0]"),
+        (Code::DuplicateL2eDriver, "bindings[1].analog_nodes[2]"),
+    ] {
+        assert!(is_reported(&report, code, path), "{code} at {path}");
+    }
+}
+
+#[test]
+fn a_binding_is_checked_against_the_intact_parts_of_a_malformed_profile() {
+    // The kind of `clk` is known, so the direction is still checked.
+    let report = rejected_after(|v| {
+        v["profiles"]["clk"]["v_low"] = json!("bad");
+        v["bindings"][0]["direction"] = json!("e2l");
+    });
+    assert_eq!(codes(&report), [Code::InvalidType, Code::InvalidValue]);
+    assert!(is_reported(
+        &report,
+        Code::InvalidValue,
+        "bindings[0].direction"
+    ));
+
+    // The thresholds of `rx` are intact, so the mixed pair is still ordered
+    // against the supply of its binding.
+    let report = rejected_after(|v| {
+        v["profiles"]["rx"]["v_il"] = json!(0.9);
+        v["profiles"]["rx"]["t_glitch"] = json!(-5);
+    });
+    assert_eq!(
+        codes(&report),
+        [Code::NegativeTime, Code::ThresholdsUnordered]
+    );
+    assert!(is_reported(
+        &report,
+        Code::ThresholdsUnordered,
+        "bindings[1].profile"
+    ));
+
+    // So are those of the receiver of a pin whose driver is malformed.
+    let report = rejected_after(|v| {
+        let pin = &mut v["profiles"]["pin"];
+        pin["driver"]["c_load"] = json!("1p");
+        pin["receiver"]["v_il"] = json!(0.9);
+    });
+    assert_eq!(
+        codes(&report),
+        [Code::InvalidType, Code::ThresholdsUnordered]
+    );
+    assert!(is_reported(
+        &report,
+        Code::ThresholdsUnordered,
+        "bindings[2].profile"
+    ));
+
+    // A profile with no kind is still a declared profile.
+    let report = rejected_after(|v| {
+        v["profiles"]["clk"].as_object_mut().unwrap().remove("kind");
+    });
+    assert_eq!(codes(&report), [Code::MissingField]);
+}
+
+#[test]
+fn a_missing_timescale_does_not_hide_the_other_errors() {
+    let report = rejected_after(|v| {
+        let root = v.as_object_mut().unwrap();
+        root.remove("timescale");
+        root.insert("stop_time".into(), json!(-1));
+        v["profiles"]["clk"]["t_rise"] = json!(-1);
+        v["profiles"]["clk"]["r_out_low"] = json!(-1.0);
+        v["bindings"][0]["supply_domain"] = json!("vcx");
+    });
+    assert_eq!(report.total, 5, "{}", report.to_json());
+    for (code, path) in [
+        (Code::MissingField, "timescale"),
+        (Code::NegativeTime, "stop_time"),
+        (Code::NegativeTime, "profiles.clk.t_rise"),
+        (Code::NegativeResistance, "profiles.clk.r_out_low"),
+        (Code::UnknownSupplyDomain, "bindings[0].supply_domain"),
+    ] {
+        assert!(is_reported(&report, code, path), "{code} at {path}");
+    }
+}

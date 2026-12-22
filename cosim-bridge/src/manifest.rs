@@ -34,8 +34,14 @@
 //! written in the document times one timescale unit. A time must be a whole
 //! number of femtoseconds; nothing is rounded. `12.5` under `1ps` is 12 500 fs,
 //! while `0.0005` under `1ps` is rejected with
-//! [`Code::TimeNotRepresentable`]. The conversion is exact decimal
-//! arithmetic, not floating-point multiplication.
+//! [`Code::TimeNotRepresentable`]. The conversion is exact decimal arithmetic
+//! on the number as the document spelled it, exponent included, and never
+//! passes through a float: `9007199254740993.0` under `1fs` is
+//! 9 007 199 254 740 993 fs, and `1.00000000000000001` is rejected.
+//!
+//! Every other number is rounded once, to the nearest `f64`, by one
+//! conversion for both text forms. A number whose magnitude is beyond `f64`
+//! is a syntax error.
 //!
 //! # Electrical rules
 //!
@@ -67,15 +73,25 @@
 //! diagnostics sorted by code, then path, then message, deduplicated, and cut
 //! to [`Limits::max_diagnostics`]. The report gives the total count and a
 //! `truncated` flag, and serializes to a fixed JSON document.
+//!
+//! One pass reports every problem it can. A field that is missing or
+//! malformed is reported, and the other fields of its table are still checked;
+//! only a rule that needs that field is skipped. A profile or supply domain
+//! that is declared but malformed is still a declared one to the bindings
+//! that name it.
 
 use crate::connect::bidir::{self, Bidir, Mode};
 use crate::connect::e2l::{self, E2lReceiver, Sample, Threshold};
 use crate::connect::l2e::{self, L2eDriver, XPolicy};
 use serde::ser::{SerializeStruct, Serializer};
 use serde::Serialize;
-use serde_json::{Map, Number, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use serde_json::value::RawValue;
+use serde_json::Value;
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
 use std::fmt;
+use toml::de::{DeTable, DeValue};
+use toml::Spanned;
 
 /// The default cap on the diagnostics a [`Report`] carries.
 pub const DEFAULT_MAX_DIAGNOSTICS: usize = 100;
@@ -544,26 +560,83 @@ fn parse_bits(text: &str) -> Option<BitSlice> {
     }
 }
 
-/// The exact decimal text of a number: integers exactly, and a float by its
-/// shortest round-tripping decimal, which is what the document spelled.
-fn decimal_text(number: &Number) -> String {
-    if let Some(integer) = number.as_i64() {
-        return integer.to_string();
+/// A number as the document spelled it, with the `f64` nearest to it.
+#[derive(Clone, Debug, PartialEq)]
+struct Literal {
+    /// The decimal: `[-]digits[.digits][(e|E)[+|-]digits]`.
+    text: String,
+    /// `text` rounded once, to the nearest `f64`. Always finite.
+    value: f64,
+}
+
+impl Literal {
+    /// The literal of a decimal, or `None` when its magnitude is beyond `f64`.
+    fn new(text: &str) -> Option<Self> {
+        let value: f64 = text.parse().ok()?;
+        value.is_finite().then(|| Self {
+            text: text.to_string(),
+            value,
+        })
     }
-    if let Some(integer) = number.as_u64() {
-        return integer.to_string();
+}
+
+/// A document value. Both text forms are read into this one tree, so one
+/// validator serves both and equivalent documents give equal manifests. A
+/// number stays the decimal the document spelled until a field decides what it
+/// means, so a time is never rounded on the way in.
+#[derive(Clone, Debug, PartialEq)]
+enum Node {
+    /// JSON `null`.
+    Null,
+    /// TOML `nan` or `inf`.
+    NotFinite,
+    /// A TOML date or time.
+    Datetime,
+    Bool(bool),
+    Number(Literal),
+    String(String),
+    Array(Vec<Node>),
+    Table(Table),
+}
+
+type Table = BTreeMap<String, Node>;
+
+/// Whether a decimal literal is below zero; `-0` and `-0.0e5` are not.
+fn is_negative(text: &str) -> bool {
+    text.strip_prefix('-').is_some_and(|magnitude| {
+        magnitude
+            .bytes()
+            .take_while(|byte| !matches!(byte, b'e' | b'E'))
+            .any(|byte| matches!(byte, b'1'..=b'9'))
+    })
+}
+
+/// The exponent of a decimal literal. One beyond `i64` saturates: a literal
+/// would need more digits than a document can hold for that to change whether
+/// its value fits.
+fn decimal_exponent(text: &str) -> Option<i64> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
     }
-    number
-        .as_f64()
-        .map(|float| float.to_string())
-        .unwrap_or_default()
+    let magnitude = digits.parse().unwrap_or(i64::MAX);
+    Some(if negative { -magnitude } else { magnitude })
 }
 
 /// `text` timescale units as a whole number of femtoseconds, or `None` when
-/// the product is not a whole number or does not fit.
+/// the product is not a whole number or does not fit. `text` is a decimal
+/// literal, `[-]digits[.digits][(e|E)[+|-]digits]`, and its sign is ignored.
+/// The arithmetic is exact: no digit of the literal is rounded away.
 fn scale_decimal(text: &str, unit: Unit) -> Option<u64> {
     let text = text.strip_prefix('-').unwrap_or(text);
-    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, decimal_exponent(exponent)?),
+        None => (text, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     if whole.is_empty()
         || !whole
             .bytes()
@@ -572,17 +645,27 @@ fn scale_decimal(text: &str, unit: Unit) -> Option<u64> {
     {
         return None;
     }
-    let digits: u128 = format!("{whole}{fraction}").parse().ok()?;
-    if digits == 0 {
+    // The value is `digits * 10^shift` units, with the zeros at either end of
+    // the digits folded away. What is left has no factor of ten, so more than
+    // 38 digits of it (the most `u128` always holds) can only be a value that
+    // is not whole or does not fit, and failing to parse them is the answer.
+    let digits = format!("{whole}{fraction}");
+    let digits = digits.trim_start_matches('0');
+    let significant = digits.trim_end_matches('0');
+    if significant.is_empty() {
         return Some(0);
     }
+    let shift = exponent
+        .saturating_sub(i64::try_from(fraction.len()).ok()?)
+        .saturating_add(i64::try_from(digits.len() - significant.len()).ok()?)
+        .saturating_add(i64::from(unit.exponent));
+    let digits: u128 = significant.parse().ok()?;
     let digits = digits.checked_mul(u128::from(unit.magnitude))?;
-    let exponent = i64::from(unit.exponent) - fraction.len() as i64;
-    let value = if exponent >= 0 {
-        let power = 10u128.checked_pow(u32::try_from(exponent).ok()?)?;
+    let value = if shift >= 0 {
+        let power = 10u128.checked_pow(u32::try_from(shift).ok()?)?;
         digits.checked_mul(power)?
     } else {
-        let divisor = 10u128.checked_pow(u32::try_from(-exponent).ok()?)?;
+        let divisor = 10u128.checked_pow(u32::try_from(shift.unsigned_abs()).ok()?)?;
         if digits % divisor != 0 {
             return None;
         }
@@ -607,41 +690,170 @@ fn position(text: &str, offset: usize) -> (usize, usize) {
     (line, before[start..].chars().count() + 1)
 }
 
-fn read(text: &str, format: Format) -> Result<Value, Diagnostic> {
-    match format {
-        Format::Toml => toml::from_str(text).map_err(|error: toml::de::Error| {
-            let at = error
-                .span()
-                .map(|span| {
-                    let (line, column) = position(text, span.start);
-                    format!(" at line {line}, column {column}")
-                })
-                .unwrap_or_default();
-            syntax_error(format!("invalid TOML{at}: {}", error.message()))
-        }),
-        Format::Json => serde_json::from_str(text)
-            .map_err(|error| syntax_error(format!("invalid JSON: {error}"))),
+/// What is wrong with a document that cannot be read, and the byte offset of
+/// it when the reader knows one.
+type Unreadable = (Option<usize>, String);
+
+fn read(text: &str, format: Format) -> Result<Node, Diagnostic> {
+    let (form, node) = match format {
+        Format::Toml => ("TOML", read_toml(text)),
+        Format::Json => ("JSON", read_json(text)),
+    };
+    node.map_err(|(offset, message)| {
+        let at = offset
+            .map(|offset| {
+                let (line, column) = position(text, offset);
+                format!(" at line {line}, column {column}")
+            })
+            .unwrap_or_default();
+        syntax_error(format!("invalid {form}{at}: {message}"))
+    })
+}
+
+fn read_toml(text: &str) -> Result<Node, Unreadable> {
+    let document = DeTable::parse(text).map_err(|error| {
+        (
+            error.span().map(|span| span.start),
+            error.message().to_string(),
+        )
+    })?;
+    toml_table(document.get_ref())
+}
+
+fn toml_table(table: &DeTable<'_>) -> Result<Node, Unreadable> {
+    table
+        .iter()
+        .map(|(key, value)| Ok((key.get_ref().to_string(), toml_node(value)?)))
+        .collect::<Result<Table, Unreadable>>()
+        .map(Node::Table)
+}
+
+fn toml_node(value: &Spanned<DeValue<'_>>) -> Result<Node, Unreadable> {
+    let out_of_range = || (Some(value.span().start), "number out of range".to_string());
+    // The parser hands a number over without its `_` separators; a leading
+    // `+` is the only other spelling a decimal literal does not have.
+    let number = |text: &str| {
+        Literal::new(text.strip_prefix('+').unwrap_or(text))
+            .map(Node::Number)
+            .ok_or_else(out_of_range)
+    };
+    match value.get_ref() {
+        DeValue::String(text) => Ok(Node::String(text.to_string())),
+        DeValue::Integer(integer) if integer.radix() == 10 => number(integer.as_str()),
+        DeValue::Integer(integer) => u128::from_str_radix(integer.as_str(), integer.radix())
+            .map_err(|_| out_of_range())
+            .and_then(|integer| number(&integer.to_string())),
+        DeValue::Float(float) => match float.as_str() {
+            text if text.ends_with("inf") || text.ends_with("nan") => Ok(Node::NotFinite),
+            text => number(text),
+        },
+        DeValue::Boolean(value) => Ok(Node::Bool(*value)),
+        DeValue::Datetime(_) => Ok(Node::Datetime),
+        DeValue::Array(items) => items
+            .iter()
+            .map(toml_node)
+            .collect::<Result<_, _>>()
+            .map(Node::Array),
+        DeValue::Table(table) => toml_table(table),
+    }
+}
+
+fn read_json(text: &str) -> Result<Node, Unreadable> {
+    let unreadable = |error: serde_json::Error| (None, error.to_string());
+    // The first read is the syntax check, with the positions, nesting limit
+    // and number range of `serde_json`. Its tree holds each number as a float,
+    // so the second read keeps the text of every value instead.
+    serde_json::from_str::<Value>(text).map_err(unreadable)?;
+    json_node(serde_json::from_str(text).map_err(unreadable)?)
+}
+
+fn json_node(raw: &RawValue) -> Result<Node, Unreadable> {
+    let unreadable = |error: serde_json::Error| (None, error.to_string());
+    let text = raw.get();
+    match text.as_bytes().first() {
+        Some(b'{') => serde_json::from_str::<BTreeMap<String, &RawValue>>(text)
+            .map_err(unreadable)?
+            .into_iter()
+            .map(|(key, value)| Ok((key, json_node(value)?)))
+            .collect::<Result<Table, Unreadable>>()
+            .map(Node::Table),
+        Some(b'[') => serde_json::from_str::<Vec<&RawValue>>(text)
+            .map_err(unreadable)?
+            .into_iter()
+            .map(json_node)
+            .collect::<Result<_, _>>()
+            .map(Node::Array),
+        Some(b'"') => serde_json::from_str(text)
+            .map(Node::String)
+            .map_err(unreadable),
+        Some(b't') => Ok(Node::Bool(true)),
+        Some(b'f') => Ok(Node::Bool(false)),
+        Some(b'n') => Ok(Node::Null),
+        _ => Literal::new(text)
+            .map(Node::Number)
+            .ok_or_else(|| (None, format!("number `{text}` out of range"))),
     }
 }
 
 struct Builder {
-    format: Format,
     unit: Option<Unit>,
     diags: Vec<Diagnostic>,
 }
 
-/// A parsed binding with the paths its diagnostics refer to.
+/// The numbers of a driver profile as read. A field is `None` when the
+/// document gives no valid value for it, which a diagnostic at that field
+/// already says; only the rules that need it are skipped.
+#[derive(Clone, Copy)]
+struct DriverNumbers {
+    v_low: Option<f64>,
+    v_high: Option<f64>,
+    r_out_low: Option<f64>,
+    r_out_high: Option<f64>,
+    r_off: Option<f64>,
+    c_load: Option<f64>,
+}
+
+/// A declared profile as its bindings see it. Each part is `None` when the
+/// document does not give it validly, so a binding is still checked against
+/// the parts that are intact.
+#[derive(Clone, Copy, Default)]
+struct Declared {
+    kind: Option<Direction>,
+    /// `(v_il, v_ih)` of an `e2l` profile, or of the receiver of a `bidir` one.
+    thresholds: Option<(Threshold, Threshold)>,
+}
+
+/// The supply domains by name, each with its nominal voltage where the
+/// document gives a valid one. A domain declared with another field malformed
+/// is still a declared domain.
+type DeclaredDomains = BTreeMap<String, Option<f64>>;
+
+/// A binding as read, with the paths its diagnostics refer to.
 struct Placed {
-    binding: Binding,
     path: String,
+    port: Option<String>,
+    direction: Option<Direction>,
+    /// One entry per bound node, `None` for a malformed one.
+    nodes: Vec<Option<String>>,
     nodes_path: String,
     listed: bool,
+    /// The binding, when every field of it is valid.
+    binding: Option<Binding>,
+}
+
+impl Placed {
+    /// The binding as a diagnostic names it.
+    fn label(&self) -> String {
+        match &self.port {
+            Some(port) => format!("`{}` (`{port}`)", self.path),
+            None => format!("`{}`", self.path),
+        }
+    }
 }
 
 impl Builder {
-    fn new(format: Format) -> Self {
+    fn new() -> Self {
         Self {
-            format,
             unit: None,
             diags: Vec::new(),
         }
@@ -676,17 +888,16 @@ impl Builder {
         }
     }
 
-    fn unexpected(&mut self, value: &Value, path: &str, expected: &str) {
+    fn unexpected(&mut self, value: &Node, path: &str, expected: &str) {
         let found = match value {
-            Value::Null if self.format == Format::Toml => {
-                "`nan` or `inf`, which are not finite numbers".to_string()
-            }
-            Value::Null => "`null`".to_string(),
-            Value::Bool(_) => "a boolean".to_string(),
-            Value::Number(_) => "a number".to_string(),
-            Value::String(_) => "a string".to_string(),
-            Value::Array(_) => "an array".to_string(),
-            Value::Object(_) => "a table".to_string(),
+            Node::Null => "`null`",
+            Node::NotFinite => "`nan` or `inf`, which are not finite numbers",
+            Node::Datetime => "a date or time",
+            Node::Bool(_) => "a boolean",
+            Node::Number(_) => "a number",
+            Node::String(_) => "a string",
+            Node::Array(_) => "an array",
+            Node::Table(_) => "a table",
         };
         self.push(
             Code::InvalidType,
@@ -695,9 +906,9 @@ impl Builder {
         );
     }
 
-    fn table<'a>(&mut self, value: &'a Value, path: &str) -> Option<&'a Map<String, Value>> {
+    fn table<'a>(&mut self, value: &'a Node, path: &str) -> Option<&'a Table> {
         match value {
-            Value::Object(table) => Some(table),
+            Node::Table(table) => Some(table),
             _ => {
                 self.unexpected(value, path, "a table");
                 None
@@ -705,9 +916,9 @@ impl Builder {
         }
     }
 
-    fn array<'a>(&mut self, value: &'a Value, path: &str) -> Option<&'a Vec<Value>> {
+    fn array<'a>(&mut self, value: &'a Node, path: &str) -> Option<&'a [Node]> {
         match value {
-            Value::Array(items) => Some(items),
+            Node::Array(items) => Some(items),
             _ => {
                 self.unexpected(value, path, "an array");
                 None
@@ -715,12 +926,7 @@ impl Builder {
         }
     }
 
-    fn required<'a>(
-        &mut self,
-        table: &'a Map<String, Value>,
-        path: &str,
-        key: &str,
-    ) -> Option<&'a Value> {
+    fn required<'a>(&mut self, table: &'a Table, path: &str, key: &str) -> Option<&'a Node> {
         match table.get(key) {
             Some(value) => Some(value),
             None => {
@@ -734,7 +940,7 @@ impl Builder {
         }
     }
 
-    fn unknown_fields(&mut self, table: &Map<String, Value>, path: &str, known: &[&str]) {
+    fn unknown_fields(&mut self, table: &Table, path: &str, known: &[&str]) {
         for key in table.keys().filter(|key| !known.contains(&key.as_str())) {
             self.push(
                 Code::UnknownField,
@@ -744,9 +950,9 @@ impl Builder {
         }
     }
 
-    fn number(&mut self, value: &Value, path: &str) -> Option<f64> {
+    fn number(&mut self, value: &Node, path: &str) -> Option<f64> {
         match value {
-            Value::Number(number) => number.as_f64(),
+            Node::Number(number) => Some(number.value),
             _ => {
                 self.unexpected(value, path, "a finite number");
                 None
@@ -754,13 +960,13 @@ impl Builder {
         }
     }
 
-    fn req_number(&mut self, table: &Map<String, Value>, path: &str, key: &str) -> Option<f64> {
+    fn req_number(&mut self, table: &Table, path: &str, key: &str) -> Option<f64> {
         self.required(table, path, key)
             .and_then(|value| self.number(value, &child(path, key)))
     }
 
-    fn string(&mut self, value: &Value, path: &str) -> Option<String> {
-        let Value::String(text) = value else {
+    fn string(&mut self, value: &Node, path: &str) -> Option<String> {
+        let Node::String(text) = value else {
             self.unexpected(value, path, "a string");
             return None;
         };
@@ -771,23 +977,27 @@ impl Builder {
         Some(text.clone())
     }
 
-    fn req_string(&mut self, table: &Map<String, Value>, path: &str, key: &str) -> Option<String> {
+    fn req_string(&mut self, table: &Table, path: &str, key: &str) -> Option<String> {
         self.required(table, path, key)
             .and_then(|value| self.string(value, &child(path, key)))
     }
 
-    fn strings(&mut self, value: &Value, path: &str) -> Option<Vec<String>> {
+    /// The items of an array of strings, `None` for each malformed one, so
+    /// that every item is checked and the array keeps its length.
+    fn strings(&mut self, value: &Node, path: &str) -> Option<Vec<Option<String>>> {
         let items = self.array(value, path)?;
-        items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| self.string(item, &index_path(path, index)))
-            .collect()
+        Some(
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| self.string(item, &index_path(path, index)))
+                .collect(),
+        )
     }
 
     fn enumerated<T: Copy>(
         &mut self,
-        value: &Value,
+        value: &Node,
         path: &str,
         label: &str,
         options: &[(&str, T)],
@@ -813,13 +1023,12 @@ impl Builder {
         }
     }
 
-    fn time(&mut self, value: &Value, path: &str) -> Option<u64> {
-        let Value::Number(number) = value else {
+    fn time(&mut self, value: &Node, path: &str) -> Option<u64> {
+        let Node::Number(Literal { text, .. }) = value else {
             self.unexpected(value, path, "a time");
             return None;
         };
-        let text = decimal_text(number);
-        if number.as_f64().is_some_and(|float| float < 0.0) {
+        if is_negative(text) {
             self.push(
                 Code::NegativeTime,
                 path,
@@ -828,7 +1037,7 @@ impl Builder {
             return None;
         }
         let unit = self.unit?;
-        match scale_decimal(&text, unit) {
+        match scale_decimal(text, unit) {
             Some(femtoseconds) => Some(femtoseconds),
             None => {
                 self.push(
@@ -844,12 +1053,12 @@ impl Builder {
         }
     }
 
-    fn req_time(&mut self, table: &Map<String, Value>, path: &str, key: &str) -> Option<u64> {
+    fn req_time(&mut self, table: &Table, path: &str, key: &str) -> Option<u64> {
         self.required(table, path, key)
             .and_then(|value| self.time(value, &child(path, key)))
     }
 
-    fn timescale(&mut self, value: &Value, path: &str) -> Option<Unit> {
+    fn timescale(&mut self, value: &Node, path: &str) -> Option<Unit> {
         let text = self.string(value, path)?;
         match parse_timescale(&text) {
             Some(unit) => Some(unit),
@@ -866,9 +1075,9 @@ impl Builder {
         }
     }
 
-    fn threshold(&mut self, value: &Value, path: &str) -> Option<Threshold> {
+    fn threshold(&mut self, value: &Node, path: &str) -> Option<Threshold> {
         match value {
-            Value::Number(_) => Some(Threshold::Fixed(self.number(value, path)?)),
+            Node::Number(_) => Some(Threshold::Fixed(self.number(value, path)?)),
             _ => {
                 let table = self.table(value, path)?;
                 self.unknown_fields(table, path, &["fixed", "supply_relative"]);
@@ -911,21 +1120,23 @@ impl Builder {
         }
     }
 
-    fn check_driver(&mut self, profile: &L2eProfile, path: &str) {
-        if profile.v_high <= profile.v_low {
-            self.push(
-                Code::InvalidParameter,
-                &child(path, "v_high"),
-                format!(
-                    "`v_high` ({} V) must be above `v_low` ({} V)",
-                    profile.v_high, profile.v_low
-                ),
-            );
+    fn check_driver(&mut self, numbers: &DriverNumbers, path: &str) {
+        if let (Some(v_low), Some(v_high)) = (numbers.v_low, numbers.v_high) {
+            if v_high <= v_low {
+                self.push(
+                    Code::InvalidParameter,
+                    &child(path, "v_high"),
+                    format!("`v_high` ({v_high} V) must be above `v_low` ({v_low} V)"),
+                );
+            }
         }
         for (key, resistance) in [
-            ("r_out_low", profile.r_out_low),
-            ("r_out_high", profile.r_out_high),
+            ("r_out_low", numbers.r_out_low),
+            ("r_out_high", numbers.r_out_high),
         ] {
+            let Some(resistance) = resistance else {
+                continue;
+            };
             if resistance < 0.0 {
                 self.push(
                     Code::NegativeResistance,
@@ -940,20 +1151,22 @@ impl Builder {
                 );
             }
         }
-        if profile.r_off < 0.0 {
-            self.push(
-                Code::NegativeResistance,
-                &child(path, "r_off"),
-                "`r_off` must not be negative",
-            );
-        } else if profile.r_off < R_OFF_MIN {
-            self.push(
-                Code::InvalidParameter,
-                &child(path, "r_off"),
-                format!("`r_off` must be at least {R_OFF_MIN} ohm"),
-            );
+        if let Some(r_off) = numbers.r_off {
+            if r_off < 0.0 {
+                self.push(
+                    Code::NegativeResistance,
+                    &child(path, "r_off"),
+                    "`r_off` must not be negative",
+                );
+            } else if r_off < R_OFF_MIN {
+                self.push(
+                    Code::InvalidParameter,
+                    &child(path, "r_off"),
+                    format!("`r_off` must be at least {R_OFF_MIN} ohm"),
+                );
+            }
         }
-        if profile.c_load < 0.0 {
+        if numbers.c_load.is_some_and(|c_load| c_load < 0.0) {
             self.push(
                 Code::InvalidParameter,
                 &child(path, "c_load"),
@@ -962,33 +1175,35 @@ impl Builder {
         }
     }
 
-    fn driver(&mut self, table: &Map<String, Value>, path: &str) -> Option<L2eProfile> {
-        let v_low = self.req_number(table, path, "v_low")?;
-        let v_high = self.req_number(table, path, "v_high")?;
-        let r_out_low = self.req_number(table, path, "r_out_low")?;
-        let r_out_high = self.req_number(table, path, "r_out_high")?;
-        let r_off = self.req_number(table, path, "r_off")?;
-        let c_load = self.req_number(table, path, "c_load")?;
-        let t_rise_fs = self.req_time(table, path, "t_rise").unwrap_or(0);
-        let t_fall_fs = self.req_time(table, path, "t_fall").unwrap_or(0);
+    /// A driver profile. Every field is read and every rule whose inputs are
+    /// valid is checked, whatever is wrong with the other fields.
+    fn driver(&mut self, table: &Table, path: &str) -> Option<L2eProfile> {
+        let numbers = DriverNumbers {
+            v_low: self.req_number(table, path, "v_low"),
+            v_high: self.req_number(table, path, "v_high"),
+            r_out_low: self.req_number(table, path, "r_out_low"),
+            r_out_high: self.req_number(table, path, "r_out_high"),
+            r_off: self.req_number(table, path, "r_off"),
+            c_load: self.req_number(table, path, "c_load"),
+        };
+        let t_rise_fs = self.req_time(table, path, "t_rise");
+        let t_fall_fs = self.req_time(table, path, "t_fall");
         let x_policy = match table.get("x_policy") {
-            None => XPolicy::MidRail,
-            Some(value) => {
-                self.enumerated(value, &child(path, "x_policy"), "x_policy", &POLICIES)?
-            }
+            None => Some(XPolicy::MidRail),
+            Some(value) => self.enumerated(value, &child(path, "x_policy"), "x_policy", &POLICIES),
         };
+        self.check_driver(&numbers, path);
         let profile = L2eProfile {
-            v_low,
-            v_high,
-            r_out_low,
-            r_out_high,
-            r_off,
-            c_load,
-            t_rise_fs,
-            t_fall_fs,
-            x_policy,
+            v_low: numbers.v_low?,
+            v_high: numbers.v_high?,
+            r_out_low: numbers.r_out_low?,
+            r_out_high: numbers.r_out_high?,
+            r_off: numbers.r_off?,
+            c_load: numbers.c_load?,
+            t_rise_fs: t_rise_fs?,
+            t_fall_fs: t_fall_fs?,
+            x_policy: x_policy?,
         };
-        self.check_driver(&profile, path);
         if let Err(error @ l2e::Error::InvalidParameter(name)) =
             L2eDriver::new(profile.parameters())
         {
@@ -997,9 +1212,9 @@ impl Builder {
         Some(profile)
     }
 
-    fn check_receiver(&mut self, profile: &E2lProfile, path: &str) {
-        for (key, threshold) in [("v_il", profile.v_il), ("v_ih", profile.v_ih)] {
-            if let Threshold::SupplyRelative(alpha) = threshold {
+    fn check_receiver(&mut self, v_il: Option<Threshold>, v_ih: Option<Threshold>, path: &str) {
+        for (key, threshold) in [("v_il", v_il), ("v_ih", v_ih)] {
+            if let Some(Threshold::SupplyRelative(alpha)) = threshold {
                 if !(0.0..=1.0).contains(&alpha) {
                     self.push(
                         Code::InvalidParameter,
@@ -1009,11 +1224,13 @@ impl Builder {
                 }
             }
         }
-        let unordered = match (profile.v_il, profile.v_ih) {
-            (Threshold::Fixed(low), Threshold::Fixed(high)) if low >= high => {
+        let unordered = match (v_il, v_ih) {
+            (Some(Threshold::Fixed(low)), Some(Threshold::Fixed(high))) if low >= high => {
                 Some(format!("`v_il` ({low} V) must be below `v_ih` ({high} V)"))
             }
-            (Threshold::SupplyRelative(low), Threshold::SupplyRelative(high)) if low >= high => {
+            (Some(Threshold::SupplyRelative(low)), Some(Threshold::SupplyRelative(high)))
+                if low >= high =>
+            {
                 Some(format!(
                     "`v_il` ({low} of the supply span) must be below `v_ih` ({high} of the supply span)"
                 ))
@@ -1025,58 +1242,86 @@ impl Builder {
         }
     }
 
-    fn receiver(&mut self, table: &Map<String, Value>, path: &str) -> Option<E2lProfile> {
+    /// A receiver profile, with its threshold pair apart: the bindings order
+    /// a mixed pair against their supply even when a time of the profile is
+    /// malformed.
+    fn receiver(
+        &mut self,
+        table: &Table,
+        path: &str,
+    ) -> (Option<(Threshold, Threshold)>, Option<E2lProfile>) {
         let v_il = self
             .required(table, path, "v_il")
-            .and_then(|value| self.threshold(value, &child(path, "v_il")))?;
+            .and_then(|value| self.threshold(value, &child(path, "v_il")));
         let v_ih = self
             .required(table, path, "v_ih")
-            .and_then(|value| self.threshold(value, &child(path, "v_ih")))?;
-        let t_glitch_fs = self.req_time(table, path, "t_glitch").unwrap_or(0);
-        let t_x_grace_fs = table
-            .get("t_x_grace")
-            .map(|value| self.time(value, &child(path, "t_x_grace")).unwrap_or(0));
-        let profile = E2lProfile {
-            v_il,
-            v_ih,
-            t_glitch_fs,
-            t_x_grace_fs,
+            .and_then(|value| self.threshold(value, &child(path, "v_ih")));
+        let t_glitch_fs = self.req_time(table, path, "t_glitch");
+        let t_x_grace_fs = match table.get("t_x_grace") {
+            None => Some(None),
+            Some(value) => self.time(value, &child(path, "t_x_grace")).map(Some),
         };
-        self.check_receiver(&profile, path);
-        if let Err(error @ e2l::Error::InvalidParameter(name)) =
-            E2lReceiver::new(profile.parameters())
+        self.check_receiver(v_il, v_ih, path);
+        let thresholds = v_il.zip(v_ih);
+        let profile = match (thresholds, t_glitch_fs, t_x_grace_fs) {
+            (Some((v_il, v_ih)), Some(t_glitch_fs), Some(t_x_grace_fs)) => Some(E2lProfile {
+                v_il,
+                v_ih,
+                t_glitch_fs,
+                t_x_grace_fs,
+            }),
+            _ => None,
+        };
+        if let Some(Err(error @ e2l::Error::InvalidParameter(name))) = profile
+            .as_ref()
+            .map(|profile| E2lReceiver::new(profile.parameters()))
         {
             self.gate(path, name, error);
         }
-        Some(profile)
+        (thresholds, profile)
     }
 
-    fn bidir(&mut self, table: &Map<String, Value>, path: &str) -> Option<BidirProfile> {
+    fn bidir(
+        &mut self,
+        table: &Table,
+        path: &str,
+    ) -> (Option<(Threshold, Threshold)>, Option<BidirProfile>) {
         let mode = self
             .required(table, path, "mode")
-            .and_then(|value| self.enumerated(value, &child(path, "mode"), "mode", &MODES))?;
+            .and_then(|value| self.enumerated(value, &child(path, "mode"), "mode", &MODES));
         let driver_path = child(path, "driver");
-        let driver_table = self
+        let driver = self
             .required(table, path, "driver")
-            .and_then(|value| self.table(value, &driver_path))?;
-        let driver = self.driver(driver_table, &driver_path)?;
-        self.unknown_fields(driver_table, &driver_path, DRIVER_FIELDS);
+            .and_then(|value| self.table(value, &driver_path))
+            .and_then(|driver| {
+                self.unknown_fields(driver, &driver_path, DRIVER_FIELDS);
+                self.driver(driver, &driver_path)
+            });
         let receiver_path = child(path, "receiver");
-        let receiver_table = self
+        let (thresholds, receiver) = self
             .required(table, path, "receiver")
-            .and_then(|value| self.table(value, &receiver_path))?;
-        let receiver = self.receiver(receiver_table, &receiver_path)?;
-        self.unknown_fields(receiver_table, &receiver_path, RECEIVER_FIELDS);
-        let profile = BidirProfile {
-            mode,
-            driver,
-            receiver,
+            .and_then(|value| self.table(value, &receiver_path))
+            .map(|receiver| {
+                self.unknown_fields(receiver, &receiver_path, RECEIVER_FIELDS);
+                self.receiver(receiver, &receiver_path)
+            })
+            .unwrap_or_default();
+        let profile = match (mode, driver, receiver) {
+            (Some(mode), Some(driver), Some(receiver)) => Some(BidirProfile {
+                mode,
+                driver,
+                receiver,
+            }),
+            _ => None,
         };
-        if let Err(error) = Bidir::new(
-            mode,
-            profile.driver.parameters(),
-            profile.receiver.parameters(),
-        ) {
+        let constructed = profile.as_ref().map(|profile| {
+            Bidir::new(
+                profile.mode,
+                profile.driver.parameters(),
+                profile.receiver.parameters(),
+            )
+        });
+        if let Some(Err(error)) = constructed {
             match error {
                 bidir::Error::Driver(l2e::Error::InvalidParameter(name)) => {
                     self.gate(&driver_path, name, error);
@@ -1087,75 +1332,89 @@ impl Builder {
                 _ => {}
             }
         }
-        Some(profile)
+        (thresholds, profile)
     }
 
-    fn profile(&mut self, value: &Value, path: &str) -> Option<Profile> {
-        let table = self.table(value, path)?;
+    /// A profile as its bindings see it, and the profile itself when every
+    /// field of it is valid.
+    fn profile(&mut self, value: &Node, path: &str) -> (Declared, Option<Profile>) {
+        let Some(table) = self.table(value, path) else {
+            return Default::default();
+        };
         let kind = self
             .required(table, path, "kind")
-            .and_then(|value| self.enumerated(value, &child(path, "kind"), "kind", &DIRECTIONS))?;
-        let (profile, known): (Profile, Vec<&str>) = match kind {
+            .and_then(|value| self.enumerated(value, &child(path, "kind"), "kind", &DIRECTIONS));
+        // Which fields a profile has depends on its kind, so nothing else of
+        // it can be checked without one.
+        let Some(kind) = kind else {
+            return Default::default();
+        };
+        let (thresholds, profile, known) = match kind {
             Direction::L2e => (
-                Profile::L2e(self.driver(table, path)?),
+                None,
+                self.driver(table, path).map(Profile::L2e),
                 fields_with("kind", DRIVER_FIELDS),
             ),
-            Direction::E2l => (
-                Profile::E2l(self.receiver(table, path)?),
-                fields_with("kind", RECEIVER_FIELDS),
-            ),
-            Direction::Bidir => (
-                Profile::Bidir(self.bidir(table, path)?),
-                BIDIR_FIELDS.to_vec(),
-            ),
+            Direction::E2l => {
+                let (thresholds, receiver) = self.receiver(table, path);
+                (
+                    thresholds,
+                    receiver.map(Profile::E2l),
+                    fields_with("kind", RECEIVER_FIELDS),
+                )
+            }
+            Direction::Bidir => {
+                let (thresholds, pin) = self.bidir(table, path);
+                (thresholds, pin.map(Profile::Bidir), BIDIR_FIELDS.to_vec())
+            }
         };
         self.unknown_fields(table, path, &known);
-        Some(profile)
-    }
-
-    fn profiles(&mut self, value: &Value, path: &str) -> BTreeMap<String, Profile> {
-        let Some(table) = self.table(value, path) else {
-            return BTreeMap::new();
+        let declared = Declared {
+            kind: Some(kind),
+            thresholds,
         };
-        table
-            .iter()
-            .filter_map(|(name, value)| {
-                Some((name.clone(), self.profile(value, &child(path, name))?))
-            })
-            .collect()
+        (declared, profile)
     }
 
-    fn supply_domains(&mut self, value: &Value, path: &str) -> Vec<SupplyDomain> {
-        let Some(items) = self.array(value, path) else {
-            return Vec::new();
-        };
-        let mut seen = BTreeSet::new();
-        items
-            .iter()
-            .enumerate()
-            .filter_map(|(index, item)| {
-                let item_path = index_path(path, index);
-                let domain = self.domain(item, &item_path)?;
-                if !seen.insert(domain.name.clone()) {
-                    self.push(
-                        Code::DuplicateName,
-                        &child(&item_path, "name"),
-                        format!("supply domain `{}` is declared more than once", domain.name),
-                    );
-                }
-                Some(domain)
-            })
-            .collect()
+    /// Every declared profile as its bindings see it, and the valid profiles.
+    fn profiles(
+        &mut self,
+        value: &Node,
+        path: &str,
+    ) -> (BTreeMap<String, Declared>, BTreeMap<String, Profile>) {
+        let mut declared = BTreeMap::new();
+        let mut profiles = BTreeMap::new();
+        for (name, value) in self.table(value, path).into_iter().flatten() {
+            let (seen, profile) = self.profile(value, &child(path, name));
+            declared.insert(name.clone(), seen);
+            profiles.extend(profile.map(|profile| (name.clone(), profile)));
+        }
+        (declared, profiles)
     }
 
-    fn domain(&mut self, value: &Value, path: &str) -> Option<SupplyDomain> {
+    /// Every declared supply domain, and the valid ones in document order.
+    fn supply_domains(&mut self, value: &Node, path: &str) -> (DeclaredDomains, Vec<SupplyDomain>) {
+        let mut declared = DeclaredDomains::new();
+        let mut domains = Vec::new();
+        for (index, item) in self.array(value, path).into_iter().flatten().enumerate() {
+            domains.extend(self.domain(item, &index_path(path, index), &mut declared));
+        }
+        (declared, domains)
+    }
+
+    fn domain(
+        &mut self,
+        value: &Node,
+        path: &str,
+        declared: &mut DeclaredDomains,
+    ) -> Option<SupplyDomain> {
         let table = self.table(value, path)?;
-        let name = self.req_string(table, path, "name")?;
-        let nominal_voltage = self.req_number(table, path, "nominal_voltage")?;
-        let vdd_net = self.req_string(table, path, "vdd_net")?;
-        let vss_net = self.req_string(table, path, "vss_net")?;
+        let name = self.req_string(table, path, "name");
+        let nominal_voltage = self.req_number(table, path, "nominal_voltage");
+        let vdd_net = self.req_string(table, path, "vdd_net");
+        let vss_net = self.req_string(table, path, "vss_net");
         self.unknown_fields(table, path, DOMAIN_FIELDS);
-        if nominal_voltage <= 0.0 {
+        if let Some(nominal_voltage) = nominal_voltage.filter(|voltage| *voltage <= 0.0) {
             self.push(
                 Code::InvalidParameter,
                 &child(path, "nominal_voltage"),
@@ -1164,77 +1423,80 @@ impl Builder {
                 ),
             );
         }
+        if let Some(name) = &name {
+            match declared.entry(name.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(nominal_voltage);
+                }
+                Entry::Occupied(_) => self.push(
+                    Code::DuplicateName,
+                    &child(path, "name"),
+                    format!("supply domain `{name}` is declared more than once"),
+                ),
+            }
+        }
         Some(SupplyDomain {
-            name,
-            nominal_voltage,
-            vdd_net,
-            vss_net,
+            name: name?,
+            nominal_voltage: nominal_voltage?,
+            vdd_net: vdd_net?,
+            vss_net: vss_net?,
         })
     }
 
     fn bindings(
         &mut self,
-        value: &Value,
+        value: &Node,
         path: &str,
-        domains: &[SupplyDomain],
-        raw_profiles: Option<&Map<String, Value>>,
-        profiles: &BTreeMap<String, Profile>,
+        domains: &DeclaredDomains,
+        profiles: &BTreeMap<String, Declared>,
     ) -> Vec<Binding> {
-        let Some(items) = self.array(value, path) else {
-            return Vec::new();
-        };
-        let mut bindings = Vec::new();
-        for (index, item) in items.iter().enumerate() {
-            let item_path = index_path(path, index);
-            if let Some(placed) = self.binding(item, &item_path, domains, raw_profiles, profiles) {
-                bindings.push(placed);
-            }
+        let mut placed = Vec::new();
+        for (index, item) in self.array(value, path).into_iter().flatten().enumerate() {
+            placed.extend(self.binding(item, &index_path(path, index), domains, profiles));
         }
-        self.check_drivers(&bindings);
-        bindings
+        self.check_drivers(&placed);
+        placed
             .into_iter()
-            .map(|Placed { binding, .. }| binding)
+            .filter_map(|placed| placed.binding)
             .collect()
     }
 
+    /// A binding. Every field is read, and each rule runs on the fields it
+    /// needs whatever is wrong with the others.
     fn binding(
         &mut self,
-        value: &Value,
+        value: &Node,
         path: &str,
-        domains: &[SupplyDomain],
-        raw_profiles: Option<&Map<String, Value>>,
-        profiles: &BTreeMap<String, Profile>,
+        domains: &DeclaredDomains,
+        profiles: &BTreeMap<String, Declared>,
     ) -> Option<Placed> {
         let table = self.table(value, path)?;
-        let digital_port = self.req_string(table, path, "digital_port")?;
+        let digital_port = self.req_string(table, path, "digital_port");
         let bits_field = table.get("bits");
         let bits = bits_field.and_then(|value| self.bits(value, &child(path, "bits")));
         let direction = self.required(table, path, "direction").and_then(|value| {
             self.enumerated(value, &child(path, "direction"), "direction", &DIRECTIONS)
-        })?;
-        let profile = self.req_string(table, path, "profile")?;
-        let supply_domain = self.req_string(table, path, "supply_domain")?;
-        let (analog_nodes, listed, nodes_path) =
+        });
+        let profile = self.req_string(table, path, "profile");
+        let supply_domain = self.req_string(table, path, "supply_domain");
+        let (nodes, listed, nodes_path) =
             match (table.get("analog_node"), table.get("analog_nodes")) {
-                (Some(single), None) => (
-                    self.string(single, &child(path, "analog_node"))
-                        .into_iter()
-                        .collect(),
-                    false,
-                    child(path, "analog_node"),
-                ),
-                (None, Some(list)) => (
-                    self.strings(list, &child(path, "analog_nodes"))?,
-                    true,
-                    child(path, "analog_nodes"),
-                ),
+                (Some(single), None) => {
+                    let nodes_path = child(path, "analog_node");
+                    let node = self.string(single, &nodes_path);
+                    (Some(vec![node]), false, nodes_path)
+                }
+                (None, Some(list)) => {
+                    let nodes_path = child(path, "analog_nodes");
+                    (self.strings(list, &nodes_path), true, nodes_path)
+                }
                 (Some(_), Some(_)) => {
                     self.push(
                         Code::InvalidValue,
                         path,
                         "`analog_node` and `analog_nodes` are mutually exclusive",
                     );
-                    return None;
+                    (None, false, path.to_string())
                 }
                 (None, None) => {
                     self.push(
@@ -1242,16 +1504,19 @@ impl Builder {
                         path,
                         "`analog_node` or `analog_nodes` is required",
                     );
-                    return None;
+                    (None, false, path.to_string())
                 }
             };
         self.unknown_fields(table, path, BINDING_FIELDS);
 
+        // The width rule needs how many nodes are bound, malformed ones
+        // included, and a `bits` that is absent or valid.
+        let count = nodes
+            .as_ref()
+            .filter(|_| bits_field.is_none() || bits.is_some())
+            .map(Vec::len);
         let width = bits.map_or(1, BitSlice::width);
-        if (bits_field.is_none() || bits.is_some())
-            && u64::try_from(analog_nodes.len()) != Ok(width)
-        {
-            let count = analog_nodes.len();
+        if let Some(count) = count.filter(|count| u64::try_from(*count) != Ok(width)) {
             let message = match bits {
                 Some(bits) => format!(
                     "bit-slice `{}:{}` is {width} bits wide but {count} analog nodes are bound",
@@ -1264,84 +1529,113 @@ impl Builder {
             self.push(Code::WidthMismatch, &nodes_path, message);
         }
 
-        let resolved = match profiles.get(&profile) {
-            Some(resolved) => Some(resolved),
-            None => {
-                if !raw_profiles.is_some_and(|table| table.contains_key(&profile)) {
-                    self.push(
-                        Code::UnknownProfile,
-                        &child(path, "profile"),
-                        format!("no profile is named `{profile}`"),
-                    );
-                }
-                None
+        let declared = profile.as_ref().and_then(|name| {
+            let declared = profiles.get(name).copied();
+            if declared.is_none() {
+                self.push(
+                    Code::UnknownProfile,
+                    &child(path, "profile"),
+                    format!("no profile is named `{name}`"),
+                );
             }
-        };
-        if let Some(resolved) = resolved {
-            let kind = resolved.direction();
+            declared
+        });
+        let kind = declared.and_then(|declared| declared.kind);
+        if let (Some(direction), Some(kind), Some(name)) = (direction, kind, &profile) {
             if kind != direction {
                 self.push(
                     Code::InvalidValue,
                     &child(path, "direction"),
                     format!(
-                        "direction `{direction}` needs an `{direction}` profile, but `{profile}` is `{kind}`"
+                        "direction `{direction}` needs an `{direction}` profile, but `{name}` is `{kind}`"
                     ),
                 );
             }
         }
 
-        let domain = domains.iter().find(|domain| domain.name == supply_domain);
-        if domain.is_none() {
-            self.push(
-                Code::UnknownSupplyDomain,
-                &child(path, "supply_domain"),
-                format!("no supply domain is named `{supply_domain}`"),
-            );
-        }
+        let nominal = supply_domain.as_ref().and_then(|name| {
+            let nominal = domains.get(name).copied();
+            if nominal.is_none() {
+                self.push(
+                    Code::UnknownSupplyDomain,
+                    &child(path, "supply_domain"),
+                    format!("no supply domain is named `{name}`"),
+                );
+            }
+            nominal.flatten()
+        });
 
-        let receiver = match (direction, resolved) {
-            (Direction::E2l, Some(Profile::E2l(profile))) => Some(profile),
-            (Direction::Bidir, Some(Profile::Bidir(profile))) => Some(&profile.receiver),
-            _ => None,
-        };
-        if let (Some(receiver), Some(domain)) = (receiver, domain) {
-            if domain.nominal_voltage > 0.0 {
-                let nominal = Sample {
-                    v_in: 0.0,
-                    v_dd: domain.nominal_voltage,
-                    v_ss: 0.0,
-                };
-                let resolved =
-                    E2lReceiver::new(receiver.parameters()).and_then(|r| r.thresholds(nominal));
-                if resolved == Err(e2l::Error::InvalidThresholds) {
-                    self.push(
-                        Code::ThresholdsUnordered,
-                        &child(path, "profile"),
-                        format!(
-                            "`v_il` is not below `v_ih` when resolved against supply domain `{}` at its nominal voltage {} V with `v_ss` taken as 0 V",
-                            domain.name, domain.nominal_voltage
-                        ),
-                    );
-                }
+        // A mixed threshold pair is ordered against the supply of each binding
+        // that uses the profile as its own kind.
+        let thresholds = declared
+            .filter(|_| direction.is_some() && kind == direction)
+            .and_then(|declared| declared.thresholds);
+        if let (Some((v_il, v_ih)), Some(v_dd), Some(domain)) = (
+            thresholds,
+            nominal.filter(|voltage| *voltage > 0.0),
+            &supply_domain,
+        ) {
+            let sample = Sample {
+                v_in: 0.0,
+                v_dd,
+                v_ss: 0.0,
+            };
+            let resolved = E2lReceiver::new(e2l::Parameters {
+                v_il,
+                v_ih,
+                t_glitch: 0,
+                t_x_grace: None,
+            })
+            .and_then(|receiver| receiver.thresholds(sample));
+            if resolved == Err(e2l::Error::InvalidThresholds) {
+                self.push(
+                    Code::ThresholdsUnordered,
+                    &child(path, "profile"),
+                    format!(
+                        "`v_il` is not below `v_ih` when resolved against supply domain `{domain}` at its nominal voltage {v_dd} V with `v_ss` taken as 0 V"
+                    ),
+                );
             }
         }
 
-        Some(Placed {
-            binding: Binding {
-                digital_port,
+        let analog_nodes = nodes
+            .as_ref()
+            .and_then(|nodes| nodes.iter().cloned().collect::<Option<Vec<String>>>());
+        let binding = match (
+            &digital_port,
+            direction,
+            profile,
+            supply_domain,
+            analog_nodes,
+        ) {
+            (
+                Some(digital_port),
+                Some(direction),
+                Some(profile),
+                Some(supply_domain),
+                Some(analog_nodes),
+            ) => Some(Binding {
+                digital_port: digital_port.clone(),
                 bits,
                 direction,
                 profile,
                 analog_nodes,
                 supply_domain,
-            },
+            }),
+            _ => None,
+        };
+        Some(Placed {
             path: path.to_string(),
+            port: digital_port,
+            direction,
+            nodes: nodes.unwrap_or_default(),
             nodes_path,
             listed,
+            binding,
         })
     }
 
-    fn bits(&mut self, value: &Value, path: &str) -> Option<BitSlice> {
+    fn bits(&mut self, value: &Node, path: &str) -> Option<BitSlice> {
         let text = self.string(value, path)?;
         match parse_bits(&text) {
             Some(bits) => Some(bits),
@@ -1358,34 +1652,35 @@ impl Builder {
         }
     }
 
+    /// Two `l2e` bindings on one node conflict. The rule needs only the
+    /// direction and the nodes of a binding, so one that is malformed
+    /// elsewhere still counts.
     fn check_drivers(&mut self, bindings: &[Placed]) {
-        let mut first: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+        let mut first: BTreeMap<&str, &Placed> = BTreeMap::new();
         for placed in bindings {
-            let Placed {
-                binding,
-                path,
-                nodes_path,
-                listed,
-            } = placed;
-            if binding.direction != Direction::L2e {
+            if placed.direction != Some(Direction::L2e) {
                 continue;
             }
-            for (index, node) in binding.analog_nodes.iter().enumerate() {
-                let node_path = if *listed {
-                    index_path(nodes_path, index)
-                } else {
-                    nodes_path.clone()
+            for (index, node) in placed.nodes.iter().enumerate() {
+                let Some(node) = node else {
+                    continue;
                 };
-                let port = binding.digital_port.as_str();
+                let node_path = if placed.listed {
+                    index_path(&placed.nodes_path, index)
+                } else {
+                    placed.nodes_path.clone()
+                };
                 match first.get(node.as_str()) {
                     None => {
-                        first.insert(node.as_str(), (path.as_str(), port));
+                        first.insert(node.as_str(), placed);
                     }
-                    Some((first_path, first_port)) => self.push(
+                    Some(earlier) => self.push(
                         Code::DuplicateL2eDriver,
                         &node_path,
                         format!(
-                            "analog node `{node}` is driven by the `l2e` binding `{first_path}` (`{first_port}`) and again by `{path}` (`{port}`)"
+                            "analog node `{node}` is driven by the `l2e` binding {} and again by {}",
+                            earlier.label(),
+                            placed.label()
                         ),
                     ),
                 }
@@ -1393,25 +1688,24 @@ impl Builder {
         }
     }
 
-    fn manifest(&mut self, value: &Value) -> Option<Manifest> {
+    fn manifest(&mut self, value: &Node) -> Option<Manifest> {
         let root = self.table(value, "")?;
-        let unit = root
-            .get("timescale")
+        let unit = self
+            .required(root, "", "timescale")
             .and_then(|value| self.timescale(value, "timescale"));
         self.unit = unit;
-        let stop_time_fs = self.req_time(root, "", "stop_time").unwrap_or(0);
-        let supply_domains = root
+        let stop_time_fs = self.req_time(root, "", "stop_time");
+        let (declared_domains, supply_domains) = root
             .get("supply_domains")
             .map(|value| self.supply_domains(value, "supply_domains"))
             .unwrap_or_default();
-        let raw_profiles = root.get("profiles").and_then(Value::as_object);
-        let profiles = root
+        let (declared_profiles, profiles) = root
             .get("profiles")
             .map(|value| self.profiles(value, "profiles"))
             .unwrap_or_default();
         let bindings = root
             .get("bindings")
-            .map(|value| self.bindings(value, "bindings", &supply_domains, raw_profiles, &profiles))
+            .map(|value| self.bindings(value, "bindings", &declared_domains, &declared_profiles))
             .unwrap_or_default();
         self.unknown_fields(
             root,
@@ -1426,7 +1720,7 @@ impl Builder {
         );
         Some(Manifest {
             timescale_fs: unit?.femtoseconds(),
-            stop_time_fs,
+            stop_time_fs: stop_time_fs?,
             supply_domains,
             profiles,
             bindings,
@@ -1447,7 +1741,7 @@ impl Manifest {
 }
 
 fn parse(text: &str, format: Format, limits: Limits) -> Result<Manifest, Report> {
-    let mut builder = Builder::new(format);
+    let mut builder = Builder::new();
     let manifest = match read(text, format) {
         Ok(value) => builder.manifest(&value),
         Err(diagnostic) => {
@@ -1529,15 +1823,205 @@ mod tests {
         assert_eq!(scale_decimal("12.5", unit("1fs")), None);
         assert_eq!(scale_decimal("1000", unit("1ps")), Some(1_000_000));
         assert_eq!(scale_decimal("-0", unit("1ps")), Some(0));
-        let text = 1e300_f64.to_string();
-        assert_eq!(scale_decimal(&text, unit("1fs")), None);
-        let text = 1.5e-7_f64.to_string();
-        assert_eq!(scale_decimal(&text, unit("1s")), Some(150_000_000));
+        assert_eq!(scale_decimal("1e300", unit("1fs")), None);
+        assert_eq!(scale_decimal("1.5e-7", unit("1s")), Some(150_000_000));
         assert_eq!(
             scale_decimal("18446744073709551615", unit("1fs")),
             Some(u64::MAX)
         );
         assert_eq!(scale_decimal("18446744073709551616", unit("1fs")), None);
+    }
+
+    #[test]
+    fn decimal_times_keep_every_digit() {
+        // Neither literal survives a round trip through `f64`.
+        assert_eq!(
+            scale_decimal("9007199254740993.0", unit("1fs")),
+            Some(9_007_199_254_740_993)
+        );
+        assert_eq!(scale_decimal("1.00000000000000001", unit("1fs")), None);
+        assert_eq!(
+            scale_decimal("1.00000000000000001", unit("100s")),
+            Some(100_000_000_000_000_001)
+        );
+        assert_eq!(
+            scale_decimal("18446.744073709551615", unit("1s")),
+            Some(u64::MAX)
+        );
+        assert_eq!(scale_decimal("18446.744073709551616", unit("1s")), None);
+        assert_eq!(
+            scale_decimal("184.46744073709551615", unit("100s")),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn decimal_times_take_an_exponent() {
+        assert_eq!(scale_decimal("1e3", unit("1ps")), Some(1_000_000));
+        assert_eq!(scale_decimal("1E3", unit("1ps")), Some(1_000_000));
+        assert_eq!(scale_decimal("1e+3", unit("1ps")), Some(1_000_000));
+        assert_eq!(scale_decimal("2.5e-1", unit("1ps")), Some(250));
+        assert_eq!(scale_decimal("2.5e-4", unit("1ps")), None);
+        assert_eq!(scale_decimal("0.5", unit("10fs")), Some(5));
+        assert_eq!(scale_decimal("0.05", unit("10fs")), None);
+        assert_eq!(scale_decimal("0.05", unit("100fs")), Some(5));
+        assert_eq!(scale_decimal("1e-400", unit("1s")), None);
+        assert_eq!(scale_decimal("0e-400", unit("1fs")), Some(0));
+        assert_eq!(
+            scale_decimal("0.000e999999999999999999999", unit("1s")),
+            Some(0)
+        );
+        assert_eq!(scale_decimal("1e999999999999999999999", unit("1fs")), None);
+        assert_eq!(scale_decimal("1e-999999999999999999999", unit("1s")), None);
+        // Zeros at either end of the digits carry no precision.
+        let padded = format!("{}1{}", "0".repeat(60), "0".repeat(60));
+        assert_eq!(
+            scale_decimal(&format!("{padded}e-60"), unit("1fs")),
+            Some(1)
+        );
+        assert_eq!(
+            scale_decimal(&format!("1.{}", "0".repeat(60)), unit("1fs")),
+            Some(1)
+        );
+        assert_eq!(
+            scale_decimal(&format!("0.{}1e61", "0".repeat(60)), unit("1fs")),
+            Some(1)
+        );
+        // Forty significant digits can neither be whole nor fit.
+        assert_eq!(scale_decimal(&"1".repeat(40), unit("1fs")), None);
+        assert_eq!(
+            scale_decimal(&format!("{}e-40", "1".repeat(40)), unit("100s")),
+            None
+        );
+        for text in ["", "e3", "1e", "1e+", "1e3.5", ".5", "1.5.2", "1x", "+1"] {
+            assert_eq!(scale_decimal(text, unit("1ps")), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_nonzero_literal_is_negative() {
+        for text in ["-1", "-0.001", "-1e-400", "-10", "-0.10E5"] {
+            assert!(is_negative(text), "{text}");
+        }
+        for text in [
+            "0",
+            "-0",
+            "-0.0",
+            "-0e9",
+            "-0.000E-9",
+            "-0e1",
+            "1",
+            "1e-5",
+            "5e-1",
+        ] {
+            assert!(!is_negative(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_literal_keeps_its_text_and_rounds_once() {
+        let literal = Literal::new("9007199254740993.0").unwrap();
+        assert_eq!(literal.text, "9007199254740993.0");
+        assert_eq!(literal.value, 9_007_199_254_740_992.0);
+        assert_eq!(Literal::new("-0").unwrap().value, 0.0);
+        assert_eq!(Literal::new("1e-400").unwrap().value, 0.0);
+        assert!(Literal::new("1e400").is_none());
+        assert!(Literal::new("-1e400").is_none());
+        assert!(Literal::new(&"9".repeat(400)).is_none());
+    }
+
+    fn number(text: &str) -> Node {
+        Node::Number(Literal::new(text).unwrap())
+    }
+
+    fn table<const N: usize>(fields: [(&str, Node); N]) -> Node {
+        Node::Table(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn both_forms_read_into_one_tree() {
+        let toml = r#"
+            a = 1_000
+            b = +2.5e-3
+            c = 0x1F
+            d = [-0, 0o17, 0b101]
+            e = { f = "g", h = true }
+        "#;
+        let json = r#"{"a":1000,"b":2.5e-3,"c":31,"d":[-0,15,5],"e":{"f":"g","h":true}}"#;
+        let tree = table([
+            ("a", number("1000")),
+            ("b", number("2.5e-3")),
+            ("c", number("31")),
+            (
+                "d",
+                Node::Array(vec![number("-0"), number("15"), number("5")]),
+            ),
+            (
+                "e",
+                table([
+                    ("f", Node::String("g".to_string())),
+                    ("h", Node::Bool(true)),
+                ]),
+            ),
+        ]);
+        assert_eq!(read_toml(toml), Ok(tree.clone()));
+        assert_eq!(read_json(json), Ok(tree));
+    }
+
+    #[test]
+    fn strings_and_keys_are_decoded_alike_in_both_forms() {
+        let toml = r#""k\u00E9y" = "a\"b\\c\n\U0001F600""#;
+        let json = r#" { "k\u00e9y" : "a\"b\\c\n\ud83d\ude00" } "#;
+        let tree = table([("k\u{e9}y", Node::String("a\"b\\c\n\u{1F600}".to_string()))]);
+        assert_eq!(read_toml(toml), Ok(tree.clone()));
+        assert_eq!(read_json(json), Ok(tree));
+        assert!(read_json(r#"["\ud800"]"#).is_err());
+    }
+
+    #[test]
+    fn values_only_one_form_has_are_told_apart() {
+        assert_eq!(
+            read_toml("a = nan\nb = -inf\nc = +inf\nd = 1979-05-27\ne = 07:32:00"),
+            Ok(table([
+                ("a", Node::NotFinite),
+                ("b", Node::NotFinite),
+                ("c", Node::NotFinite),
+                ("d", Node::Datetime),
+                ("e", Node::Datetime),
+            ]))
+        );
+        assert_eq!(read_json(r#"{"a":null}"#), Ok(table([("a", Node::Null)])));
+    }
+
+    #[test]
+    fn a_number_beyond_a_float_is_unreadable_in_both_forms() {
+        let (offset, message) = read_toml("a = 1\nb = 1e400\n").unwrap_err();
+        assert_eq!(offset, Some(10));
+        assert_eq!(message, "number out of range");
+        let (offset, _) = read_toml(&format!("a = {}", "9".repeat(400))).unwrap_err();
+        assert_eq!(offset, Some(4));
+        let (offset, _) = read_toml(&format!("a = 0x{}", "f".repeat(33))).unwrap_err();
+        assert_eq!(offset, Some(4));
+        assert_eq!(
+            read_toml(&format!("a = 0x{}", "f".repeat(32))),
+            Ok(table([("a", number(&u128::MAX.to_string()))]))
+        );
+        assert!(read_json(r#"{"b":1e400}"#).is_err());
+        assert!(read_json(&format!("[{}]", "9".repeat(400))).is_err());
+    }
+
+    #[test]
+    fn json_nesting_is_bounded_before_the_tree_is_built() {
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        let (_, message) = read_json(&deep).unwrap_err();
+        assert!(message.contains("recursion limit"), "{message}");
+        let shallow = format!("{}{}", "[".repeat(100), "]".repeat(100));
+        assert!(read_json(&shallow).is_ok());
     }
 
     #[test]
@@ -1574,8 +2058,16 @@ mod tests {
     /// Whether the manifest rules accept the profile: the per-field checks and
     /// the constructor gate together report nothing.
     fn driver_accepted(profile: &L2eProfile) -> bool {
-        let mut builder = Builder::new(Format::Toml);
-        builder.check_driver(profile, "p");
+        let mut builder = Builder::new();
+        let numbers = DriverNumbers {
+            v_low: Some(profile.v_low),
+            v_high: Some(profile.v_high),
+            r_out_low: Some(profile.r_out_low),
+            r_out_high: Some(profile.r_out_high),
+            r_off: Some(profile.r_off),
+            c_load: Some(profile.c_load),
+        };
+        builder.check_driver(&numbers, "p");
         if let Err(error @ l2e::Error::InvalidParameter(name)) =
             L2eDriver::new(profile.parameters())
         {
@@ -1632,8 +2124,8 @@ mod tests {
     }
 
     fn receiver_accepted(profile: &E2lProfile) -> bool {
-        let mut builder = Builder::new(Format::Toml);
-        builder.check_receiver(profile, "p");
+        let mut builder = Builder::new();
+        builder.check_receiver(Some(profile.v_il), Some(profile.v_ih), "p");
         if let Err(error @ e2l::Error::InvalidParameter(name)) =
             E2lReceiver::new(profile.parameters())
         {

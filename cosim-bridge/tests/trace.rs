@@ -1040,6 +1040,132 @@ fn a_same_tick_output_pulse_survives_a_single_run_until() {
     assert_eq!(vcd.values("pulse"), ["1", "0"]);
 }
 
+/// Reports the crossing's solution when its level change is delivered, or
+/// when an explicit breakpoint requests a sample at the current tick.
+struct SampledComparator {
+    now_fs: u64,
+    pending_change: Option<u64>,
+    sample: Option<u64>,
+}
+
+impl SampledComparator {
+    const CROSSING_FS: u64 = 5;
+
+    fn new() -> Self {
+        Self {
+            now_fs: 0,
+            pending_change: None,
+            sample: Some(0),
+        }
+    }
+}
+
+impl AnalogEngine for SampledComparator {
+    type Checkpoint = ();
+
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+        assert_eq!((from_fs, until_fs), (0, Self::CROSSING_FS));
+        self.now_fs = until_fs;
+        self.pending_change = Some(until_fs);
+        AnalogStep {
+            reached_fs: until_fs,
+            crossing: Some(Crossing {
+                tick_fs: until_fs,
+                comparator: 0,
+            }),
+        }
+    }
+
+    fn take_level_change(&mut self) -> Option<Vec<Logic>> {
+        let tick = self.pending_change.take()?;
+        self.sample = Some(tick);
+        Some(self.comparator_levels())
+    }
+
+    fn comparator_levels(&self) -> Vec<Logic> {
+        vec![if self.now_fs == 0 {
+            Logic::Zero
+        } else {
+            Logic::One
+        }]
+    }
+
+    fn add_breakpoint(&mut self, at_fs: u64) {
+        if at_fs == self.now_fs {
+            self.sample = Some(at_fs);
+        }
+    }
+
+    fn apply_outputs(&mut self, _: u64, _: &[Logic]) {}
+    fn restore(&mut self, _: ()) {
+        unreachable!("this engine has no checkpoint")
+    }
+}
+
+impl AnalogProbe for SampledComparator {
+    fn variables(&self) -> Vec<(String, Quantity)> {
+        vec![("v(sense)".to_owned(), Quantity::Voltage)]
+    }
+
+    fn drain_samples(&mut self, mut emit: impl FnMut(u64, &[f64])) {
+        if let Some(tick) = self.sample.take() {
+            emit(tick, &[if tick == 0 { 0.0 } else { 1.0 }]);
+        }
+    }
+}
+
+#[test]
+fn a_breakpoint_at_the_current_tick_records_its_sample_immediately() {
+    let mut analog = RecordingAnalog::new(SampledComparator::new()).unwrap();
+    let tick = SampledComparator::CROSSING_FS;
+    analog.advance(0, tick);
+    analog.add_breakpoint(tick);
+    let (engine, trace) = analog.finish().unwrap();
+    assert_eq!(trace.point_count(), 2);
+    assert!(engine.sample.is_none());
+}
+
+#[test]
+fn both_bundles_keep_the_sample_produced_when_the_stop_tick_crossing_is_delivered() {
+    let stop_fs = SampledComparator::CROSSING_FS;
+    for streaming in [true, false] {
+        let dir = bundle_dir(if streaming {
+            "crossing-stream"
+        } else {
+            "crossing-batch"
+        });
+        let mut coordinator = Coordinator::new(Options::default());
+        let mut digital = RecordingDigital::new(Clock::new(), &["drive"], &["sense"]).unwrap();
+        let mut analog = RecordingAnalog::new(SampledComparator::new()).unwrap();
+        let options = BundleOptions::default();
+        let (engine, summary) = if streaming {
+            let mut stream =
+                StreamingBundle::new(&dir, coordinator, digital, analog, MANIFEST, options)
+                    .unwrap();
+            stream.run_to(stop_fs).unwrap();
+            let (_, engine, summary) = stream.finish().unwrap();
+            (engine, summary)
+        } else {
+            coordinator
+                .run_to(&mut digital, &mut analog, stop_fs)
+                .unwrap();
+            let (_, digital) = digital.finish().unwrap();
+            let (engine, analog) = analog.finish().unwrap();
+            let summary = write_bundle(&dir, &digital, &analog, MANIFEST, options).unwrap();
+            (engine, summary)
+        };
+
+        let vcd = read_vcd(&fs::read(dir.join(VCD_FILE)).unwrap());
+        assert_eq!(vcd.times("sense"), [0, stop_fs]);
+        assert_eq!(vcd.values("sense"), ["0", "1"]);
+        let raw = read_raw(&fs::read(dir.join(RAW_FILE)).unwrap());
+        assert_eq!(raw.ticks(), [0, stop_fs]);
+        assert_eq!(raw.column("v(sense)"), [0.0, 1.0]);
+        assert_eq!((summary.final_fs, summary.point_count), (stop_fs, 2));
+        assert!(engine.sample.is_none());
+    }
+}
+
 #[test]
 fn the_end_tick_includes_samples_recorded_without_a_step() {
     let dir = bundle_dir("sample-end");

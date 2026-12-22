@@ -1141,6 +1141,7 @@ impl<A: AnalogEngine + AnalogProbe> AnalogEngine for RecordingAnalog<A> {
     fn add_breakpoint(&mut self, at_fs: u64) {
         self.trace.breakpoint(at_fs);
         self.inner.add_breakpoint(at_fs);
+        self.capture();
     }
 
     fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
@@ -1157,7 +1158,9 @@ impl<A: AnalogEngine + AnalogProbe> AnalogEngine for RecordingAnalog<A> {
     }
 
     fn take_level_change(&mut self) -> Option<Vec<Logic>> {
-        self.inner.take_level_change()
+        let change = self.inner.take_level_change();
+        self.capture();
+        change
     }
 
     fn checkpoint(&self) -> Option<Self::Checkpoint> {

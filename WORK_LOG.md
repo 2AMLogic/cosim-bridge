@@ -12,11 +12,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #37**: feat: add synchronized VCD and SPICE rawfile trace recorder
 - **PR #32**: feat: commit analog timer wakeups in the coordinator horizon
 - **PR #31**: test: verify scheduler timing with three switched-RC circuits
 - **PR #30**: fix: reject negative times before rounding in commit_tick
 - **PR #17**: Bump Repo Skills 0.29.27 -> 0.29.29
 - **PR #28**: feat: add deterministic mixed-signal synchronization coordinator
+- **Issue #35** (closed): Add synchronized VCD + SPICE .raw trace recorder with run-metadata sidecar
 - **Issue #23** (closed): Deliver receiver timer expiries to digital feedback before the scheduler advances past them
 - **Issue #1** (closed): Add licence gate and deterministic mixed-signal event/continuous-time synchronization scheduler with switched-RC oracle tests
 - **Issue #9** (closed): Verify mixed-signal scheduler with switched-RC analytical oracle circuits

@@ -645,6 +645,20 @@ fn a_negative_resistance_is_rejected() {
 }
 
 #[test]
+fn an_underflowing_negative_resistance_keeps_its_error_code() {
+    for (literal, code) in [
+        ("-1e-400", Code::NegativeResistance),
+        ("-0.0", Code::InvalidParameter),
+    ] {
+        for (form, text, parse) in FORMS {
+            let report = parse(&text.replacen("1.0e9", literal, 1)).expect_err("invalid r_off");
+            assert_eq!(codes(&report), [code], "{form} {literal}");
+            assert!(is_reported(&report, code, "profiles.clk.r_off"));
+        }
+    }
+}
+
+#[test]
 fn a_width_mismatch_is_rejected() {
     let report = rejected_after(|v| {
         v["bindings"][0]["bits"] = json!("7:0");
@@ -851,6 +865,30 @@ fn diagnostics_are_json_sorted_capped_and_flagged() {
     let mut unsorted = report.diagnostics.clone();
     unsorted.reverse();
     assert_ne!(unsorted, report.diagnostics);
+}
+
+#[test]
+fn literal_profile_names_and_nested_fields_have_distinct_paths() {
+    let mut value: Value = serde_json::from_str(SINGLE_DOMAIN_JSON).unwrap();
+    let driver = value["profiles"]["pin"]["driver"].as_object_mut().unwrap();
+    driver.remove("r_off");
+    let mut standalone = driver.clone();
+    standalone.insert("kind".into(), json!("l2e"));
+    value["profiles"]["pin.driver"] = Value::Object(standalone);
+
+    let text = value.to_string();
+    let report = parse_json(&text).expect_err("both drivers are missing r_off");
+    assert_eq!((report.total, report.truncated), (2, false));
+    assert_eq!(codes(&report), [Code::MissingField; 2]);
+    assert_eq!(report.diagnostics[0].path, "profiles.pin.driver.r_off");
+    assert_eq!(
+        report.diagnostics[1].path,
+        r#"profiles["pin.driver"].r_off"#
+    );
+
+    let capped = Manifest::from_json(&text, Limits { max_diagnostics: 1 }).unwrap_err();
+    assert_eq!((capped.total, capped.truncated), (2, true));
+    assert_eq!(capped.diagnostics, report.diagnostics[..1]);
 }
 
 #[test]
@@ -1213,24 +1251,19 @@ fn a_time_is_converted_from_its_decimal_in_both_forms() {
 
 #[test]
 fn a_number_that_is_not_a_time_rounds_once_in_both_forms() {
-    // The nearest `f64` to this literal is 9007199254740992; the two readers
-    // did not agree on it while each rounded with its own conversion.
-    let toml = SINGLE_DOMAIN_TOML.replace(
-        "r_off = 1.0e9\nc_load = 1.0e-12",
-        "r_off = 9007199254740993.0\nc_load = 1.0e-12",
-    );
-    let json = SINGLE_DOMAIN_JSON.replace(
-        "\"r_off\": 1.0e9,\n      \"c_load\": 1.0e-12",
-        "\"r_off\": 9007199254740993.0,\n      \"c_load\": 1.0e-12",
-    );
-    assert!(toml.contains("9007199254740993.0") && json.contains("9007199254740993.0"));
-    let toml = accepted(&toml);
-    let json = parse_json(&json).expect("JSON accepted");
-    assert_eq!(toml, json);
-    let Some(Profile::L2e(clk)) = toml.profiles.get("clk") else {
-        panic!("`clk` should be an `l2e` profile");
-    };
-    assert_eq!(clk.r_off, 9_007_199_254_740_992.0);
+    for (literal, expected) in [
+        ("9007199254740993.0", 9_007_199_254_740_992.0),
+        ("1.797693134862315708e308", f64::MAX),
+    ] {
+        let toml = accepted(&SINGLE_DOMAIN_TOML.replacen("1.0e9", literal, 1));
+        let json =
+            parse_json(&SINGLE_DOMAIN_JSON.replacen("1.0e9", literal, 1)).expect("JSON accepted");
+        assert_eq!(toml, json);
+        let Some(Profile::L2e(clk)) = toml.profiles.get("clk") else {
+            panic!("`clk` should be an `l2e` profile");
+        };
+        assert_eq!(clk.r_off, expected);
+    }
 
     for (form, text, parse) in FORMS {
         let report = parse(&text.replace("1.0e9", "1.0e999")).expect_err("out of range");

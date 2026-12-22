@@ -226,8 +226,10 @@ impl fmt::Display for Code {
 pub struct Diagnostic {
     /// The stable code of the rule that failed.
     pub code: Code,
-    /// The location of the offending value, such as `bindings[2].profile`;
-    /// empty for the document itself.
+    /// The location of the offending value, such as `bindings[2].profile`.
+    /// Nonempty keys containing only ASCII letters, digits, `_` or `-` use
+    /// dotted notation. Other keys use a bracketed JSON string, as in
+    /// `profiles["pin.driver"].r_off`. The document itself has an empty path.
     pub path: String,
     /// A human-readable explanation. Not a stable surface.
     pub message: String,
@@ -502,6 +504,14 @@ impl Unit {
 }
 
 fn child(path: &str, key: &str) -> String {
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        let quoted = serde_json::to_string(key).expect("a string always serializes");
+        return format!("{path}[{quoted}]");
+    }
     if path.is_empty() {
         key.to_string()
     } else {
@@ -572,8 +582,10 @@ struct Literal {
 impl Literal {
     /// The literal of a decimal, or `None` when its magnitude is beyond `f64`.
     fn new(text: &str) -> Option<Self> {
-        let value: f64 = text.parse().ok()?;
-        value.is_finite().then(|| Self {
+        // TOML decimals have already been normalized to JSON number syntax.
+        // Use the same correctly rounded conversion as the JSON syntax pass.
+        let value = serde_json::from_str::<f64>(text).ok()?;
+        Some(Self {
             text: text.to_string(),
             value,
         })
@@ -965,6 +977,20 @@ impl Builder {
             .and_then(|value| self.number(value, &child(path, key)))
     }
 
+    fn req_resistance(&mut self, table: &Table, path: &str, key: &str) -> Option<f64> {
+        let value = self.required(table, path, key)?;
+        let field = child(path, key);
+        if matches!(value, Node::Number(number) if is_negative(&number.text)) {
+            self.push(
+                Code::NegativeResistance,
+                &field,
+                format!("`{key}` must not be negative"),
+            );
+            return None;
+        }
+        self.number(value, &field)
+    }
+
     fn string(&mut self, value: &Node, path: &str) -> Option<String> {
         let Node::String(text) = value else {
             self.unexpected(value, path, "a string");
@@ -1137,13 +1163,7 @@ impl Builder {
             let Some(resistance) = resistance else {
                 continue;
             };
-            if resistance < 0.0 {
-                self.push(
-                    Code::NegativeResistance,
-                    &child(path, key),
-                    format!("`{key}` must not be negative"),
-                );
-            } else if resistance <= 0.0 || !resistance.recip().is_finite() {
+            if resistance <= 0.0 || !resistance.recip().is_finite() {
                 self.push(
                     Code::InvalidParameter,
                     &child(path, key),
@@ -1152,13 +1172,7 @@ impl Builder {
             }
         }
         if let Some(r_off) = numbers.r_off {
-            if r_off < 0.0 {
-                self.push(
-                    Code::NegativeResistance,
-                    &child(path, "r_off"),
-                    "`r_off` must not be negative",
-                );
-            } else if r_off < R_OFF_MIN {
+            if r_off < R_OFF_MIN {
                 self.push(
                     Code::InvalidParameter,
                     &child(path, "r_off"),
@@ -1181,9 +1195,9 @@ impl Builder {
         let numbers = DriverNumbers {
             v_low: self.req_number(table, path, "v_low"),
             v_high: self.req_number(table, path, "v_high"),
-            r_out_low: self.req_number(table, path, "r_out_low"),
-            r_out_high: self.req_number(table, path, "r_out_high"),
-            r_off: self.req_number(table, path, "r_off"),
+            r_out_low: self.req_resistance(table, path, "r_out_low"),
+            r_out_high: self.req_resistance(table, path, "r_out_high"),
+            r_off: self.req_resistance(table, path, "r_off"),
             c_load: self.req_number(table, path, "c_load"),
         };
         let t_rise_fs = self.req_time(table, path, "t_rise");
@@ -2161,6 +2175,13 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn diagnostic_path_keys_escape_delimiters_and_empty_strings() {
+        assert_eq!(child("", ""), r#"[""]"#);
+        assert_eq!(child("", "bindings[0]"), r#"["bindings[0]"]"#);
+        assert_eq!(child("profiles", "a\"\\\n"), r#"profiles["a\"\\\n"]"#);
     }
 
     #[test]

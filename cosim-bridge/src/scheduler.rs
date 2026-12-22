@@ -10,11 +10,18 @@
 //! at a comparator crossing becomes a digital event at that time.
 //!
 //! - **Horizon.** From the committed tick, the coordinator proposes the
-//!   interval ending at the earliest of the next digital event, the earliest
-//!   registered breakpoint and the requested stop tick.
+//!   interval ending at the earliest of the next digital event, the analog
+//!   engine's next wakeup, the earliest registered breakpoint and the
+//!   requested stop tick.
 //! - **Interruption.** A comparator crossing inside the proposal interrupts
 //!   it: the crossing tick becomes the committed tick, ahead of any later
 //!   digital event.
+//! - **Receiver timers.** A receiver's glitch or grace expiry changes a
+//!   comparator level at a tick of its own. The analog engine reports the
+//!   armed deadline as its next wakeup, so the coordinator commits that tick
+//!   and the change, with the digital feedback it causes, settles there
+//!   before either engine advances. A sample cancels or moves the timer, and
+//!   the next horizon reads the new deadline.
 //! - **Conservative and speculative engines.** An engine without checkpoints
 //!   stops at the first crossing. An engine with checkpoints may instead run
 //!   to the end of the proposal and report the crossing it passed; the
@@ -25,7 +32,10 @@
 //! - **Shared endpoints.** A crossing, a digital event and a breakpoint on
 //!   the same tick are committed once and resolved in one delta loop.
 //! - **Delta iteration.** At a committed tick, boundary values are exchanged
-//!   until neither side changes, or until [`Error::ConvergenceLimit`].
+//!   until neither side changes, or until [`Error::ConvergenceLimit`]. Level
+//!   changes the analog side produces in order on one tick, such as a timer
+//!   expiry followed by the sample at that same tick, each reach the digital
+//!   side as an event of their own.
 
 use crate::connect::Logic;
 use std::collections::BTreeSet;
@@ -89,7 +99,9 @@ pub trait DigitalEngine {
 
     /// Deliver the logic levels the analog side drives onto the inputs, as
     /// events at `at_fs`, the tick the engine is at. The coordinator calls
-    /// this only when the vector differs from the last one delivered.
+    /// this only when the vector differs from the last one delivered. One
+    /// tick can carry several, in the order the analog side produced them,
+    /// and the engine runs between them.
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]);
 
     /// The logic level driven onto each boundary output at the engine's
@@ -135,6 +147,35 @@ pub trait AnalogEngine {
     /// The logic level of each comparator at the engine's current tick, in
     /// index order.
     fn comparator_levels(&self) -> Vec<Logic>;
+
+    /// The tick at which a timer inside the engine next changes a comparator
+    /// level without an advance of its own, such as a receiver's glitch or
+    /// grace expiry, or `None` when none is armed.
+    ///
+    /// The coordinator never proposes an interval ending after it, so the
+    /// change lands on a committed tick and the digital feedback it causes
+    /// settles there. An engine that samples a receiver reports the deadline
+    /// of its current timer, since a sample can cancel it or move it, and the
+    /// coordinator reads it again for every horizon. A wakeup at or before
+    /// the engine's current tick is reported with
+    /// [`Error::StaleAnalogWakeup`].
+    fn next_wakeup_fs(&self) -> Option<u64> {
+        None
+    }
+
+    /// Remove and return the next comparator level change at the engine's
+    /// current tick that the digital side has not been shown, oldest first,
+    /// or `None` when only the level [`Self::comparator_levels`] reports is
+    /// left.
+    ///
+    /// A receiver whose timer expires at the tick of a sample that changes
+    /// its output again emits two changes on one tick. An engine that owns
+    /// one queues every level it emits; the coordinator shows each to the
+    /// digital side as an event of its own, in order, before comparing the
+    /// final level, so a pulse back to the previous level is not lost.
+    fn take_level_change(&mut self) -> Option<Vec<Logic>> {
+        None
+    }
 
     /// Save the solution at the current tick, or `None` when the engine
     /// cannot rewind.
@@ -227,6 +268,12 @@ pub enum Error {
         /// Tick of the leftover event.
         tick_fs: u64,
     },
+    /// [`AnalogEngine::next_wakeup_fs`] reported a wakeup at `tick_fs`, at or
+    /// before the tick the engine is at.
+    StaleAnalogWakeup {
+        /// Tick of the stale wakeup.
+        tick_fs: u64,
+    },
 }
 
 impl fmt::Display for Error {
@@ -267,6 +314,10 @@ impl fmt::Display for Error {
                 f,
                 "digital engine still schedules an event at {tick_fs} fs, at or before the tick it has run to"
             ),
+            Self::StaleAnalogWakeup { tick_fs } => write!(
+                f,
+                "analog engine still schedules a wakeup at {tick_fs} fs, at or before the tick it is at"
+            ),
         }
     }
 }
@@ -306,7 +357,8 @@ impl Coordinator {
     }
 
     /// Run both engines to `stop_fs`, never stepping either past the earliest
-    /// digital event, analog crossing or registered breakpoint on the way.
+    /// digital event, analog wakeup, analog crossing or registered breakpoint
+    /// on the way.
     pub fn run_to<D: DigitalEngine, A: AnalogEngine>(
         &mut self,
         digital: &mut D,
@@ -324,7 +376,7 @@ impl Coordinator {
         }
         summary.max_deltas = self.settle(digital, analog, self.now_fs)?;
         while self.now_fs < stop_fs {
-            let horizon_fs = self.horizon_fs(digital, stop_fs)?;
+            let horizon_fs = self.horizon_fs(digital, analog, stop_fs)?;
             let from_fs = self.now_fs;
             let checkpoint = analog.checkpoint();
             let step = analog.advance(from_fs, horizon_fs);
@@ -390,7 +442,12 @@ impl Coordinator {
         Ok(summary)
     }
 
-    fn horizon_fs<D: DigitalEngine>(&self, digital: &D, stop_fs: u64) -> Result<u64, Error> {
+    fn horizon_fs<D: DigitalEngine, A: AnalogEngine>(
+        &self,
+        digital: &D,
+        analog: &A,
+        stop_fs: u64,
+    ) -> Result<u64, Error> {
         let mut horizon_fs = stop_fs;
         if let Some(event_fs) = digital.next_event_fs() {
             if event_fs <= self.now_fs {
@@ -398,13 +455,21 @@ impl Coordinator {
             }
             horizon_fs = horizon_fs.min(event_fs);
         }
+        if let Some(wakeup_fs) = analog.next_wakeup_fs() {
+            if wakeup_fs <= self.now_fs {
+                return Err(Error::StaleAnalogWakeup { tick_fs: wakeup_fs });
+            }
+            horizon_fs = horizon_fs.min(wakeup_fs);
+        }
         if let Some(&breakpoint_fs) = self.pending_breakpoints.first() {
             horizon_fs = horizon_fs.min(breakpoint_fs);
         }
         Ok(horizon_fs)
     }
 
-    /// Exchange boundary values at `now_fs` until neither side changes.
+    /// Exchange boundary values at `now_fs` until neither side changes. Each
+    /// level change the analog side has not shown yet is delivered first and
+    /// in order; only then is the level it reports now compared.
     fn settle<D: DigitalEngine, A: AnalogEngine>(
         &mut self,
         digital: &mut D,
@@ -437,12 +502,21 @@ impl Coordinator {
                     limit,
                 });
             }
-            levels_stale = false;
-            let levels = analog.comparator_levels();
-            if levels != self.levels {
-                self.levels = levels;
-                digital.drive_inputs(now_fs, &self.levels);
-                changed = true;
+            match analog.take_level_change() {
+                Some(levels) => {
+                    self.levels = levels;
+                    digital.drive_inputs(now_fs, &self.levels);
+                    changed = true;
+                }
+                None => {
+                    levels_stale = false;
+                    let levels = analog.comparator_levels();
+                    if levels != self.levels {
+                        self.levels = levels;
+                        digital.drive_inputs(now_fs, &self.levels);
+                        changed = true;
+                    }
+                }
             }
             if changed {
                 deltas += 1;
@@ -596,6 +670,8 @@ mod tests {
         time_fs: u64,
         levels: Vec<Logic>,
         outputs: Vec<Logic>,
+        wakeup: Option<(u64, Vec<Vec<Logic>>)>,
+        unshown: Vec<Vec<Logic>>,
     }
 
     /// Toggles comparator `comparator` at each `(tick, comparator)` crossing.
@@ -611,6 +687,8 @@ mod tests {
         checkpointable: bool,
         restore_noop: bool,
         step_override: Option<AnalogStep>,
+        sticky_wakeup: Option<u64>,
+        endless_changes: bool,
         advances: Vec<(u64, u64)>,
         applied: Vec<(u64, Vec<Logic>)>,
         breakpoints: Vec<u64>,
@@ -624,6 +702,8 @@ mod tests {
                     time_fs: 0,
                     levels: vec![Logic::X; comparators],
                     outputs: vec![Logic::Z; comparators],
+                    wakeup: None,
+                    unshown: Vec::new(),
                 },
                 crossings: Vec::new(),
                 wired: false,
@@ -631,6 +711,8 @@ mod tests {
                 checkpointable: false,
                 restore_noop: false,
                 step_override: None,
+                sticky_wakeup: None,
+                endless_changes: false,
                 advances: Vec::new(),
                 applied: Vec::new(),
                 breakpoints: Vec::new(),
@@ -667,6 +749,24 @@ mod tests {
             self.restore_noop = true;
             self
         }
+
+        /// Arm a timer at `tick_fs` that shows the nonempty `levels` in order
+        /// once the engine reaches it, as a receiver's expiry followed by a
+        /// sample at the same tick does. Its last level is the level left.
+        fn with_wakeup(mut self, tick_fs: u64, levels: Vec<Vec<Logic>>) -> Self {
+            self.state.wakeup = Some((tick_fs, levels));
+            self
+        }
+
+        fn with_sticky_wakeup(mut self, tick_fs: u64) -> Self {
+            self.sticky_wakeup = Some(tick_fs);
+            self
+        }
+
+        fn with_endless_changes(mut self) -> Self {
+            self.endless_changes = true;
+            self
+        }
     }
 
     impl AnalogEngine for MockAnalog {
@@ -686,22 +786,57 @@ mod tests {
                     comparator,
                 })
                 .collect();
-            let stop_fs = if self.speculative || hits.is_empty() {
+            let mut stop_fs = if self.speculative || hits.is_empty() {
                 until_fs
             } else {
                 hits[0].tick_fs
             };
+            if let Some((tick_fs, _)) = self
+                .state
+                .wakeup
+                .as_ref()
+                .filter(|(tick_fs, _)| *tick_fs > self.state.time_fs && *tick_fs <= until_fs)
+            {
+                stop_fs = stop_fs.min(*tick_fs);
+            }
             if !self.wired {
                 for crossing in hits.iter().filter(|c| c.tick_fs <= stop_fs) {
                     let level = &mut self.state.levels[crossing.comparator];
                     *level = toggle(*level);
                 }
             }
+            if self
+                .state
+                .wakeup
+                .as_ref()
+                .is_some_and(|(tick_fs, _)| *tick_fs == stop_fs)
+            {
+                let (_, levels) = self.state.wakeup.take().expect("armed a line above");
+                self.state.levels = levels.last().cloned().expect("a wakeup shows a level");
+                self.state.unshown.extend(levels);
+            }
             self.state.time_fs = stop_fs;
             AnalogStep {
                 reached_fs: stop_fs,
                 crossing: hits.first().copied(),
             }
+        }
+
+        fn next_wakeup_fs(&self) -> Option<u64> {
+            match (
+                self.state.wakeup.as_ref().map(|(tick_fs, _)| *tick_fs),
+                self.sticky_wakeup,
+            ) {
+                (Some(tick_fs), Some(sticky)) => Some(tick_fs.min(sticky)),
+                (tick_fs, sticky) => tick_fs.or(sticky),
+            }
+        }
+
+        fn take_level_change(&mut self) -> Option<Vec<Logic>> {
+            if self.endless_changes {
+                return Some(x());
+            }
+            (!self.state.unshown.is_empty()).then(|| self.state.unshown.remove(0))
         }
 
         fn add_breakpoint(&mut self, at_fs: u64) {
@@ -970,6 +1105,91 @@ mod tests {
     }
 
     #[test]
+    fn a_wakeup_is_one_of_the_ticks_the_horizon_stops_at() {
+        let mut digital = MockDigital::new(&[30, 70], toggled_output);
+        let mut analog = MockAnalog::new(1)
+            .with_crossings(&[(50, 0)])
+            .with_wakeup(17, vec![one()]);
+        let summary = Coordinator::new(Options::default())
+            .run_to(&mut digital, &mut analog, 100)
+            .unwrap();
+        assert_eq!(
+            analog.advances,
+            [(0, 17), (17, 30), (30, 70), (50, 70), (70, 100)]
+        );
+        assert_eq!(digital.driven, [(0, x()), (17, one()), (50, zero())]);
+        assert_eq!(summary.commits, 5);
+        assert_eq!(summary.crossings, 1);
+    }
+
+    #[test]
+    fn a_wakeup_settles_the_digital_feedback_at_its_tick() {
+        let mut digital = MockDigital::new(&[], buffer);
+        let mut analog = MockAnalog::new(1).with_wakeup(15, vec![one()]);
+        let summary = Coordinator::new(Options::default())
+            .run_to(&mut digital, &mut analog, 100)
+            .unwrap();
+        assert_eq!(analog.advances, [(0, 15), (15, 100)]);
+        assert_eq!(digital.driven, [(0, x()), (15, one())]);
+        assert_eq!(analog.applied, [(0, x()), (15, one())]);
+        assert_eq!(
+            summary,
+            RunSummary {
+                final_fs: 100,
+                commits: 2,
+                crossings: 0,
+                max_deltas: 2
+            }
+        );
+    }
+
+    #[test]
+    fn level_changes_from_one_tick_reach_the_digital_side_in_order() {
+        let mut digital = MockDigital::new(&[], buffer);
+        let mut analog = MockAnalog::new(1).with_wakeup(15, vec![one(), x()]);
+        let summary = Coordinator::new(Options::default())
+            .run_to(&mut digital, &mut analog, 100)
+            .unwrap();
+        assert_eq!(analog.advances, [(0, 15), (15, 100)]);
+        assert_eq!(digital.driven, [(0, x()), (15, one()), (15, x())]);
+        assert_eq!(analog.applied, [(0, x()), (15, one()), (15, x())]);
+        assert_eq!(digital.outputs(), x());
+        assert_eq!(summary.max_deltas, 3);
+    }
+
+    #[test]
+    fn a_wakeup_left_at_or_behind_the_current_tick_is_an_error() {
+        let mut digital = MockDigital::new(&[], toggled_output);
+        let mut analog = MockAnalog::new(1).with_sticky_wakeup(0);
+        let error = Coordinator::new(Options::default())
+            .run_to(&mut digital, &mut analog, 10)
+            .unwrap_err();
+        assert_eq!(error, Error::StaleAnalogWakeup { tick_fs: 0 });
+        assert!(analog.advances.is_empty());
+    }
+
+    #[test]
+    fn unending_level_changes_report_their_convergence_limit() {
+        let mut digital = MockDigital::new(&[], buffer);
+        let mut analog = MockAnalog::new(1).with_endless_changes();
+        let options = Options {
+            max_deltas: NonZeroU32::new(4).unwrap(),
+        };
+        let error = Coordinator::new(options)
+            .run_to(&mut digital, &mut analog, 10)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            Error::ConvergenceLimit {
+                tick_fs: 0,
+                limit: 4
+            }
+        );
+        assert_eq!(digital.driven.len(), 4);
+        assert!(analog.advances.is_empty());
+    }
+
+    #[test]
     fn analog_steps_outside_the_proposed_interval_are_errors() {
         let cases = [
             (
@@ -1103,6 +1323,10 @@ mod tests {
             (
                 Error::CrossingPassedWithoutCheckpoint { tick_fs: 5, reached_fs: 20 },
                 "analog engine passed the crossing at 5 fs up to 20 fs without offering a checkpoint",
+            ),
+            (
+                Error::StaleAnalogWakeup { tick_fs: 7 },
+                "analog engine still schedules a wakeup at 7 fs, at or before the tick it is at",
             ),
         ];
         for (error, message) in cases {

@@ -13,9 +13,9 @@ use cosim_bridge::scheduler::{
     AnalogEngine, AnalogStep, Coordinator, Crossing, DigitalEngine, Options, RunSummary,
 };
 use cosim_bridge::trace::{
-    write_bundle, AnalogProbe, AnalogTrace, BundleOptions, DigitalProbe, DigitalTrace, Quantity,
-    RawEncoding, RecordingAnalog, RecordingDigital, Summary, Timescale, RAW_FILE, SUMMARY_FILE,
-    VCD_FILE,
+    write_bundle, AnalogProbe, AnalogTrace, BundleOptions, DigitalProbe, DigitalSignal,
+    DigitalTrace, Quantity, RawEncoding, RecordingAnalog, RecordingDigital, StreamingBundle,
+    Summary, Timescale, RAW_FILE, SUMMARY_FILE, VCD_FILE,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -981,6 +981,257 @@ fn identical_inputs_give_byte_identical_bundles() {
         assert_eq!(first.raw, second.raw);
         assert_eq!(first.json, second.json);
         assert_eq!(first.summary, second.summary);
+    }
+}
+
+#[test]
+fn a_same_tick_output_pulse_survives_a_single_run_until() {
+    struct Pulse {
+        fired: bool,
+        level: Logic,
+        events: Vec<Logic>,
+    }
+
+    impl DigitalEngine for Pulse {
+        fn next_event_fs(&self) -> Option<u64> {
+            (!self.fired).then_some(5)
+        }
+
+        fn run_until(&mut self, tick: u64, mut breakpoint: impl FnMut(u64)) {
+            if !self.fired && tick >= 5 {
+                for level in [Logic::One, Logic::Zero] {
+                    self.level = level;
+                    self.events.push(level);
+                    breakpoint(5);
+                }
+                self.fired = true;
+            }
+        }
+
+        fn drive_inputs(&mut self, _: u64, _: &[Logic]) {}
+        fn outputs(&self) -> Vec<Logic> {
+            vec![self.level]
+        }
+    }
+
+    impl DigitalProbe for Pulse {
+        fn drain_events(&mut self, mut emit: impl FnMut(u64, DigitalSignal, &[Logic])) {
+            for level in self.events.drain(..) {
+                emit(5, DigitalSignal::Output(0), &[level]);
+            }
+        }
+    }
+    let pulse = Pulse {
+        fired: false,
+        level: Logic::Zero,
+        events: Vec::new(),
+    };
+    let mut digital = RecordingDigital::new(pulse, &["pulse"], &["sense"]).unwrap();
+    Coordinator::new(Options::default())
+        .run_to(&mut digital, &mut Pin::new(false), 10)
+        .unwrap();
+    let (_, trace) = digital.finish().unwrap();
+    let mut bytes = Vec::new();
+    trace
+        .write_vcd(&mut bytes, Timescale::Femtosecond, 10)
+        .unwrap();
+    let vcd = read_vcd(&bytes);
+    assert_eq!(vcd.times("pulse"), [5, 5]);
+    assert_eq!(vcd.values("pulse"), ["1", "0"]);
+}
+
+#[test]
+fn the_end_tick_includes_samples_recorded_without_a_step() {
+    let dir = bundle_dir("sample-end");
+    let mut analog = AnalogTrace::new(&[]).unwrap();
+    analog.sample(0, &[]).unwrap();
+    analog.sample(12_345, &[]).unwrap();
+    let summary = write_bundle(
+        &dir,
+        &DigitalTrace::new(),
+        &analog,
+        MANIFEST,
+        BundleOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(summary.final_fs, 12_345);
+    assert_eq!(read_vcd(&fs::read(dir.join(VCD_FILE)).unwrap()).end, 12_345);
+    assert_eq!(
+        read_raw(&fs::read(dir.join(RAW_FILE)).unwrap()).ticks(),
+        [0, 12_345]
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(SUMMARY_FILE)).unwrap(),
+        summary.to_json()
+    );
+}
+
+#[test]
+fn unrepresentable_raw_times_preserve_the_previous_bundle() {
+    let dir = bundle_dir("precision-failure");
+    let old = simulate(false);
+    write_bundle(
+        &dir,
+        &old.digital,
+        &old.analog,
+        MANIFEST,
+        BundleOptions::default(),
+    )
+    .unwrap();
+    let files = || [VCD_FILE, RAW_FILE, SUMMARY_FILE].map(|name| fs::read(dir.join(name)).unwrap());
+    let previous = files();
+
+    for encoding in [RawEncoding::Ascii, RawEncoding::Binary] {
+        for (scale, ticks) in [
+            (
+                Timescale::Femtosecond,
+                &[16_000_000_000_000_000, 16_000_000_000_000_001][..],
+            ),
+            (Timescale::Picosecond, &[16_384_000_000_000_001_001][..]),
+            // Nearest double is within a picosecond of the *tick*, but more
+            // than a picosecond earlier than its rounded VCD timestamp.
+            (Timescale::Picosecond, &[8_192_000_000_000_002_001][..]),
+        ] {
+            let mut analog = AnalogTrace::new(&[]).unwrap();
+            for &tick in ticks {
+                analog.sample(tick, &[]).unwrap();
+            }
+            let err = write_bundle(
+                &dir,
+                &DigitalTrace::new(),
+                &analog,
+                b"new",
+                BundleOptions {
+                    timescale: scale,
+                    raw_encoding: encoding,
+                },
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("rawfile time precision"), "{err}");
+            assert_eq!(
+                files(),
+                previous,
+                "a failed write replaced part of the bundle"
+            );
+        }
+    }
+
+    let mut analog = AnalogTrace::new(&[]).unwrap();
+    analog.sample(0, &[]).unwrap();
+    // This is exactly one picosecond from the VCD timestamp, within the bound.
+    analog.sample(16_384_000_000_000_000_001, &[]).unwrap();
+    write_bundle(
+        &dir,
+        &DigitalTrace::new(),
+        &analog,
+        b"new",
+        BundleOptions {
+            timescale: Timescale::Picosecond,
+            ..BundleOptions::default()
+        },
+    )
+    .unwrap();
+    assert_ne!(files(), previous);
+}
+
+#[test]
+fn a_failed_replacement_restores_all_three_files() {
+    let dir = bundle_dir("publish-failure");
+    let old = simulate(false);
+    let options = BundleOptions::default();
+    write_bundle(&dir, &old.digital, &old.analog, MANIFEST, options).unwrap();
+    let files = || [VCD_FILE, RAW_FILE, SUMMARY_FILE].map(|name| fs::read(dir.join(name)).unwrap());
+    let previous = files();
+
+    let raw = dir.join(RAW_FILE);
+    let original_mode = fs::metadata(&raw).unwrap().permissions();
+    let mut readonly = original_mode.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&raw, readonly).unwrap();
+    let new_digital = DigitalTrace::new();
+    let new_analog = AnalogTrace::new(&[]).unwrap();
+    let replace = || write_bundle(&dir, &new_digital, &new_analog, b"replacement", options);
+    assert!(matches!(replace(), Err(cosim_bridge::trace::Error::Io(e))
+        if e.kind() == std::io::ErrorKind::PermissionDenied));
+    assert_eq!(files(), previous);
+    fs::set_permissions(&raw, original_mode).unwrap();
+
+    let stream = StreamingBundle::new(
+        &dir,
+        Coordinator::new(Options::default()),
+        RecordingDigital::new(Clock::new(), &["drive"], &["sense"]).unwrap(),
+        RecordingAnalog::new(Pin::new(false)).unwrap(),
+        b"new",
+        options,
+    )
+    .unwrap();
+    assert!(matches!(replace(), Err(cosim_bridge::trace::Error::Io(e))
+        if e.kind() == std::io::ErrorKind::AlreadyExists));
+    // Make the second backup rename fail after the new VCD has been installed.
+    fs::create_dir(dir.join(".cosim-bridge-staging/trace.raw.old")).unwrap();
+    assert!(stream.finish().is_err());
+    assert_eq!(files(), previous);
+    replace().unwrap();
+    assert_ne!(files(), previous);
+}
+
+#[test]
+fn streaming_flushes_commits_before_finish_and_excludes_speculative_points() {
+    for encoding in [RawEncoding::Ascii, RawEncoding::Binary] {
+        let timescale = Timescale::Picosecond;
+        let reference = bundle(
+            &simulate(true),
+            &format!("stream-reference-{encoding:?}"),
+            timescale,
+            encoding,
+        );
+        let dir = bundle_dir(&format!("stream-{encoding:?}"));
+        let digital = RecordingDigital::new(Clock::new(), &["drive"], &["sense"]).unwrap();
+        let analog = RecordingAnalog::new(Pin::new(true)).unwrap();
+        let mut stream = StreamingBundle::new(
+            &dir,
+            Coordinator::new(Options::default()),
+            digital,
+            analog,
+            MANIFEST,
+            BundleOptions {
+                timescale,
+                raw_encoding: encoding,
+            },
+        )
+        .unwrap();
+        // Pause on an existing edge so both runs see identical horizons.
+        stream.run_to(2 * HALF_PERIOD_FS).unwrap();
+        let staging = dir.join(".cosim-bridge-staging");
+        let partial = read_vcd(&fs::read(staging.join(VCD_FILE)).unwrap());
+        assert_eq!(partial.values("drive"), ["1", "0"]);
+        let points = fs::read(staging.join("points")).unwrap();
+        assert!(!points.is_empty());
+        let marker: &[u8] = match encoding {
+            RawEncoding::Ascii => b"\nValues:\n",
+            RawEncoding::Binary => b"\nBinary:\n",
+        };
+        let offset = reference
+            .raw
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .unwrap()
+            + marker.len();
+        assert!(reference.raw[offset..].starts_with(&points));
+        assert!(points.len() < reference.raw.len() - offset);
+        assert!(!dir.join(SUMMARY_FILE).exists());
+
+        stream.run_to(STOP_FS).unwrap();
+        let (_, pin, summary) = stream.finish().unwrap();
+        assert_eq!(pin.restores, 4);
+        assert_eq!(summary, reference.summary);
+        assert_eq!(fs::read(dir.join(RAW_FILE)).unwrap(), reference.raw);
+        assert_eq!(fs::read(dir.join(VCD_FILE)).unwrap(), reference.vcd);
+        assert_eq!(
+            fs::read_to_string(dir.join(SUMMARY_FILE)).unwrap(),
+            reference.json
+        );
+        assert!(!staging.exists());
     }
 }
 

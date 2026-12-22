@@ -365,6 +365,18 @@ impl Coordinator {
         analog: &mut A,
         stop_fs: u64,
     ) -> Result<RunSummary, Error> {
+        self.run_to_observed(digital, analog, stop_fs, |_, _| Ok(()))
+    }
+
+    // Observers see only settled intervals, after any speculative retry and
+    // before the next checkpoint. They may discard committed trace history.
+    pub(crate) fn run_to_observed<D: DigitalEngine, A: AnalogEngine, E: From<Error>>(
+        &mut self,
+        digital: &mut D,
+        analog: &mut A,
+        stop_fs: u64,
+        mut committed: impl FnMut(&mut D, &mut A) -> Result<(), E>,
+    ) -> Result<RunSummary, E> {
         let mut summary = RunSummary {
             final_fs: self.now_fs,
             commits: 0,
@@ -375,6 +387,7 @@ impl Coordinator {
             return Ok(summary);
         }
         summary.max_deltas = self.settle(digital, analog, self.now_fs)?;
+        committed(digital, analog)?;
         while self.now_fs < stop_fs {
             let horizon_fs = self.horizon_fs(digital, analog, stop_fs)?;
             let from_fs = self.now_fs;
@@ -385,7 +398,8 @@ impl Coordinator {
                     from_fs,
                     until_fs: horizon_fs,
                     reached_fs: step.reached_fs,
-                });
+                }
+                .into());
             }
             let crossing = match step.crossing {
                 Some(crossing)
@@ -395,7 +409,8 @@ impl Coordinator {
                         from_fs,
                         reached_fs: step.reached_fs,
                         tick_fs: crossing.tick_fs,
-                    });
+                    }
+                    .into());
                 }
                 crossing => crossing,
             };
@@ -410,14 +425,16 @@ impl Coordinator {
                             {
                                 return Err(Error::RestoreMismatch {
                                     tick_fs: crossing.tick_fs,
-                                });
+                                }
+                                .into());
                             }
                         }
                         None => {
                             return Err(Error::CrossingPassedWithoutCheckpoint {
                                 tick_fs: crossing.tick_fs,
                                 reached_fs: step.reached_fs,
-                            });
+                            }
+                            .into());
                         }
                     }
                     crossing.tick_fs
@@ -437,6 +454,7 @@ impl Coordinator {
             }
             let deltas = self.settle(digital, analog, commit_fs)?;
             summary.max_deltas = summary.max_deltas.max(deltas);
+            committed(digital, analog)?;
         }
         summary.final_fs = self.now_fs;
         Ok(summary)

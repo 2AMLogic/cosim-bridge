@@ -21,19 +21,19 @@
 //!   JSON under a fixed, versioned schema.
 //! - **Recording.** [`RecordingDigital`] and [`RecordingAnalog`] wrap the two
 //!   engines of a [`Coordinator`](crate::scheduler::Coordinator) run and fill
-//!   the two traces without any change to the scheduler. [`write_bundle`]
+//!   the two traces in memory. [`write_bundle`]
 //!   then writes `trace.vcd`, `trace.raw` and `summary.json` into one
-//!   directory.
+//!   directory. [`StreamingBundle`] writes committed intervals during the run.
 //!
 //! # Picosecond timestamps
 //!
 //! Under `1ps` a tick that is not a whole number of picoseconds is written at
 //! the smallest picosecond at or after it, the rule
 //! [`commit_tick`](crate::scheduler::commit_tick) applies to a fractional
-//! crossing. A VCD timestamp is therefore never earlier than the tick it
-//! stands for and less than 1 ps later, while the rawfile keeps the tick
-//! itself. Ticks that round to one picosecond share its timestamp and keep
-//! their order.
+//! crossing. Ticks that round to one picosecond share its VCD timestamp in
+//! recording order. The rawfile stores double seconds. Both encodings reject
+//! consecutive distinct ticks that serialize to the same time, and samples
+//! whose serialized time differs from the tick or its VCD time by over 1 ps.
 //!
 //! # Rollback
 //!
@@ -75,9 +75,10 @@ use crate::connect::Logic;
 use crate::scheduler::{AnalogEngine, AnalogStep, DigitalEngine};
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::io::{self, Write};
+
+mod bundle;
+pub use bundle::{write_bundle, StreamingBundle};
 
 /// File name of the value change dump in a bundle.
 pub const VCD_FILE: &str = "trace.vcd";
@@ -194,6 +195,8 @@ pub enum Error {
     },
     /// A change named a signal the trace does not hold.
     UnknownSignal(usize),
+    /// A streamed run stopped with a scheduler error.
+    Scheduler(crate::scheduler::Error),
     /// A bundle file could not be written.
     Io(io::Error),
 }
@@ -219,6 +222,7 @@ impl fmt::Display for Error {
                 write!(f, "sample of {name} at {tick_fs} fs is not finite")
             }
             Self::UnknownSignal(index) => write!(f, "the trace holds no signal {index}"),
+            Self::Scheduler(error) => error.fmt(f),
             Self::Io(error) => write!(f, "trace bundle could not be written: {error}"),
         }
     }
@@ -228,8 +232,15 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
+            Self::Scheduler(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+impl From<crate::scheduler::Error> for Error {
+    fn from(error: crate::scheduler::Error) -> Self {
+        Self::Scheduler(error)
     }
 }
 
@@ -423,17 +434,30 @@ impl DigitalTrace {
         timescale: Timescale,
         end_fs: u64,
     ) -> io::Result<()> {
+        self.write_header(&mut out, timescale)?;
+        let mut timestamp = 0;
+        self.write_changes(&mut out, timescale, &mut timestamp)?;
+        write_end(&mut out, timescale, timestamp, end_fs)
+    }
+
+    fn write_header(&self, mut out: impl Write, timescale: Timescale) -> io::Result<()> {
         writeln!(out, "$version cosim-bridge trace $end")?;
         writeln!(out, "$timescale {} $end", timescale.as_str())?;
         writeln!(out, "$scope module cosim $end")?;
         for (index, signal) in self.signals.iter().enumerate() {
             let code = identifier_code(index);
+            // Verilog escaped identifiers end at the following whitespace.
+            let name = &signal.name;
+            let simple = (name.as_bytes()[0].is_ascii_alphabetic() || name.starts_with('_'))
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$');
+            let escape = if simple { "" } else { "\\" };
             match signal.initial.len() {
-                1 => writeln!(out, "$var wire 1 {code} {} $end", signal.name)?,
+                1 => writeln!(out, "$var wire 1 {code} {escape}{name} $end")?,
                 width => writeln!(
                     out,
-                    "$var wire {width} {code} {} [{}:0] $end",
-                    signal.name,
+                    "$var wire {width} {code} {escape}{name} [{}:0] $end",
                     width - 1
                 )?,
             }
@@ -445,25 +469,41 @@ impl DigitalTrace {
         for (index, signal) in self.signals.iter().enumerate() {
             write_value(&mut out, &signal.initial, index)?;
         }
-        writeln!(out, "$end")?;
-        let mut timestamp = 0;
+        writeln!(out, "$end")
+    }
+
+    fn write_changes(
+        &self,
+        mut out: impl Write,
+        timescale: Timescale,
+        timestamp: &mut u64,
+    ) -> io::Result<()> {
         let mut values = self.values.as_slice();
         for &(tick_fs, index) in &self.changes {
             let (value, rest) = values.split_at(self.signals[index].initial.len());
             values = rest;
             let at = timescale.timestamp(tick_fs);
-            if at != timestamp {
+            if at != *timestamp {
                 writeln!(out, "#{at}")?;
-                timestamp = at;
+                *timestamp = at;
             }
             write_value(&mut out, value, index)?;
         }
-        let end = timescale.timestamp(end_fs);
-        if end > timestamp {
-            writeln!(out, "#{end}")?;
-        }
-        out.flush()
+        Ok(())
     }
+}
+
+fn write_end(
+    mut out: impl Write,
+    timescale: Timescale,
+    timestamp: u64,
+    end_fs: u64,
+) -> io::Result<()> {
+    let end = timescale.timestamp(end_fs);
+    if end > timestamp {
+        writeln!(out, "#{end}")?;
+    }
+    out.flush()
 }
 
 /// The identifier code of the `index`-th signal: one or more of the 94
@@ -637,45 +677,114 @@ impl AnalogTrace {
     /// Write the trace as one real transient plot in the SPICE3 rawfile
     /// layout: the header lines, the variable table with `time` first, and
     /// the points either as text or as little-endian doubles.
-    pub fn write_raw(&self, mut out: impl Write, encoding: RawEncoding) -> io::Result<()> {
+    pub fn write_raw(&self, out: impl Write, encoding: RawEncoding) -> io::Result<()> {
+        self.write_raw_at_scale(out, encoding, Timescale::Femtosecond, self.point_count())
+    }
+
+    fn write_raw_at_scale(
+        &self,
+        mut out: impl Write,
+        encoding: RawEncoding,
+        timescale: Timescale,
+        count: usize,
+    ) -> io::Result<()> {
+        self.write_header(&mut out, encoding, count)?;
+        RawPoints::default().write(&mut out, self, self.ticks.len(), encoding, timescale)?;
+        out.flush()
+    }
+
+    fn write_header(
+        &self,
+        mut out: impl Write,
+        encoding: RawEncoding,
+        count: usize,
+    ) -> io::Result<()> {
         writeln!(out, "Title: cosim-bridge trace")?;
         writeln!(out, "Date: Thu Jan  1 00:00:00  1970")?;
         writeln!(out, "Plotname: Transient Analysis")?;
         writeln!(out, "Flags: real")?;
         writeln!(out, "No. Variables: {}", self.variable_count())?;
-        writeln!(out, "No. Points: {}", self.point_count())?;
+        writeln!(out, "No. Points: {count}")?;
         writeln!(out, "Variables:")?;
         writeln!(out, "\t0\ttime\ttime")?;
         for (index, (name, quantity)) in self.variables.iter().enumerate() {
             writeln!(out, "\t{}\t{name}\t{}", index + 1, quantity.as_str())?;
         }
-        let width = self.variables.len();
-        let points = self.rows().map(|row| {
-            let time = self.ticks[row] as f64 / FS_PER_SECOND;
-            (time, &self.values[row * width..(row + 1) * width])
-        });
         match encoding {
-            RawEncoding::Ascii => {
-                writeln!(out, "Values:")?;
-                for (point, (time, values)) in points.enumerate() {
-                    writeln!(out, "{point}\t{time:.16e}")?;
+            RawEncoding::Ascii => writeln!(out, "Values:"),
+            RawEncoding::Binary => writeln!(out, "Binary:"),
+        }
+    }
+}
+
+// Compare the exact binary64 time with an integer timestamp. Converting the
+// timestamp back to double would lose the very difference we need to measure.
+fn aligned(seconds: f64, target_fs: u128) -> bool {
+    if seconds == 0.0 {
+        return target_fs <= 1000;
+    }
+    let bits = seconds.to_bits();
+    let significand = (1u128 << 52) | u128::from(bits & ((1 << 52) - 1));
+    // Nonzero u64 ticks yield seconds between 1e-15 and 18447, so the
+    // denominator is 2^shift with shift in 38..=102. Both numerators fit.
+    let shift = 1023 + 52 - (bits >> 52);
+    let numerator = significand * 1_000_000_000_000_000;
+    numerator.abs_diff(target_fs << shift) <= 1000u128 << shift
+}
+
+#[derive(Default)]
+struct RawPoints {
+    count: usize,
+    previous: Option<f64>,
+}
+
+impl RawPoints {
+    fn write(
+        &mut self,
+        mut out: impl Write,
+        trace: &AnalogTrace,
+        end_row: usize,
+        encoding: RawEncoding,
+        timescale: Timescale,
+    ) -> io::Result<()> {
+        let width = trace.variables.len();
+        for row in trace.rows().take_while(|&row| row < end_row) {
+            let tick = trace.ticks[row];
+            let time = tick as f64 / FS_PER_SECOND;
+            let unit = match timescale {
+                Timescale::Femtosecond => 1,
+                Timescale::Picosecond => 1000,
+            };
+            let vcd_fs = u128::from(timescale.timestamp(tick)) * unit;
+            if self.previous.is_some_and(|previous| previous >= time)
+                || !aligned(time, u128::from(tick))
+                || !aligned(time, vcd_fs)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("rawfile time precision at {tick} fs cannot preserve ordering and 1 ps alignment"),
+                ));
+            }
+            let values = &trace.values[row * width..(row + 1) * width];
+            match encoding {
+                RawEncoding::Ascii => {
+                    writeln!(out, "{}\t{time:.16e}", self.count)?;
                     for value in values {
                         writeln!(out, "\t{value:.16e}")?;
                     }
                     writeln!(out)?;
                 }
-            }
-            RawEncoding::Binary => {
-                writeln!(out, "Binary:")?;
-                for (time, values) in points {
+                RawEncoding::Binary => {
                     out.write_all(&time.to_le_bytes())?;
                     for value in values {
                         out.write_all(&value.to_le_bytes())?;
                     }
                 }
             }
+            self.count += 1;
+            self.previous = Some(time);
         }
-        out.flush()
+        Ok(())
     }
 }
 
@@ -768,47 +877,16 @@ pub struct BundleOptions {
     pub raw_encoding: RawEncoding,
 }
 
-/// Write `trace.vcd`, `trace.raw` and `summary.json` into `dir`, creating it
-/// when it is missing and replacing files already there. `manifest` is the
-/// manifest document the run was configured from; only its hash is kept. The
-/// run ends at the later of the analog side's tick and the last digital
-/// change, and the VCD file closes on that tick.
-pub fn write_bundle(
-    dir: &Path,
-    digital: &DigitalTrace,
-    analog: &AnalogTrace,
-    manifest: &[u8],
-    options: BundleOptions,
-) -> Result<Summary, Error> {
-    let summary = Summary {
-        manifest_sha256: sha256(manifest),
-        final_fs: analog.now_fs().max(digital.last_fs()),
-        step_count: analog.step_count(),
-        breakpoint_count: analog.breakpoint_count(),
-        rollback_count: analog.rollback_count(),
-        timescale: options.timescale,
-        signal_count: digital.signal_count() as u64,
-        change_count: digital.change_count() as u64,
-        raw_encoding: options.raw_encoding,
-        variable_count: analog.variable_count() as u64,
-        point_count: analog.point_count() as u64,
-    };
-    fs::create_dir_all(dir)?;
-    digital.write_vcd(
-        BufWriter::new(File::create(dir.join(VCD_FILE))?),
-        options.timescale,
-        summary.final_fs,
-    )?;
-    analog.write_raw(
-        BufWriter::new(File::create(dir.join(RAW_FILE))?),
-        options.raw_encoding,
-    )?;
-    fs::write(dir.join(SUMMARY_FILE), summary.to_json())?;
-    Ok(summary)
+/// The signal changed by a digital engine event.
+#[derive(Debug, Clone, Copy)]
+pub enum DigitalSignal {
+    /// Index in the boundary output vector.
+    Output(usize),
+    /// Index in [`DigitalProbe::internal_signals`].
+    Internal(usize),
 }
 
-/// What a digital engine exposes to the trace beyond its boundary. Both
-/// methods default to an engine with nothing internal to show.
+/// Events a digital engine exposes in addition to its settled boundary levels.
 pub trait DigitalProbe {
     /// Name and tick-0 value, most significant bit first, of every internal
     /// signal to trace. The list is read once, when recording starts.
@@ -820,6 +898,17 @@ pub trait DigitalProbe {
     /// its index into [`Self::internal_signals`] and its new value, in the
     /// order the changes happened.
     fn drain_internal_events(&mut self, _emit: impl FnMut(u64, usize, &[Logic])) {}
+
+    /// Emit internal and boundary output transitions in execution order.
+    /// Engines that can drive intermediate output values during one call to
+    /// `run_until` or `drive_inputs` must report them here. The default
+    /// forwards internal events for engines whose final output snapshot
+    /// captures all output changes.
+    fn drain_events(&mut self, mut emit: impl FnMut(u64, DigitalSignal, &[Logic])) {
+        self.drain_internal_events(|tick, index, value| {
+            emit(tick, DigitalSignal::Internal(index), value)
+        });
+    }
 }
 
 /// What an analog engine exposes to the trace: the node voltages and
@@ -840,10 +929,9 @@ pub trait AnalogProbe {
 /// boundary output and input bit as a signal of its own, and the inner
 /// engine's internal signals after them.
 ///
-/// An output change is stamped with the tick the engine was run to, which is
-/// the tick of the event under a coordinator, since it never runs the engine
-/// past its next event. A recording fault cannot interrupt the run: the first
-/// one is kept and returned by [`Self::finish`].
+/// Ordered probe events retain their engine timestamps. The final output
+/// snapshot is recorded at the tick the engine was run to. [`Self::finish`]
+/// returns the first recording fault.
 #[derive(Debug)]
 pub struct RecordingDigital<D> {
     inner: D,
@@ -910,8 +998,18 @@ impl<D: DigitalEngine + DigitalProbe> RecordingDigital<D> {
             error,
         } = self;
         let first_internal = *outputs + *inputs;
-        inner.drain_internal_events(|tick_fs, index, value| {
-            if let Err(fault) = trace.change(tick_fs, SignalId(first_internal + index), value) {
+        inner.drain_events(|tick_fs, signal, value| {
+            let index = match signal {
+                DigitalSignal::Output(i) if i < *outputs => i,
+                DigitalSignal::Internal(i) if i < trace.signal_count() - first_internal => {
+                    first_internal + i
+                }
+                DigitalSignal::Output(i) | DigitalSignal::Internal(i) => {
+                    error.get_or_insert(Error::UnknownSignal(i));
+                    return;
+                }
+            };
+            if let Err(fault) = trace.change(tick_fs, SignalId(index), value) {
                 error.get_or_insert(fault);
             }
         });
@@ -1174,6 +1272,18 @@ mod tests {
              z\"\n\
              #3000\n"
         );
+    }
+
+    #[test]
+    fn vcd_directives_are_escaped_in_scalar_and_vector_references() {
+        let mut trace = DigitalTrace::new();
+        trace.add_signal("$end", &[Logic::One]).unwrap();
+        trace
+            .add_signal("$dumpvars", &[Logic::X, Logic::Z])
+            .unwrap();
+        let text = vcd(&trace, Timescale::Femtosecond, 0);
+        assert!(text.contains("$var wire 1 ! \\$end $end\n"));
+        assert!(text.contains("$var wire 2 \" \\$dumpvars [1:0] $end\n"));
     }
 
     #[test]

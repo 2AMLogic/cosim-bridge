@@ -7,30 +7,30 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T06:14:11Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T10:52:14Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#17**: Bump Repo Skills 0.29.27 -> 0.29.29 *(held: champion merge-risk hold)*
+_None._
 
 ## Very Important
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-- **#7**: Implement deterministic mixed-signal synchronization engine traits and coordinator
+_None._
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#9**: Verify mixed-signal scheduler with switched-RC analytical oracle circuits *(held)*
+- **#3**: Add declarative partition-boundary manifest validator and synchronized VCD + SPICE .raw trace recorder
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#7**: Implement deterministic mixed-signal synchronization engine traits and coordinator
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -54,17 +54,17 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#17**: Bump Repo Skills 0.29.27 -> 0.29.29 *(held: champion merge-risk hold)*
+_None._
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-- **#7**: Implement deterministic mixed-signal synchronization engine traits and coordinator *(curated)*
+_None._
 
 ## Proposed (Architect / Hermit)
 
-- **#23**: Deliver receiver timer expiries to digital feedback before the scheduler advances past them *(architect)* *(held)*
+_None._
 
 ## Epics
 
@@ -74,15 +74,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 1 |
-| Very important | 1 |
+| Operator merge-risk holds | 0 |
+| Very important | 0 |
 | Important | 1 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 0 |
-| Held, no other bucket | 3 |
+| Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 1 |
-| Curated | 1 |
-| Architect / Hermit proposals | 1 |
+| Approved PRs awaiting merge | 0 |
+| Curated | 0 |
+| Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

@@ -4,8 +4,10 @@ A from-scratch, MIT-licensed Rust mixed-signal cosimulation boundary scheduler a
 
 **Status: early implementation.** The Cargo workspace includes a four-state
 logic-to-electrical driver with continuous Thevenin ramps and breakpoint requests,
-a supply-referenced electrical-to-logic receiver, and a bidirectional module for
-open-drain and tri-state connections. The synchronization scheduler is planned.
+a supply-referenced electrical-to-logic receiver, a bidirectional module for
+open-drain and tri-state connections, and a deterministic synchronization
+coordinator over digital and analog engine traits. The partition manifest,
+simulator adapters and trace output are planned.
 
 See [WORK_PLAN.md](WORK_PLAN.md) for the backlog snapshot and
 [WORK_LOG.md](WORK_LOG.md) for completed work.

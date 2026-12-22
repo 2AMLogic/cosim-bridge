@@ -3,8 +3,9 @@
 A from-scratch, MIT-licensed Rust mixed-signal cosimulation boundary scheduler and electrical/logic connect-module engine bridging event-driven RTL simulation ([iapyx](https://github.com/2AMLogic/iapyx)) and continuous-time analog SPICE simulation ([capsaicin](https://github.com/2AMLogic/capsaicin)).
 
 **Status: early implementation.** The Cargo workspace includes a four-state
-logic-to-electrical driver with continuous Thevenin ramps and breakpoint requests.
-The synchronization scheduler and remaining connect modules are planned.
+logic-to-electrical driver with continuous Thevenin ramps and breakpoint requests,
+a supply-referenced electrical-to-logic receiver, and a bidirectional module for
+open-drain and tri-state connections. The synchronization scheduler is planned.
 
 See [WORK_PLAN.md](WORK_PLAN.md) for the backlog snapshot and
 [WORK_LOG.md](WORK_LOG.md) for completed work.

@@ -13,8 +13,9 @@ struct Stage {
 
 impl Stage {
     fn new(dir: &Path) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
-        let path = dir.join(".cosim-bridge-staging");
+        // Publication and cleanup can run after the caller changes directory.
+        let path = std::path::absolute(dir.join(".cosim-bridge-staging"))?;
+        fs::create_dir_all(path.parent().expect("staging directory has a parent"))?;
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {

@@ -1235,6 +1235,52 @@ fn streaming_flushes_commits_before_finish_and_excludes_speculative_points() {
     }
 }
 
+#[test]
+fn streaming_finishes_in_the_original_relative_destination() {
+    // Only the child changes cwd, so parallel tests keep their working directory.
+    const CHILD: &str = "COSIM_BRIDGE_TEST_RELATIVE_DESTINATION_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let mut stream = StreamingBundle::new(
+            Path::new("bundle"),
+            Coordinator::new(Options::default()),
+            RecordingDigital::new(Clock::new(), &["drive"], &["sense"]).unwrap(),
+            RecordingAnalog::new(Pin::new(false)).unwrap(),
+            MANIFEST,
+            BundleOptions::default(),
+        )
+        .unwrap();
+        stream.run_to(STOP_FS).unwrap();
+        std::env::set_current_dir("elsewhere").unwrap();
+        stream.finish().unwrap();
+        return;
+    }
+
+    let root = bundle_dir("relative-destination");
+    let elsewhere = root.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "streaming_finishes_in_the_original_relative_destination",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bundle = root.join("bundle");
+    for name in [VCD_FILE, RAW_FILE, SUMMARY_FILE] {
+        assert!(bundle.join(name).is_file(), "missing {name}");
+    }
+    assert!(!bundle.join(".cosim-bridge-staging").exists());
+    assert!(fs::read_dir(elsewhere).unwrap().next().is_none());
+}
+
 /// Black-box read-back: ngspice loads both rawfiles and writes them out
 /// again, and its copies must hold the points that were written. Skipped
 /// where ngspice is not installed, which includes CI.
@@ -1245,33 +1291,25 @@ fn ngspice_reads_both_rawfile_encodings_when_it_is_installed() {
         return;
     }
     let run = simulate(false);
-    let dir = bundle_dir("ngspice");
+    let dir = bundle_dir("ngspice read-back");
     fs::create_dir_all(&dir).unwrap();
-    let written = |name: &str, encoding| {
-        let path = dir.join(name);
+    for (name, encoding) in [
+        ("ascii.raw", RawEncoding::Ascii),
+        ("binary.raw", RawEncoding::Binary),
+    ] {
         run.analog
-            .write_raw(fs::File::create(&path).unwrap(), encoding)
+            .write_raw(fs::File::create(dir.join(name)).unwrap(), encoding)
             .unwrap();
-        path
-    };
-    let ascii = written("ascii.raw", RawEncoding::Ascii);
-    let binary = written("binary.raw", RawEncoding::Binary);
-    let deck = dir.join("readback.cir");
+    }
     fs::write(
-        &deck,
-        format!(
-            "rawfile read-back\nv1 1 0 1\nr1 1 0 1k\n.op\n.control\nset filetype=binary\n\
-             load {}\nwrite {} all\nload {}\nwrite {} all\n.endc\n.end\n",
-            ascii.display(),
-            dir.join("ascii.back.raw").display(),
-            binary.display(),
-            dir.join("binary.back.raw").display(),
-        ),
+        dir.join("readback.cir"),
+        "rawfile read-back\nv1 1 0 1\nr1 1 0 1k\n.op\n.control\nset filetype=binary\n\
+         load ascii.raw\nwrite ascii.back.raw all\n\
+         load binary.raw\nwrite binary.back.raw all\n.endc\n.end\n",
     )
     .unwrap();
     let output = Command::new("ngspice")
-        .arg("-b")
-        .arg(&deck)
+        .args(["-b", "readback.cir"])
         .current_dir(&dir)
         .output()
         .unwrap();
@@ -1280,7 +1318,7 @@ fn ngspice_reads_both_rawfile_encodings_when_it_is_installed() {
         "ngspice failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let expected = read_raw(&fs::read(&binary).unwrap());
+    let expected = read_raw(&fs::read(dir.join("binary.raw")).unwrap());
     for name in ["ascii.back.raw", "binary.back.raw"] {
         let back = read_raw(&fs::read(dir.join(name)).unwrap());
         assert_eq!(back.points.len(), expected.points.len(), "{name}");

@@ -6,9 +6,10 @@ A from-scratch, MIT-licensed Rust mixed-signal cosimulation boundary scheduler a
 logic-to-electrical driver with continuous Thevenin ramps and breakpoint requests,
 a supply-referenced electrical-to-logic receiver, a bidirectional module for
 open-drain and tri-state connections, a deterministic synchronization
-coordinator over digital and analog engine traits, and a trace recorder that
-writes a time-aligned VCD, SPICE rawfile and run-metadata sidecar. The
-partition manifest and simulator adapters are planned.
+coordinator over digital and analog engine traits, a trace recorder that
+writes a time-aligned VCD, SPICE rawfile and run-metadata sidecar, and a
+TOML/JSON partition manifest parser with an electrical-rule validator. Binding
+a manifest to engines and the simulator adapters are planned.
 
 See [WORK_PLAN.md](WORK_PLAN.md) for the backlog snapshot and
 [WORK_LOG.md](WORK_LOG.md) for completed work.

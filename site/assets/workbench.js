@@ -18,8 +18,6 @@ const PRESETS = {
   cmos_rc: {
     scenario: "cmos_rc",
     label: "cmos_rc",
-    noteHtml:
-      "<strong>Scenario 1 (CMOS L2E + E2L):</strong> <code class=\"mono\">dut.u_clk.drv</code> drives trapezoidal Thevenin voltage/conductance ramps into <code class=\"mono\">rc_node</code>, registering exact ramp-corner breakpoints while <code class=\"mono\">dut.u_rx.sense</code> slices crossings with Schmitt hysteresis. Try raising <code class=\"mono\">Rout</code> or <code class=\"mono\">Cout</code> until slow RC slews trip <code class=\"mono\">t_x_grace -&gt; X</code>.",
     defaults: {
       vdd: 1.8,
       rout: 400,
@@ -139,8 +137,6 @@ supply_domain = "core"
   rail_ringing: {
     scenario: "rail_ringing",
     label: "rail_ringing",
-    noteHtml:
-      "<strong>Scenario 2 (Noisy Rail Ringing &amp; Glitch/X Filter):</strong> Underdamped step ringing at 600..1500 ps stays inside <code class=\"mono\">(Vil, Vih)</code> without chatter; a 22 ps crosstalk spike at 3150 ps is rejected by <code class=\"mono\">t_glitch = 40 ps</code> (lower <code class=\"mono\">t_glitch &le; 18 ps</code> to watch it punch through!); and a mid-rail <code class=\"mono\">X</code> drive at 4000 ps expires <code class=\"mono\">t_x_grace</code> into <code class=\"mono\">X</code>.",
     defaults: {
       vdd: 1.8,
       rout: 180,
@@ -258,8 +254,6 @@ supply_domain = "core"
   bidir_i2c: {
     scenario: "bidir_i2c",
     label: "bidir_i2c",
-    noteHtml:
-      "<strong>Scenario 3 (Open-Drain I&sup2;C Bidir):</strong> <code class=\"mono\">dut.u_i2c.sda</code> shares <code class=\"mono\">sda</code> with a 520 &Omega; pull-up to <code class=\"mono\">VDDIO</code>. Controller <code class=\"mono\">1</code> releases the NMOS stage (passive RC rise); at 3900 ps a peripheral pulls <code class=\"mono\">sda</code> low for ACK (<code class=\"mono\">sda.obs = 0</code> while <code class=\"mono\">sda.drv = 1</code>, zero self-echo), followed by mid-rail contention -&gt; <code class=\"mono\">X</code> at 5100 ps.",
     defaults: {
       vdd: 3.3,
       rout: 65,
@@ -367,8 +361,6 @@ supply_domain = "io"
   erc_mismatch: {
     scenario: "erc_mismatch",
     label: "erc_mismatch",
-    noteHtml:
-      "<strong>Scenario 4 (Manifest ERC Catch):</strong> Dual-domain (<code class=\"mono\">core</code> 1.2 V + <code class=\"mono\">io</code> 3.3 V) manifest containing three classic mixed-signal integration bugs caught in one pass by <code class=\"mono\">cosim_bridge::manifest</code>. Click <strong>Auto-Repair ERC Mismatches &amp; Simulate</strong> or edit the manifest directly.",
     defaults: {
       vdd: 1.2,
       rout: 120,
@@ -385,7 +377,7 @@ supply_domain = "io"
       const senseDomain = repaired ? "io" : "core";
       const trimBNode = repaired ? "vctrl_cal_b" : "vctrl_cal";
       const headerComment = repaired
-        ? "# Repaired Dual-Supply Partition Manifest (1.2 V Core + 3.3 V I/O — ERC Clean)"
+        ? "# Repaired Dual-Supply Partition Manifest (1.2 V Core + 3.3 V I/O, ERC Clean)"
         : "# Intentional Mixed-Signal Boundary Bugs: (1) inverted L2E rails, (2) 3.3V receiver bound to 1.2V core, (3) two L2E drivers on vctrl_cal";
       return `${headerComment}
 timescale = "1ps"
@@ -608,10 +600,9 @@ function bindDom() {
   dom.engineStatus = document.getElementById("engine-status");
   dom.statusText = document.getElementById("status-text");
   dom.statusMeta = document.getElementById("status-meta");
-  dom.activePresetBadge = document.getElementById("active-preset-badge");
   dom.presetGrid = document.getElementById("preset-grid");
-  dom.scenarioNotes = document.getElementById("scenario-notes");
   dom.rcTauReadout = document.getElementById("rc-tau-readout");
+  dom.domainsBadge = document.getElementById("domains-badge");
 
   dom.ctrlVdd = document.getElementById("ctrl-vdd");
   dom.ctrlRout = document.getElementById("ctrl-rout");
@@ -641,17 +632,10 @@ function bindDom() {
 
   dom.kpiErcCard = document.getElementById("kpi-erc-card");
   dom.kpiErcStatus = document.getElementById("kpi-erc-status");
-  dom.kpiDomains = document.getElementById("kpi-domains");
   dom.kpiHorizon = document.getElementById("kpi-horizon");
-  dom.kpiCommits = document.getElementById("kpi-commits");
   dom.kpiCrossings = document.getElementById("kpi-crossings");
-  dom.kpiBreakpoints = document.getElementById("kpi-breakpoints");
   dom.kpiRollbacks = document.getElementById("kpi-rollbacks");
-  dom.kpiSteps = document.getElementById("kpi-steps");
-  dom.kpiVcd = document.getElementById("kpi-vcd");
-  dom.kpiVcdSub = document.getElementById("kpi-vcd-sub");
-  dom.kpiRaw = document.getElementById("kpi-raw");
-  dom.kpiSha = document.getElementById("kpi-sha");
+  dom.kpiTraces = document.getElementById("kpi-traces");
 
   dom.nodeTabs = document.getElementById("node-tabs");
   dom.scopeSvg = document.getElementById("scope-svg");
@@ -667,10 +651,6 @@ function bindDom() {
   dom.editor = document.getElementById("workbench-editor");
   dom.editorHint = document.getElementById("editor-hint");
   dom.wasmSizeReadout = document.getElementById("wasm-size-readout");
-
-  dom.bindingsPanel = document.getElementById("bindings-panel");
-  dom.bindingsCountBadge = document.getElementById("bindings-count-badge");
-  dom.bindingsTbody = document.getElementById("bindings-tbody");
 }
 
 function escapeHtml(s) {
@@ -701,21 +681,29 @@ function setStatus(kind, text, metaText) {
   }
 }
 
+function syncSpeculativeChip() {
+  dom.ctrlSpeculative.classList.toggle("active", state.speculative);
+  dom.ctrlSpeculative.setAttribute("aria-pressed", state.speculative ? "true" : "false");
+  dom.ctrlSpeculative.textContent = state.speculative
+    ? "Speculative Rollback: ON"
+    : "Speculative Rollback: OFF";
+}
+
 function updateParamLabels() {
   const p = state.params;
   dom.valVdd.textContent = `${p.vdd.toFixed(2)} V`;
   dom.valRout.textContent = `${Math.round(p.rout)} \u03A9`;
   dom.valCout.textContent = `${Math.round(p.coutFf)} fF`;
   dom.valTrtf.textContent = `${Math.round(p.trtfPs)} ps`;
-  dom.valVil.textContent = `${p.vilFrac.toFixed(2)} (${(p.vilFrac * p.vdd).toFixed(2)} V)`;
-  dom.valVih.textContent = `${p.vihFrac.toFixed(2)} (${(p.vihFrac * p.vdd).toFixed(2)} V)`;
+  dom.valVil.textContent = `${(p.vilFrac * p.vdd).toFixed(2)} V`;
+  dom.valVih.textContent = `${(p.vihFrac * p.vdd).toFixed(2)} V`;
   dom.valGlitch.textContent = `${Math.round(p.glitchPs)} ps`;
   dom.valXgrace.textContent = `${Math.round(p.xgracePs)} ps`;
 
   if (state.presetKey === "bidir_i2c") {
     const tauFallPs = ((p.rout * 520) / (p.rout + 520)) * (p.coutFf + 100) * 1e-3;
     const tauRisePs = 520 * (p.coutFf + 100) * 1e-3;
-    dom.rcTauReadout.textContent = `tau fall ${tauFallPs.toFixed(0)} ps / pull-up ${tauRisePs.toFixed(0)} ps`;
+    dom.rcTauReadout.textContent = `tau fall ${tauFallPs.toFixed(0)} ps · pull-up ${tauRisePs.toFixed(0)} ps`;
   } else {
     const tauPs = p.rout * p.coutFf * 1e-3;
     dom.rcTauReadout.textContent = `RC tau: ${tauPs.toFixed(1)} ps`;
@@ -732,7 +720,7 @@ function syncSlidersFromParams() {
   dom.ctrlVih.value = String(p.vihFrac);
   dom.ctrlGlitch.value = String(p.glitchPs);
   dom.ctrlXgrace.value = String(p.xgracePs);
-  dom.ctrlSpeculative.checked = state.speculative;
+  syncSpeculativeChip();
   updateParamLabels();
 }
 
@@ -754,11 +742,10 @@ function currentTabBuffer() {
     return JSON.stringify(resp.erc_report, null, 2);
   }
   if (!resp.simulation) {
-    return `// No trace artifact emitted while status = "${resp.status}".\n// Resolve manifest ERC diagnostics or runtime fault to emit trace.vcd, trace.raw, and summary.json.`;
+    return `// No trace artifact emitted while status = "${resp.status}".\n// Resolve manifest ERC diagnostics to emit trace.vcd and trace.raw.`;
   }
   if (state.activeTab === "vcd") return resp.simulation.artifacts.vcd;
   if (state.activeTab === "raw") return resp.simulation.artifacts.raw_ascii;
-  if (state.activeTab === "summary") return resp.simulation.artifacts.summary_json;
   return "";
 }
 
@@ -767,35 +754,25 @@ function currentDownloadMeta() {
     case "manifest":
       return {
         filename: state.manifestFormat === "json" ? "manifest.json" : "manifest.toml",
-        mime: state.manifestFormat === "json" ? "application/json" : "application/toml",
-        label: state.manifestFormat === "json" ? "Download manifest.json" : "Download manifest.toml"
+        mime: state.manifestFormat === "json" ? "application/json" : "application/toml"
       };
     case "vcd":
       return {
         filename: "trace.vcd",
-        mime: "text/plain",
-        label: "Download trace.vcd"
+        mime: "text/plain"
       };
     case "raw":
       return {
         filename: "trace.raw",
-        mime: "text/plain",
-        label: "Download trace.raw"
-      };
-    case "summary":
-      return {
-        filename: "summary.json",
-        mime: "application/json",
-        label: "Download summary.json"
+        mime: "text/plain"
       };
     case "erc_json":
       return {
         filename: "erc-diagnostics.json",
-        mime: "application/json",
-        label: "Download erc-diagnostics.json"
+        mime: "application/json"
       };
     default:
-      return { filename: "artifact.txt", mime: "text/plain", label: "Download File" };
+      return { filename: "artifact.txt", mime: "text/plain" };
   }
 }
 
@@ -804,16 +781,19 @@ function syncEditorView() {
   dom.editor.readOnly = !editable;
   dom.editor.value = currentTabBuffer();
   const meta = currentDownloadMeta();
-  dom.downloadBtn.textContent = meta.label;
+
+  const manifestTabBtn = dom.tabBtns.find((b) => b.dataset.tab === "manifest");
+  if (manifestTabBtn) {
+    manifestTabBtn.textContent = state.manifestFormat.toUpperCase();
+  }
 
   dom.fmtTomlBtn.classList.toggle("active", state.manifestFormat === "toml");
   dom.fmtJsonBtn.classList.toggle("active", state.manifestFormat === "json");
 
   if (editable) {
-    const fmtUpper = state.manifestFormat.toUpperCase();
-    dom.editorHint.textContent = `Editing ${fmtUpper} partition manifest. Press Cmd/Ctrl+Enter or click Validate & Simulate to run cosim_bridge::manifest + Coordinator.`;
+    dom.editorHint.textContent = `Editing ${meta.filename} · Cmd/Ctrl+Enter to simulate`;
   } else {
-    dom.editorHint.textContent = `Inspecting emitted ${meta.filename} from cosim_bridge::trace (read-only). Switch to Partition Manifest tab to edit inputs.`;
+    dom.editorHint.textContent = `Read-only ${meta.filename} from cosim_bridge::trace`;
   }
 }
 
@@ -831,11 +811,9 @@ function loadPreset(presetKey) {
   state.selectedNodeIdx = 0;
   state.params = { ...preset.defaults };
 
-  for (const btn of dom.presetGrid.querySelectorAll(".preset-btn")) {
+  for (const btn of dom.presetGrid.querySelectorAll(".preset-pill")) {
     btn.classList.toggle("active", btn.dataset.preset === presetKey);
   }
-  dom.activePresetBadge.textContent = `preset: ${preset.label}`;
-  dom.scenarioNotes.innerHTML = preset.noteHtml;
 
   syncSlidersFromParams();
   state.manifestText = generateManifestFromState();
@@ -872,7 +850,7 @@ function dispatchPayload(payload) {
 }
 
 function initWorker() {
-  setStatus("loading", "LOADING WASM", "");
+  setStatus("loading", "WASM · LOADING", "");
   const worker = new Worker("./assets/workbench-worker.js");
   state.worker = worker;
 
@@ -882,7 +860,7 @@ function initWorker() {
       state.wasmBytes = msg.wasmBytes || 0;
       const kb = (state.wasmBytes / 1024).toFixed(0);
       dom.wasmSizeReadout.textContent = `cosim_bridge_wasm.wasm (${kb} KB)`;
-      setStatus("ready", "WASM READY", `${kb} KB`);
+      setStatus("ready", "WASM · READY", `${kb} KB`);
       requestSimulation();
       return;
     }
@@ -900,22 +878,21 @@ function initWorker() {
       state.lastResponse = msg.response;
       state.lastWallMs = msg.wallMs || 0;
       if (msg.wasmBytes) state.wasmBytes = msg.wasmBytes;
-      const kb = state.wasmBytes ? `${(state.wasmBytes / 1024).toFixed(0)} KB` : "WASM";
-      setStatus("ready", "WASM READY", `${kb} \u00B7 ${state.lastWallMs.toFixed(1)} ms`);
+      setStatus("ready", "WASM · READY", `${state.lastWallMs.toFixed(1)} ms`);
       dom.errorBanner.hidden = true;
       renderAll(msg.response);
       return;
     }
 
     if (msg.type === "error") {
-      setStatus("error", "ENGINE FAULT", "");
+      setStatus("error", "WASM · FAULT", "");
       dom.errorBanner.textContent = `[cosim-bridge-wasm] ${msg.error}`;
       dom.errorBanner.hidden = false;
     }
   };
 
   worker.onerror = (err) => {
-    setStatus("error", "WORKER ERROR", "");
+    setStatus("error", "WORKER · ERROR", "");
     dom.errorBanner.textContent = `[worker] ${err.message || "failed to initialize WASM worker"}`;
     dom.errorBanner.hidden = false;
   };
@@ -928,7 +905,6 @@ function renderAll(resp) {
   renderKpis(resp);
   renderNodeTabs(resp);
   renderOscilloscope(resp);
-  renderBindingsTable(resp);
   if (state.activeTab !== "manifest") {
     syncEditorView();
   }
@@ -946,12 +922,12 @@ function renderErcAndFaults(resp) {
   if (resp.status === "erc_failed" && erc && erc.total > 0) {
     dom.ercPanel.hidden = false;
     const truncNote = erc.truncated ? ` (showing ${erc.diagnostics.length} of ${erc.total})` : "";
-    dom.ercSchemaBadge.textContent = `${erc.schema} \u00B7 ${erc.total} violation${erc.total === 1 ? "" : "s"}${truncNote}`;
+    dom.ercSchemaBadge.textContent = `${erc.schema} · ${erc.total} violation${erc.total === 1 ? "" : "s"}${truncNote}`;
     dom.ercTbody.innerHTML = (erc.diagnostics || [])
       .map(
         (d) => `<tr>
           <td><span class="erc-code-pill">${escapeHtml(d.code)}</span></td>
-          <td class="mono" style="color: var(--neon-orange);">${escapeHtml(d.path || "(document root)")}</td>
+          <td class="mono val-orange">${escapeHtml(d.path || "(root)")}</td>
           <td class="wrap-cell">${escapeHtml(d.message)}</td>
         </tr>`
       )
@@ -963,29 +939,18 @@ function renderErcAndFaults(resp) {
 }
 
 function renderKpis(resp) {
-  const shaShort = resp.manifest_sha256 ? resp.manifest_sha256.slice(0, 14) : "--";
-
   if (resp.status !== "ok" || !resp.simulation) {
     dom.kpiErcCard.setAttribute("data-alert", "violated");
-    dom.kpiErcStatus.className = "kpi-value val-violated";
-    dom.kpiErcStatus.textContent =
-      resp.status === "erc_failed" ? "ERC VIOLATED" : "RUNTIME FAULT";
+    dom.kpiErcStatus.className = "readout-val val-violated";
     const total = resp.erc_report && resp.erc_report.total ? resp.erc_report.total : 1;
-    dom.kpiDomains.textContent =
-      resp.status === "erc_failed"
-        ? `${total} manifest rule violation${total === 1 ? "" : "s"}`
-        : "halted during Coordinator run";
-
+    dom.kpiErcStatus.textContent =
+      resp.status === "erc_failed" ? `VIOLATED (${total})` : "FAULT";
+    dom.domainsBadge.textContent = "ERC gated";
     dom.kpiHorizon.textContent = "HALTED";
-    dom.kpiCommits.textContent = "0 commits / pre-bind gate";
     dom.kpiCrossings.textContent = "--";
-    dom.kpiBreakpoints.textContent = "0 breakpoints";
+    dom.kpiRollbacks.className = "readout-val";
     dom.kpiRollbacks.textContent = "--";
-    dom.kpiSteps.textContent = "0 analog steps";
-    dom.kpiVcd.textContent = "NOT EMITTED";
-    dom.kpiVcdSub.textContent = "fix ERC to emit trace.vcd";
-    dom.kpiRaw.textContent = "NOT EMITTED";
-    dom.kpiSha.textContent = `sha256: ${shaShort}...`;
+    dom.kpiTraces.textContent = "NOT EMITTED";
     return;
   }
 
@@ -994,40 +959,23 @@ function renderKpis(resp) {
   const coord = sim.coordinator;
 
   dom.kpiErcCard.setAttribute("data-alert", "met");
-  dom.kpiErcStatus.className = "kpi-value val-met";
-  dom.kpiErcStatus.textContent = "ERC CLEAN";
-  dom.kpiDomains.textContent = sim.supply_domains
+  dom.kpiErcStatus.className = "readout-val val-met";
+  dom.kpiErcStatus.textContent = "CLEAN";
+  dom.domainsBadge.textContent = sim.supply_domains
     .map((d) => `${d.name} ${d.nominal_voltage.toFixed(2)}V`)
-    .join(" \u00B7 ");
+    .join(" · ");
 
-  dom.kpiHorizon.textContent = fmtTimePsFromFs(coord.final_fs);
-  dom.kpiCommits.textContent = `${coord.commits} commits / P = ${coord.precision_fs} fs`;
-
-  dom.kpiCrossings.textContent = `${coord.crossings} crossings`;
-  dom.kpiBreakpoints.textContent = `${ts.breakpoint_count} L2E/Bidir breakpoints`;
-
+  dom.kpiHorizon.textContent = `${fmtTimePsFromFs(coord.final_fs)} (${coord.commits} commits)`;
+  dom.kpiCrossings.textContent = `${coord.crossings} (${ts.breakpoint_count} BP)`;
   dom.kpiRollbacks.className =
-    ts.rollback_count > 0 ? "kpi-value val-met" : "kpi-value";
-  dom.kpiRollbacks.textContent = `${ts.rollback_count} rollbacks`;
-  dom.kpiSteps.textContent = `${ts.step_count} kept steps (${sim.speculative ? "speculative" : "lockstep"})`;
-
-  const stateSet = new Set();
-  for (const lane of sim.digital_lanes) {
-    if (lane.width === 1) {
-      for (const tr of lane.transitions) stateSet.add(tr.state);
-    }
-  }
-  const statesSeen = ["0", "1", "X", "Z"].filter((s) => stateSet.has(s)).join("/");
-  dom.kpiVcd.textContent = `${ts.signal_count} sigs / ${ts.change_count} chg`;
-  dom.kpiVcdSub.textContent = `${ts.vcd_timescale} \u00B7 states ${statesSeen || "--"}`;
-
-  dom.kpiRaw.textContent = `${ts.point_count} pts \u00B7 ${ts.variable_count} vars`;
-  dom.kpiSha.textContent = `sha256: ${shaShort}...`;
+    ts.rollback_count > 0 ? "readout-val val-met" : "readout-val";
+  dom.kpiRollbacks.textContent = `${ts.rollback_count} (${ts.step_count} steps)`;
+  dom.kpiTraces.textContent = `${ts.signal_count} VCD · ${ts.point_count} .raw pts`;
 }
 
 function renderNodeTabs(resp) {
   if (!resp.simulation || !resp.simulation.analog_nodes.length) {
-    dom.nodeTabs.innerHTML = `<span class="tag-pill accent-red">no active analog node</span>`;
+    dom.nodeTabs.innerHTML = `<span class="tag-pill accent-red">no active node</span>`;
     return;
   }
   const nodes = resp.simulation.analog_nodes;
@@ -1037,9 +985,9 @@ function renderNodeTabs(resp) {
   dom.nodeTabs.innerHTML = nodes
     .map((n, idx) => {
       const active = idx === state.selectedNodeIdx ? " active" : "";
-      return `<button type="button" class="node-tab-btn${active}" data-node-idx="${idx}">node: ${escapeHtml(
+      return `<button type="button" class="node-tab-btn${active}" data-node-idx="${idx}">${escapeHtml(
         n.name
-      )} (${n.v_dd.toFixed(2)}V ${escapeHtml(n.supply_domain)})</button>`;
+      )} (${n.v_dd.toFixed(2)}V)</button>`;
     })
     .join("");
 
@@ -1052,92 +1000,46 @@ function renderNodeTabs(resp) {
   }
 }
 
-function renderBindingsTable(resp) {
-  if (!resp.simulation || !resp.simulation.bindings.length) {
-    dom.bindingsCountBadge.textContent = "0 resolved bindings (ERC gated)";
-    dom.bindingsTbody.innerHTML = `<tr><td colspan="9" style="color: var(--fog-400);">Manifest validation did not produce a bound partition. Resolve ERC diagnostics above to inspect resolved connect-module parameters.</td></tr>`;
-    return;
-  }
-
-  const bindings = resp.simulation.bindings;
-  dom.bindingsCountBadge.textContent = `${bindings.length} bound port${bindings.length === 1 ? "" : "s"}`;
-  dom.bindingsTbody.innerHTML = bindings
-    .map((b) => {
-      const portLabel = b.bits ? `${b.digital_port}[${b.bits}]` : b.digital_port;
-      const dirCls = `dir-${b.direction}`;
-      const threshStr =
-        b.v_il_resolved !== null && b.v_ih_resolved !== null
-          ? `${b.v_il_resolved.toFixed(3)} V / ${b.v_ih_resolved.toFixed(3)} V`
-          : "--";
-      const rampStr =
-        b.t_rise_fs !== null && b.t_fall_fs !== null
-          ? `${(b.t_rise_fs / 1000).toFixed(1)} / ${(b.t_fall_fs / 1000).toFixed(1)} ps`
-          : "--";
-      const filtStr =
-        b.t_glitch_fs !== null
-          ? `${(b.t_glitch_fs / 1000).toFixed(1)} ps / ${
-              b.t_x_grace_fs !== null ? `${(b.t_x_grace_fs / 1000).toFixed(1)} ps` : "off"
-            }`
-          : "--";
-      const policyParts = [];
-      if (b.mode) policyParts.push(b.mode);
-      if (b.x_policy) policyParts.push(`X:${b.x_policy}`);
-
-      return `<tr>
-        <td style="color: var(--fog-200); font-weight: 700;">${escapeHtml(portLabel)}</td>
-        <td><span class="dir-badge ${dirCls}">${escapeHtml(b.direction)}</span></td>
-        <td style="color: var(--neon-orange);">${escapeHtml(b.profile)}</td>
-        <td style="color: var(--neon-cyan);">${escapeHtml(b.analog_nodes.join(", "))}</td>
-        <td>${escapeHtml(b.supply_domain)} (${b.v_dd.toFixed(2)} V)</td>
-        <td class="num">${escapeHtml(threshStr)}</td>
-        <td class="num">${escapeHtml(rampStr)}</td>
-        <td class="num">${escapeHtml(filtStr)}</td>
-        <td style="color: var(--fog-400);">${escapeHtml(policyParts.join(" \u00B7 ") || "receiver")}</td>
-      </tr>`;
-    })
-    .join("");
-}
-
 function renderOscilloscope(resp) {
-  const W = 1220;
-  const LEFT = 228;
-  const RIGHT = 1184;
+  const W = 1030;
+  const LEFT = 196;
+  const RIGHT = 1008;
   const PLOT_W = RIGHT - LEFT;
 
   if (resp.status !== "ok" || !resp.simulation || !resp.simulation.analog_nodes.length) {
     state.scopeGeometry = null;
-    const H = 300;
+    const H = 310;
     dom.scopeSvg.setAttribute("viewBox", `0 0 ${W} ${H}`);
     const diags = (resp.erc_report && resp.erc_report.diagnostics) || [];
     const lines = diags.slice(0, 4).map((d, idx) => {
-      const y = 138 + idx * 28;
-      return `<text x="72" y="${y}" fill="#c6cdd6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">
+      const y = 134 + idx * 28;
+      return `<text x="52" y="${y}" fill="#c6cdd6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">
         <tspan fill="#ff4d4d" font-weight="700">[${escapeXml(d.code)}]</tspan>
         <tspan fill="#ffa028"> ${escapeXml(d.path || "<root>")}:</tspan>
-        <tspan fill="#8d97a5"> ${escapeXml(d.message.slice(0, 96))}${d.message.length > 96 ? "..." : ""}</tspan>
+        <tspan fill="#8d97a5"> ${escapeXml(d.message.slice(0, 84))}${d.message.length > 84 ? "..." : ""}</tspan>
       </text>`;
     });
     if (resp.status === "runtime_fault" && resp.runtime_error) {
       lines.push(
-        `<text x="72" y="145" fill="#ff4d4d" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">${escapeXml(
-          resp.runtime_error.slice(0, 120)
+        `<text x="52" y="140" fill="#ff4d4d" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">${escapeXml(
+          resp.runtime_error.slice(0, 108)
         )}</text>`
       );
     }
 
     dom.scopeSvg.innerHTML = `
-      <rect x="24" y="24" width="${W - 48}" height="${H - 48}" fill="#10141b" stroke="#ff4d4d" stroke-width="1.4" />
-      <rect x="25" y="25" width="${W - 50}" height="38" fill="rgba(255, 77, 77, 0.09)" />
-      <line x1="24" y1="63" x2="${W - 24}" y2="63" stroke="rgba(255, 77, 77, 0.45)" stroke-width="1" />
-      <text x="44" y="49" fill="#ff4d4d" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700" letter-spacing="1">
+      <rect x="20" y="20" width="${W - 40}" height="${H - 40}" fill="#10141b" stroke="#ff4d4d" stroke-width="1.4" />
+      <rect x="21" y="21" width="${W - 42}" height="36" fill="rgb(255 77 77 / 0.09)" />
+      <line x1="20" y1="57" x2="${W - 20}" y2="57" stroke="rgb(255 77 77 / 0.45)" stroke-width="1" />
+      <text x="38" y="44" fill="#ff4d4d" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" letter-spacing="1">
         OSCILLOSCOPE STANDBY :: ${resp.status === "erc_failed" ? "MANIFEST ELECTRICAL-RULE CHECK REJECTED BOUNDARY" : "BOUNDARY RUNTIME FAULT"}
       </text>
-      <text x="72" y="102" fill="#c6cdd6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">
-        cosim_bridge::manifest halted execution before Coordinator startup so invalid electrical stamps never reach an engine:
+      <text x="52" y="96" fill="#c6cdd6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">
+        cosim_bridge::manifest halted execution before Coordinator startup:
       </text>
       ${lines.join("")}
-      <text x="72" y="${H - 46}" fill="#3ee0e8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">
-        -&gt; Click "Auto-Repair ERC Mismatches &amp; Simulate" above or edit the Partition Manifest below to resume waveform capture.
+      <text x="52" y="${H - 42}" fill="#3ee0e8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">
+        Click "Auto-Repair ERC &amp; Simulate" above or edit the manifest on the left to resume waveform capture.
       </text>
     `;
     dom.cursorReadout.textContent =
@@ -1151,29 +1053,28 @@ function renderOscilloscope(resp) {
   const lanes = sim.digital_lanes;
   const node = sim.analog_nodes[state.selectedNodeIdx] || sim.analog_nodes[0];
 
-  const TOP_PAD = 24;
+  const TOP_PAD = 20;
   const LANE_H = 34;
   const LANE_GAP = 6;
   const digStartY = TOP_PAD + 16;
   const digTotalH = lanes.length * (LANE_H + LANE_GAP);
 
   const analogHeaderY = digStartY + digTotalH + 14;
-  const bpStripY = analogHeaderY + 16;
-  const vTopY = bpStripY + 14;
-  const vHeight = 186;
+  const bpStripY = analogHeaderY + 15;
+  const vTopY = bpStripY + 13;
+  const vHeight = 208;
   const vBotY = vTopY + vHeight;
 
-  const iTopY = vBotY + 26;
-  const iHeight = 58;
+  const iTopY = vBotY + 24;
+  const iHeight = 64;
   const iBotY = iTopY + iHeight;
-  const axisY = iBotY + 18;
-  const totalH = axisY + 28;
+  const axisY = iBotY + 17;
+  const totalH = axisY + 18;
 
   dom.scopeSvg.setAttribute("viewBox", `0 0 ${W} ${totalH}`);
 
   const xOf = (fs) => LEFT + (Math.min(stopFs, Math.max(0, fs)) / stopFs) * PLOT_W;
 
-  // Compute voltage Y scale with clean padding for ringing overshoot/undershoot.
   let minV = Math.min(0.0, node.v_ss);
   let maxV = node.v_dd;
   for (const v of node.v_node) {
@@ -1187,7 +1088,6 @@ function renderOscilloscope(resp) {
   const yMaxV = maxV + vPadHigh;
   const yOfV = (v) => vBotY - ((v - yMinV) / (yMaxV - yMinV)) * vHeight;
 
-  // Compute branch current Y scale (symmetric around 0 mA).
   let maxAbsI = 0.05;
   for (const cur of node.i_drv_ma) {
     const a = Math.abs(cur);
@@ -1198,24 +1098,15 @@ function renderOscilloscope(resp) {
 
   const parts = [];
 
-  // SVG Defs: X-state red diagonal hatch + subtle neon glow filter
   parts.push(`<defs>
     <pattern id="x-hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-      <rect width="8" height="8" fill="rgba(255, 77, 77, 0.16)" />
-      <line x1="0" y1="0" x2="0" y2="8" stroke="rgba(255, 77, 77, 0.65)" stroke-width="2" />
+      <rect width="8" height="8" fill="rgb(255 77 77 / 0.16)" />
+      <line x1="0" y1="0" x2="0" y2="8" stroke="rgb(255 77 77 / 0.65)" stroke-width="2" />
     </pattern>
-    <filter id="tube-glow" x="-10%" y="-20%" width="120%" height="140%">
-      <feGaussianBlur stdDeviation="1.8" result="blur" />
-      <feMerge>
-        <feMergeNode in="blur" />
-        <feMergeNode in="SourceGraphic" />
-      </feMerge>
-    </filter>
   </defs>`);
 
-  // Section Headers in Left Gutter
   parts.push(
-    `<text x="14" y="${TOP_PAD + 4}" fill="#8d97a5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" letter-spacing="0.8">4-STATE DIGITAL VCD</text>`
+    `<text x="12" y="${TOP_PAD + 4}" fill="#8d97a5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" letter-spacing="0.8">4-STATE DIGITAL VCD</text>`
   );
   parts.push(
     `<text x="${LEFT}" y="${TOP_PAD + 4}" fill="#8d97a5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">t = 0 .. ${fmtTimePsFromFs(
@@ -1223,7 +1114,6 @@ function renderOscilloscope(resp) {
     )} ($timescale ${escapeXml(sim.trace_summary.vcd_timescale)})</text>`
   );
 
-  // Shared Vertical Time Gridlines (choose clean round divisor 8, 6, or 5)
   const stopPs = Math.round(stopFs / 1000);
   const majorCount =
     stopPs > 0 && stopPs % 1000 === 0 && stopPs / 1000 >= 4 && stopPs / 1000 <= 10
@@ -1237,7 +1127,7 @@ function renderOscilloscope(resp) {
     const fs = (stopFs * i) / majorCount;
     const gx = xOf(fs).toFixed(1);
     parts.push(
-      `<line x1="${gx}" y1="${digStartY - 4}" x2="${gx}" y2="${iBotY}" stroke="#1b222e" stroke-width="1" />`
+      `<line x1="${gx}" y1="${digStartY - 4}" x2="${gx}" y2="${iBotY}" stroke="#232a36" stroke-width="1" />`
     );
     parts.push(
       `<line x1="${gx}" y1="${iBotY}" x2="${gx}" y2="${iBotY + 5}" stroke="#8d97a5" stroke-width="1" />`
@@ -1250,7 +1140,6 @@ function renderOscilloscope(resp) {
     );
   }
 
-  // Gutter separator
   parts.push(
     `<line x1="${LEFT}" y1="${TOP_PAD - 4}" x2="${LEFT}" y2="${iBotY}" stroke="#232a36" stroke-width="1.2" />`
   );
@@ -1258,10 +1147,8 @@ function renderOscilloscope(resp) {
     `<line x1="${RIGHT}" y1="${TOP_PAD - 4}" x2="${RIGHT}" y2="${iBotY}" stroke="#232a36" stroke-width="1" />`
   );
 
-  // Track Y positions of receiver lanes for vertical crossing alignment lines
   let primaryObsBottomY = digStartY + digTotalH;
 
-  // Render 4-State Digital VCD Lanes
   lanes.forEach((lane, idx) => {
     const y0 = digStartY + idx * (LANE_H + LANE_GAP);
     const yHigh = y0 + 5;
@@ -1272,12 +1159,10 @@ function renderOscilloscope(resp) {
       primaryObsBottomY = yLow;
     }
 
-    // Lane background track
     parts.push(
-      `<rect x="${LEFT}" y="${y0}" width="${PLOT_W}" height="${LANE_H}" fill="rgba(16, 20, 27, 0.65)" stroke="#1a202b" stroke-width="0.8" />`
+      `<rect x="${LEFT}" y="${y0}" width="${PLOT_W}" height="${LANE_H}" fill="rgb(16 20 27 / 0.65)" stroke="#232a36" stroke-width="0.8" />`
     );
 
-    // Role pill + signal name in left gutter
     const roleMeta = {
       l2e_out: { tag: "L2E", color: "#ffa028" },
       bidir_intent: { tag: "DRV", color: "#ffa028" },
@@ -1287,18 +1172,18 @@ function renderOscilloscope(resp) {
     }[lane.role] || { tag: "SIG", color: "#8d97a5" };
 
     parts.push(
-      `<rect x="14" y="${y0 + 8}" width="30" height="16" fill="#0b0e13" stroke="${roleMeta.color}" stroke-width="0.9" />`
+      `<rect x="12" y="${y0 + 8}" width="30" height="16" fill="#0b0e13" stroke="${roleMeta.color}" stroke-width="0.9" />`
     );
     parts.push(
-      `<text x="29" y="${y0 + 19.5}" text-anchor="middle" fill="${roleMeta.color}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700">${roleMeta.tag}</text>`
+      `<text x="27" y="${y0 + 19.5}" text-anchor="middle" fill="${roleMeta.color}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700">${roleMeta.tag}</text>`
     );
 
     const dispName =
       lane.width > 1 ? `${lane.name}[${lane.width - 1}:0]` : lane.name;
     const trimmedName =
-      dispName.length > 22 ? `\u2026${dispName.slice(-21)}` : dispName;
+      dispName.length > 19 ? `\u2026${dispName.slice(-18)}` : dispName;
     parts.push(
-      `<text x="50" y="${y0 + 20.5}" fill="#c6cdd6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">${escapeXml(
+      `<text x="48" y="${y0 + 20.5}" fill="#c6cdd6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">${escapeXml(
         trimmedName
       )}</text>`
     );
@@ -1321,7 +1206,7 @@ function renderOscilloscope(resp) {
           parts.push(
             `<rect x="${xStart.toFixed(2)}" y="${yHigh}" width="${segW.toFixed(2)}" height="${
               yLow - yHigh
-            }" fill="rgba(255, 160, 40, 0.12)" />`
+            }" fill="rgb(255 160 40 / 0.12)" />`
           );
           parts.push(
             `<line x1="${xStart.toFixed(2)}" y1="${yHigh}" x2="${xEnd.toFixed(
@@ -1348,7 +1233,6 @@ function renderOscilloscope(resp) {
             );
           }
         } else {
-          // High-impedance Z
           parts.push(
             `<line x1="${xStart.toFixed(2)}" y1="${yMid}" x2="${xEnd.toFixed(
               2
@@ -1363,7 +1247,6 @@ function renderOscilloscope(resp) {
           }
         }
 
-        // Vertical edge connector from previous state
         if (k > 0) {
           const prevSt = trs[k - 1].state;
           if (prevSt !== st) {
@@ -1386,12 +1269,11 @@ function renderOscilloscope(resp) {
           }
         }
       } else {
-        // Multi-bit vector bus polygon
         const hasX = cur.state.includes("X");
         const stroke = hasX ? "#ff4d4d" : "#3ee0e8";
         const fill = hasX
-          ? "rgba(255, 77, 77, 0.14)"
-          : "rgba(62, 224, 232, 0.08)";
+          ? "rgb(255 77 77 / 0.14)"
+          : "rgb(62 224 232 / 0.08)";
         const bevel = Math.min(4, segW / 2);
         const x0 = xStart;
         const x1 = xEnd;
@@ -1419,38 +1301,34 @@ function renderOscilloscope(resp) {
     }
   });
 
-  // Analog Track Section Title & Frame
   parts.push(
-    `<text x="14" y="${analogHeaderY}" fill="#8d97a5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" letter-spacing="0.8">ANALOG NODE V(t)</text>`
+    `<text x="12" y="${analogHeaderY}" fill="#8d97a5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" letter-spacing="0.8">ANALOG NODE V(t)</text>`
   );
   const pullInfo =
     node.r_pull_ohm !== null
-      ? ` \u00B7 Rpull ${Math.round(node.r_pull_ohm)}\u03A9`
+      ? ` · Rpull ${Math.round(node.r_pull_ohm)}\u03A9`
       : "";
   parts.push(
     `<text x="${LEFT}" y="${analogHeaderY}" fill="#ffa028" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">v(${escapeXml(
       node.name
-    )}) \u00B7 domain ${escapeXml(node.supply_domain)} (${node.v_dd.toFixed(
+    )}) · domain ${escapeXml(node.supply_domain)} (${node.v_dd.toFixed(
       2
-    )} V) \u00B7 Ctotal ${(node.c_total_f * 1e15).toFixed(0)} fF${escapeXml(
+    )} V) · Ctotal ${(node.c_total_f * 1e15).toFixed(0)} fF${escapeXml(
       pullInfo
     )}</text>`
   );
 
-  // Breakpoint Strip Label & Track
   parts.push(
-    `<text x="14" y="${bpStripY + 4}" fill="#cc7d1a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">L2E/Bidir Breakpoints</text>`
+    `<text x="12" y="${bpStripY + 4}" fill="#cc7d1a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">Breakpoints</text>`
   );
   parts.push(
     `<line x1="${LEFT}" y1="${bpStripY}" x2="${RIGHT}" y2="${bpStripY}" stroke="#232a36" stroke-width="1" />`
   );
 
-  // Main Analog Voltage Box
   parts.push(
-    `<rect x="${LEFT}" y="${vTopY}" width="${PLOT_W}" height="${vHeight}" fill="rgba(11, 14, 19, 0.85)" stroke="#232a36" stroke-width="1" />`
+    `<rect x="${LEFT}" y="${vTopY}" width="${PLOT_W}" height="${vHeight}" fill="#0b0e13" stroke="#232a36" stroke-width="1" />`
   );
 
-  // VDD & VSS Reference Lines
   const yVdd = yOfV(node.v_dd);
   const yVss = yOfV(0.0);
   parts.push(
@@ -1477,7 +1355,6 @@ function renderOscilloscope(resp) {
     )}" text-anchor="end" fill="#8d97a5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">VSS 0.00V</text>`
   );
 
-  // Dual-Threshold Hysteresis Band (Vil .. Vih)
   if (node.v_il !== null && node.v_ih !== null) {
     const yVih = yOfV(node.v_ih);
     const yVil = yOfV(node.v_il);
@@ -1487,7 +1364,7 @@ function renderOscilloscope(resp) {
     parts.push(
       `<rect x="${LEFT}" y="${bandTop.toFixed(1)}" width="${PLOT_W}" height="${bandH.toFixed(
         1
-      )}" fill="rgba(255, 160, 40, 0.065)" />`
+      )}" fill="rgb(255 160 40 / 0.065)" />`
     );
     parts.push(
       `<line x1="${LEFT}" y1="${yVih.toFixed(1)}" x2="${RIGHT}" y2="${yVih.toFixed(
@@ -1517,18 +1394,17 @@ function renderOscilloscope(resp) {
     parts.push(
       `<text x="${RIGHT - 8}" y="${(bandTop + bandH / 2 + 3.5).toFixed(
         1
-      )}" text-anchor="end" fill="rgba(255, 160, 40, 0.55)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">HYSTERESIS / X-GRACE BAND</text>`
+      )}" text-anchor="end" fill="#cc7d1a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">HYSTERESIS / X-GRACE BAND</text>`
     );
   }
 
-  // Breakpoint Diamonds & Faint Ramp-Corner Guides
   for (const bpFs of node.breakpoints_fs) {
     if (bpFs > stopFs) continue;
     const bx = xOf(bpFs);
     parts.push(
       `<line x1="${bx.toFixed(1)}" y1="${bpStripY + 4}" x2="${bx.toFixed(
         1
-      )}" y2="${vBotY}" stroke="rgba(255, 160, 40, 0.16)" stroke-width="1" stroke-dasharray="2 3" />`
+      )}" y2="${vBotY}" stroke="rgb(255 160 40 / 0.16)" stroke-width="1" stroke-dasharray="2 3" />`
     );
     const d = 4.2;
     parts.push(
@@ -1540,7 +1416,6 @@ function renderOscilloscope(resp) {
     );
   }
 
-  // Threshold Crossing Vertical Alignment Guides (Analog Crossing -> Digital VCD Lane)
   for (const cr of node.crossings) {
     const cx = xOf(cr.tick_fs);
     const cy = yOfV(cr.voltage);
@@ -1549,11 +1424,10 @@ function renderOscilloscope(resp) {
         1
       )}" y2="${cy.toFixed(
         1
-      )}" stroke="rgba(62, 224, 232, 0.35)" stroke-width="1.1" stroke-dasharray="3 3" />`
+      )}" stroke="rgb(62 224 232 / 0.35)" stroke-width="1.1" stroke-dasharray="3 3" />`
     );
   }
 
-  // Open-Circuit Thevenin Target / Ramp Curve v_th(t)
   if (node.ticks_fs.length > 1) {
     const vthPts = node.ticks_fs
       .map((t, i) => `${xOf(t).toFixed(1)},${yOfV(node.v_drv[i]).toFixed(1)}`)
@@ -1562,16 +1436,14 @@ function renderOscilloscope(resp) {
       `<polyline points="${vthPts}" fill="none" stroke="#3ee0e8" stroke-width="1.35" stroke-dasharray="5 3" opacity="0.72" />`
     );
 
-    // Continuous Solved Node Voltage Curve v(node)
     const vNodePts = node.ticks_fs
       .map((t, i) => `${xOf(t).toFixed(1)},${yOfV(node.v_node[i]).toFixed(1)}`)
       .join(" ");
     parts.push(
-      `<polyline points="${vNodePts}" fill="none" stroke="#ffa028" stroke-width="2.35" filter="url(#tube-glow)" />`
+      `<polyline points="${vNodePts}" fill="none" stroke="#ffa028" stroke-width="2.2" />`
     );
   }
 
-  // Threshold Crossing Dots on V(node)
   for (const cr of node.crossings) {
     const cx = xOf(cr.tick_fs);
     const cy = yOfV(cr.voltage);
@@ -1582,17 +1454,16 @@ function renderOscilloscope(resp) {
     );
   }
 
-  // Branch Current Sub-Track i_drv(t)
   parts.push(
-    `<text x="14" y="${iTopY - 7}" fill="#8d97a5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" letter-spacing="0.8">BRANCH CURRENT I(t)</text>`
+    `<text x="12" y="${iTopY - 6}" fill="#8d97a5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" letter-spacing="0.8">BRANCH I(t)</text>`
   );
   parts.push(
-    `<text x="${LEFT}" y="${iTopY - 7}" fill="#3ee0e8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">i_drv(${escapeXml(
+    `<text x="${LEFT}" y="${iTopY - 6}" fill="#3ee0e8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">i_drv(${escapeXml(
       node.name
-    )}) [SPICE .raw current in mA]</text>`
+    )}) [mA]</text>`
   );
   parts.push(
-    `<rect x="${LEFT}" y="${iTopY}" width="${PLOT_W}" height="${iHeight}" fill="rgba(11, 14, 19, 0.85)" stroke="#232a36" stroke-width="1" />`
+    `<rect x="${LEFT}" y="${iTopY}" width="${PLOT_W}" height="${iHeight}" fill="#0b0e13" stroke="#232a36" stroke-width="1" />`
   );
   const yZeroI = yOfI(0.0);
   parts.push(
@@ -1629,14 +1500,13 @@ function renderOscilloscope(resp) {
     parts.push(
       `<polygon points="${xFirst},${yZeroI.toFixed(1)} ${iPts} ${xLast},${yZeroI.toFixed(
         1
-      )}" fill="rgba(62, 224, 232, 0.09)" />`
+      )}" fill="rgb(62 224 232 / 0.09)" />`
     );
     parts.push(
       `<polyline points="${iPts}" fill="none" stroke="#3ee0e8" stroke-width="1.5" />`
     );
   }
 
-  // Interactive Hover Cursor Overlay Group
   parts.push(`<g id="scope-cursor-group" visibility="hidden" pointer-events="none">
     <line id="scope-cursor-line" x1="${LEFT}" y1="${digStartY - 4}" x2="${LEFT}" y2="${iBotY}" stroke="#c6cdd6" stroke-width="1" stroke-dasharray="3 2" />
     <circle id="scope-cursor-vdot" cx="${LEFT}" cy="${yVss.toFixed(1)}" r="4" fill="#ffa028" stroke="#0b0e13" stroke-width="1.4" />
@@ -1658,8 +1528,7 @@ function renderOscilloscope(resp) {
     yOfI
   };
 
-  // Set default readout summary
-  dom.cursorReadout.textContent = `Showing ${lanes.length} VCD lanes + v(${node.name}) across ${node.ticks_fs.length} SPICE .raw points (${node.breakpoints_fs.length} breakpoints, ${node.crossings.length} threshold crossings). Hover to probe.`;
+  dom.cursorReadout.textContent = `${lanes.length} VCD lanes + v(${node.name}) across ${node.ticks_fs.length} SPICE .raw points (${node.breakpoints_fs.length} BP, ${node.crossings.length} crossings). Hover to probe.`;
   dom.cursorTime.textContent = `0 .. ${fmtTimePsFromFs(stopFs)}`;
 }
 
@@ -1732,7 +1601,7 @@ function setupScopeHover() {
     if (g.node.v_il !== null && g.node.v_ih !== null) {
       if (vVal >= g.node.v_ih) regionTag = " [HIGH >= Vih]";
       else if (vVal <= g.node.v_il) regionTag = " [LOW <= Vil]";
-      else regionTag = " [IN HYSTERESIS BAND]";
+      else regionTag = " [HYSTERESIS]";
     }
 
     const digSummary = g.lanes
@@ -1741,11 +1610,11 @@ function setupScopeHover() {
         const val = sampleDigitalAt(l, snapTick);
         return `${shortName}=${l.width > 1 ? `b${val}` : val}`;
       })
-      .join(" \u00B7 ");
+      .join(" · ");
 
     dom.cursorReadout.textContent = `v(${g.node.name})=${vVal.toFixed(
       3
-    )}V${regionTag} \u00B7 v_th=${vTh.toFixed(2)}V \u00B7 i_drv=${iMa.toFixed(
+    )}V${regionTag} · v_th=${vTh.toFixed(2)}V · i_drv=${iMa.toFixed(
       3
     )}mA | ${digSummary}`;
     dom.cursorTime.textContent = `t = ${(snapTick / 1000).toFixed(2)} ps (${snapTick} fs)`;
@@ -1798,7 +1667,7 @@ function downloadActiveBuffer() {
 }
 
 function setupEvents() {
-  for (const btn of dom.presetGrid.querySelectorAll(".preset-btn")) {
+  for (const btn of dom.presetGrid.querySelectorAll(".preset-pill")) {
     btn.addEventListener("click", () => {
       loadPreset(btn.dataset.preset);
     });
@@ -1834,8 +1703,9 @@ function setupEvents() {
     slider.addEventListener("input", onParamInput);
   }
 
-  dom.ctrlSpeculative.addEventListener("change", () => {
-    state.speculative = dom.ctrlSpeculative.checked;
+  dom.ctrlSpeculative.addEventListener("click", () => {
+    state.speculative = !state.speculative;
+    syncSpeculativeChip();
     requestSimulation();
   });
 

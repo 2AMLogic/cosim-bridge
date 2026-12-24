@@ -15,24 +15,30 @@ runs ([`README.md` §Correctness](README.md#correctness)). That is the target,
 not the present state: [Where it stands](#where-it-stands) records how much of
 it runs today.
 
-Status as of 2026-12-21, `main` @ `7232074`. This file orders the work. It is
-not the evidence: the plan of record is [`README.md`](README.md), the licence
-rules are in [`CONTRIBUTING.md`](CONTRIBUTING.md), and the proof that something
-works is the test suite under [`cosim-bridge/`](cosim-bridge/).
-[`WORK_PLAN.md`](WORK_PLAN.md) is a generated snapshot of the tracker, not
-direction.
+Status as of 2026-12-24, `main` @ `7ff6d12`, with the binder of #42 applied.
+This file orders the work. It is not the evidence: the plan of record is
+[`README.md`](README.md), the licence rules are in
+[`CONTRIBUTING.md`](CONTRIBUTING.md), and the proof that something works is the
+test suite under [`cosim-bridge/`](cosim-bridge/). [`WORK_PLAN.md`](WORK_PLAN.md)
+is a generated snapshot of the tracker, not direction.
 
 ## Where it stands
 
-The README plan has five items. Against them, on `main`:
+The README plan has five items. Against them:
 
 - **Item 1, licence gate: done.** `scripts/licence-gate.sh`, its self-test,
   `deny.toml` and the CI `licence gate` job enforce permissive-only
   dependencies, a copyleft-notice scan and spec-route isolation (#5, closed;
   [`CONTRIBUTING.md` §The licence gate](CONTRIBUTING.md#the-licence-gate)).
-- **Item 1, synchronization scheduler: not started on `main`.** There is no
-  `cosim_bridge::scheduler` module; [`cosim-bridge/src/lib.rs`](cosim-bridge/src/lib.rs)
-  exports `connect` only. The work is specified in #7.
+- **Item 1, synchronization scheduler: done.** `cosim_bridge::scheduler` holds
+  the `DigitalEngine` and `AnalogEngine` traits and a deterministic coordinator
+  in integer femtosecond ticks (#7, closed), verified against three switched-RC
+  circuits with closed-form ticks and voltages (#9, closed). Since then:
+  fractional crossing times round up (#29, closed), receiver timers wake the
+  coordinator (#23, closed), a run starts from a consistent state at tick zero
+  (#40, closed) and a tick settles once, with crossings delivered as one batch
+  (#41, closed). The coordinator is conservative; checkpoint rollback is
+  there for an engine that offers it.
 - **Item 2, connect modules: done.** All three are in
   [`cosim-bridge/src/connect/`](cosim-bridge/src/connect/): the four-state
   `L2E` driver with continuous Thevenin ramps and breakpoint requests (#4), the
@@ -40,70 +46,55 @@ The README plan has five items. Against them, on `main`:
   filtering (#6), and the `Bidir` open-drain and tri-state module (#8). The
   parent issue #2 is closed. They are covered by in-tree unit tests and
   [`cosim-bridge/tests/connect_bidir.rs`](cosim-bridge/tests/connect_bidir.rs).
-- **Item 3, partition manifest: not started.** Specified in #3.
+- **Item 3, partition manifest and binder: done.** `cosim_bridge::manifest`
+  parses and validates the TOML/JSON boundary manifest with deterministic,
+  capped JSON diagnostics (#34, closed), and `cosim_bridge::boundary` binds an
+  accepted manifest to one connect module per bound bit, checks it against the
+  digital ports and analog nodes of a run in the same diagnostic form, and
+  fixes the order and trace names of the two boundary vectors (#42). The
+  parent issue #3 is closed.
 - **Item 4, simulator adapters: not started, and no issue exists.**
-- **Item 5, trace multiplexer: not started.** Specified in #3 alongside item 3.
+  `cosim-bridge-wasm` binds manifests to an in-crate test plant for the browser
+  workbench in [`site/`](site/); it is not an adapter for `iapyx` or
+  `capsaicin`.
+- **Item 5, trace multiplexer: done.** `cosim_bridge::trace` records a
+  coordinator run and writes a `(trace.vcd, trace.raw, summary.json)` bundle
+  under a versioned sidecar schema (#35, closed), taking its signal names from
+  the binder's table (#42).
 
-Three things on `main` lag this state and should be read with care:
+Two things on `main` lag this state and should be read with care:
 
-- The README status line still says the remaining connect modules are planned.
 - [`cosim-bridge/Cargo.toml`](cosim-bridge/Cargo.toml) still describes the
   crate as a placeholder with no functionality, at version `0.0.0`.
 - No test on `main` runs `ngspice` or Icarus Verilog, and CI does not install
   them. The differential half of the README's correctness claim is not yet
-  exercised; the analytical half is, for the connect modules only.
-  [`docs/specs/`](docs/specs/README.md) holds no specification yet, and the
-  `docs/sources.md` that `CONTRIBUTING.md` names does not exist.
+  exercised; the analytical half is. [`docs/specs/`](docs/specs/README.md)
+  holds no specification yet, and the `docs/sources.md` that
+  `CONTRIBUTING.md` names does not exist.
 
 ## Now
 
-- **#7, scheduler engine traits and coordinator.** `DigitalEngine` and
-  `AnalogEngine` traits and a deterministic coordinator in
-  `cosim_bridge::scheduler`, with committed time in integer femtosecond ticks,
-  conservative advance to the earliest digital event, analog crossing or stop
-  time, deterministic same-tick delta iteration, and a structured
-  `ConvergenceLimit` diagnostic for zero-delay feedback. It carries
-  `loom:very-important` and is the only dispatchable issue. Several builder
-  passes on it have ended without a pull request (see the comments on #7), so
-  it is also the item most in need of attention.
+Nothing is in flight. #42, the binder, was the last open issue of plan item 3
+and closes with its pull request.
 
 ## Next
 
-- **#9, switched-RC analytical oracle tests.** A PWM-driven RC filter, a
-  threshold-comparator feedback oscillator and a SAR binary-search
-  DAC/comparator loop, run through the real scheduler and compared with
-  closed-form switching times and voltages to `1e-6` relative error. Waits on
-  #7.
-- **#1, the parent of plan item 1.** Closes on its recorded acceptance
-  criteria, which #7 and #9 deliver; its licence gate half (#5) is already
-  done. #1 and #7 both record checkpoint rollback as optional, so speculative
-  rollback is not a condition for closing #1.
-
-## Later
-
-- **#3, partition manifest validator and synchronized trace recorder** (plan
-  items 3 and 5). `cosim_bridge::manifest` parses and validates the boundary
-  manifest with deterministic, bounded JSON diagnostics; `cosim_bridge::trace`
-  writes a `(trace.vcd, trace.raw, summary.json)` bundle whose timestamps align
-  to `<= 1 ps` at every `L2E` ramp and `E2L` crossing, for inspection through
-  [wavequery](https://github.com/2AMLogic/wavequery). The validator half needs
-  only the connect modules; the end-to-end alignment criterion needs the
-  scheduler.
 - **Plan item 4, in-process and IPC adapters for `iapyx` and `capsaicin`, plus
-  black-box external simulator adapters.** Listed in the README plan; not yet
-  broken into issues. Interchange formats are to be coordinated with the
-  sibling projects rather than invented here
+  black-box external simulator adapters.** The next item of the README plan.
+  It has no issue yet, and its scope and order are open question 2 below.
+  Interchange formats are to be coordinated with the sibling projects rather
+  than invented here
   ([`CLAUDE.md` §Rules for this repo](CLAUDE.md#rules-for-this-repo),
   "Siblings first").
 
+## Later
+
+Nothing is scheduled after plan item 4. The open questions below decide
+whether a differential gate against external oracles precedes it.
+
 ## Blocked and waiting
 
-- **#9** waits on #7 (scheduler traits and coordinator).
-- **#1** waits on #7 and #9. Its third blocker, #5, has closed.
-- **#3** is recorded as waiting on #1 and #2. #2 has closed, so the remaining
-  blocker is #1, and through it #7 and #9.
-- **Plan item 4** waits on a decision about scope and order; see the open
-  questions below.
+Nothing. #1, #3, #7 and #9 have closed with their blockers.
 
 ## Not planned
 
@@ -125,8 +116,8 @@ Only what the repository already rules out:
 
 ## Open direction questions
 
-1. The README plan names a "lockstep and speculative-rollback" coordinator, while #1 and #7 record checkpoint/restore and rollback as optional, so #1 closes on its recorded criteria with a conservative lockstep scheduler. If #7 lands without speculative rollback, when is the README's broader rollback goal delivered, and under which issue? No open issue requires it today.
-2. Plan item 4 (adapters for `iapyx`, `capsaicin` and black-box external simulators) has no issue. Which adapter comes first, in-process or IPC, and should it be scoped before or after the manifest and trace work in #3?
+1. Settled for now: #1 closed on a conservative lockstep coordinator (#7), and checkpoint rollback stays optional for an engine that offers it. If the README's broader rollback goal is still wanted, it needs its own issue.
+2. Plan item 4 (adapters for `iapyx`, `capsaicin` and black-box external simulators) has no issue. Which adapter comes first, in-process or IPC?
 3. The README promises differential checks against black-box `ngspice` and Icarus Verilog, yet no test on `main` runs either and CI installs neither. At which plan item do those external oracles become a required gate, and should they run in CI?
 4. `CLAUDE.md` refers to "CLI and library query/report surfaces", but the README plan describes a library only. Is a command-line front end planned, and if so where does it fall in the order?
 5. The crate is at version `0.0.0` and its manifest still calls it a placeholder release. What state of the plan constitutes a first published release?

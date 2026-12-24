@@ -1,7 +1,7 @@
 //! Declarative partition-boundary manifest: what crosses between the digital
 //! and the analog side of a cosimulation, and with which connect-module
-//! parameters. This module parses and validates the document; binding it to
-//! engines is a separate concern.
+//! parameters. This module parses and validates the document;
+//! [`crate::boundary`] binds an accepted one to the connect modules it names.
 //!
 //! A manifest is one document written in TOML or JSON. Both forms describe the
 //! same value tree, so [`Manifest::from_toml`] and [`Manifest::from_json`]
@@ -72,7 +72,10 @@
 //! part of the stable surface. A failed parse returns a [`Report`]: the
 //! diagnostics sorted by code, then path, then message, deduplicated, and cut
 //! to [`Limits::max_diagnostics`]. The report gives the total count and a
-//! `truncated` flag, and serializes to a fixed JSON document.
+//! `truncated` flag, and serializes to a fixed JSON document. The codes from
+//! [`Code::UnknownPort`] on are not a parse's to report: they belong to
+//! [`crate::boundary::Boundary::bind`], which checks a manifest against the
+//! ports and nodes of a run and reports in the same form.
 //!
 //! One pass reports every problem it can. A field that is missing or
 //! malformed is reported, and the other fields of its table are still checked;
@@ -184,12 +187,30 @@ pub enum Code {
     UnknownSupplyDomain,
     /// A binding names a profile that is not declared.
     UnknownProfile,
-    /// A supply domain name is declared more than once.
+    /// A supply domain name, or a port of the list given to the binder, is
+    /// declared more than once.
     DuplicateName,
     /// Two `l2e` bindings drive one analog node.
     DuplicateL2eDriver,
     /// A binding's bit-slice width differs from its analog node count.
     WidthMismatch,
+    /// A binding names a digital port the engine does not expose.
+    UnknownPort,
+    /// A binding's direction does not fit the port it names.
+    PortDirection,
+    /// An index of a binding's bit-slice is not below the port's width.
+    BitOutOfRange,
+    /// A binding without `bits` names a port wider than one bit.
+    BitsRequired,
+    /// A binding names an analog node the plant does not solve.
+    UnknownNode,
+    /// A digital bit is claimed by two bindings.
+    DuplicateBit,
+    /// No binding claims a port the design reads.
+    UnboundInput,
+    /// A boundary signal's name is empty, holds a character the trace cannot
+    /// record, or is already taken.
+    UnrecordableName,
 }
 
 impl Code {
@@ -211,6 +232,14 @@ impl Code {
             Self::DuplicateName => "duplicate_name",
             Self::DuplicateL2eDriver => "duplicate_l2e_driver",
             Self::WidthMismatch => "width_mismatch",
+            Self::UnknownPort => "unknown_port",
+            Self::PortDirection => "port_direction",
+            Self::BitOutOfRange => "bit_out_of_range",
+            Self::BitsRequired => "bits_required",
+            Self::UnknownNode => "unknown_node",
+            Self::DuplicateBit => "duplicate_bit",
+            Self::UnboundInput => "unbound_input",
+            Self::UnrecordableName => "unrecordable_name",
         }
     }
 }
@@ -279,6 +308,22 @@ pub struct Report {
 }
 
 impl Report {
+    /// The report of `diagnostics` under `limits`: sorted by code, then
+    /// path, then message, deduplicated and cut to `max_diagnostics`.
+    pub(crate) fn from_diagnostics(mut diagnostics: Vec<Diagnostic>, limits: Limits) -> Self {
+        diagnostics.sort();
+        diagnostics.dedup();
+        let total = diagnostics.len();
+        let truncated = total > limits.max_diagnostics;
+        diagnostics.truncate(limits.max_diagnostics);
+        Self {
+            max_diagnostics: limits.max_diagnostics,
+            total,
+            truncated,
+            diagnostics,
+        }
+    }
+
     /// The report as compact JSON with the schema [`REPORT_SCHEMA`].
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).expect("a diagnostic report always serializes")
@@ -883,20 +928,11 @@ impl Builder {
         self.diags.iter().any(|diagnostic| diagnostic.path == path)
     }
 
-    fn finish(mut self, manifest: Option<Manifest>, limits: Limits) -> Result<Manifest, Report> {
-        self.diags.sort();
-        self.diags.dedup();
-        let total = self.diags.len();
-        let truncated = total > limits.max_diagnostics;
-        self.diags.truncate(limits.max_diagnostics);
-        match (manifest, total) {
+    fn finish(self, manifest: Option<Manifest>, limits: Limits) -> Result<Manifest, Report> {
+        let report = Report::from_diagnostics(self.diags, limits);
+        match (manifest, report.total) {
             (Some(manifest), 0) => Ok(manifest),
-            _ => Err(Report {
-                max_diagnostics: limits.max_diagnostics,
-                total,
-                truncated,
-                diagnostics: self.diags,
-            }),
+            _ => Err(report),
         }
     }
 
@@ -1770,7 +1806,7 @@ fn parse(text: &str, format: Format, limits: Limits) -> Result<Manifest, Report>
 mod tests {
     use super::*;
 
-    const ALL_CODES: [Code; 15] = [
+    const ALL_CODES: [Code; 23] = [
         Code::SyntaxError,
         Code::InvalidType,
         Code::MissingField,
@@ -1786,6 +1822,14 @@ mod tests {
         Code::DuplicateName,
         Code::DuplicateL2eDriver,
         Code::WidthMismatch,
+        Code::UnknownPort,
+        Code::PortDirection,
+        Code::BitOutOfRange,
+        Code::BitsRequired,
+        Code::UnknownNode,
+        Code::DuplicateBit,
+        Code::UnboundInput,
+        Code::UnrecordableName,
     ];
 
     fn unit(text: &str) -> Unit {

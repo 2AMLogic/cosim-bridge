@@ -274,7 +274,8 @@ impl From<io::Error> for Error {
     }
 }
 
-fn check_name(name: &str) -> Result<(), Error> {
+/// Whether the recorder can take `name` as a signal or variable name.
+pub(crate) fn check_name(name: &str) -> Result<(), Error> {
     if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(Error::InvalidName(name.to_owned()));
     }

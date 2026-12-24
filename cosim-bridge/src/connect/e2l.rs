@@ -202,15 +202,7 @@ impl E2lReceiver {
 
     /// Resolve `(v_il, v_ih)` against the sample's supply rails.
     pub fn thresholds(&self, sample: Sample) -> Result<(f64, f64), Error> {
-        if !sample.v_dd.is_finite() || !sample.v_ss.is_finite() || sample.v_dd <= sample.v_ss {
-            return Err(Error::InvalidSupply);
-        }
-        let v_il = self.params.v_il.resolve(sample.v_dd, sample.v_ss);
-        let v_ih = self.params.v_ih.resolve(sample.v_dd, sample.v_ss);
-        if !v_il.is_finite() || !v_ih.is_finite() || v_il >= v_ih {
-            return Err(Error::InvalidThresholds);
-        }
-        Ok((v_il, v_ih))
+        resolve_thresholds(self.params.v_il, self.params.v_ih, sample.v_dd, sample.v_ss)
     }
 
     /// Take `sample` as the receiver's operating point at tick zero, for a
@@ -356,6 +348,27 @@ impl E2lReceiver {
             self.output = pending.target;
         }
     }
+}
+
+/// Resolve a threshold pair against supply rails, as every receiver does on
+/// every sample: `(v_il, v_ih)` in volts, with a supply-relative threshold at
+/// `v_ss + alpha * (v_dd - v_ss)`. The errors are those a receiver reports
+/// for a sample with these rails.
+pub fn resolve_thresholds(
+    v_il: Threshold,
+    v_ih: Threshold,
+    v_dd: f64,
+    v_ss: f64,
+) -> Result<(f64, f64), Error> {
+    if !v_dd.is_finite() || !v_ss.is_finite() || v_dd <= v_ss {
+        return Err(Error::InvalidSupply);
+    }
+    let v_il = v_il.resolve(v_dd, v_ss);
+    let v_ih = v_ih.resolve(v_dd, v_ss);
+    if !v_il.is_finite() || !v_ih.is_finite() || v_il >= v_ih {
+        return Err(Error::InvalidThresholds);
+    }
+    Ok((v_il, v_ih))
 }
 
 /// The region of a voltage: One at or above `v_ih`, Zero at or below `v_il`,

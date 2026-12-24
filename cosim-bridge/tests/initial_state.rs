@@ -270,7 +270,7 @@ impl AnalogEngine for RcDriver {
             .unwrap();
         AnalogStep {
             reached_fs: until_fs,
-            crossing: None,
+            crossings: Vec::new(),
         }
     }
 
@@ -390,7 +390,7 @@ impl AnalogEngine for RcBus {
             .unwrap();
         AnalogStep {
             reached_fs: until_fs,
-            crossing: None,
+            crossings: Vec::new(),
         }
     }
 
@@ -822,10 +822,8 @@ fn a_released_open_drain_bus_reads_high_from_tick_zero() {
         ticks(&run),
         [0, 2 * NS, 5 * NS, 5 * NS + T_GLITCH_FS, 11 * NS]
     );
-    assert_eq!(
-        sensed(&run),
-        [(0, Logic::One), (5 * NS + T_GLITCH_FS, Logic::Zero)]
-    );
+    assert_eq!(sensed(&run), [(0, Logic::One)]);
+    assert_eq!(pulled_low_is_dropped_at_its_deadline(&run), (0.164, 0.588));
 }
 
 #[test]
@@ -852,10 +850,43 @@ fn a_tri_state_bus_driving_high_reads_high_from_tick_zero() {
         V_DD * R_OFF / (R_OFF + R_PULL),
         "v(bus) when released",
     );
-    assert_eq!(
-        sensed(&run),
-        [(0, Logic::One), (5 * NS + T_GLITCH_FS, Logic::Zero)]
-    );
+    assert_eq!(sensed(&run), [(0, Logic::One)]);
+    assert_eq!(pulled_low_is_dropped_at_its_deadline(&run), (0.164, 0.588));
+}
+
+/// The node voltage the bus has settled to while pulled low, and the one it
+/// has recovered to `t_glitch` after the release, both rounded to 1 mV.
+fn pulled_low_is_dropped_at_its_deadline(run: &Run<RcBus>) -> (f64, f64) {
+    // This plant has no watches, so the receiver sees the node only where
+    // the coordinator lands: 2 ns, 5 ns, the timer's deadline and the stop.
+    // At 5 ns the node has been low for nearly 3 ns, resting at the divider
+    // of the pull-up and the 100 Ohm pull-down, 1.8 V x 100 / 1100 =
+    // 0.164 V, and the same settle releases the pin. The low sample arms a
+    // candidate for Zero. The node then recovers towards 1.8 V with the
+    // time constant of 1 kOhm into 100 fF, 100 ps, so 30 ps later, at that
+    // candidate's deadline, it is at 1.8 V - (1.8 V - 0.164 V) e^(-0.3) =
+    // 0.588 V, back inside the 0.45 V to 1.35 V band. The sample there
+    // drops the candidate, as section 4.6 of the contract orders a crossing
+    // to invalidate a timer whose condition no longer holds, and the digital
+    // side is shown nothing more. An engine with watches would land on the
+    // downward crossing itself and arm the candidate there, well before the
+    // release.
+    let points: Vec<(u64, Vec<f64>)> = run
+        .points
+        .iter()
+        .map(|row| ((row[0] * FS_PER_SECOND).round() as u64, row.clone()))
+        .collect();
+    let at = |tick_fs: u64| {
+        &points
+            .iter()
+            .find(|(at_fs, _)| *at_fs == tick_fs)
+            .unwrap_or_else(|| panic!("no point at {tick_fs} fs"))
+            .1[1]
+    };
+    (
+        (at(5 * NS) * 1_000.0).round() / 1_000.0,
+        (at(5 * NS + T_GLITCH_FS) * 1_000.0).round() / 1_000.0,
+    )
 }
 
 /// A fresh bundle directory under the test target directory.

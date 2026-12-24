@@ -3,39 +3,80 @@
 //!
 //! A [`DigitalEngine`] is an event-driven kernel that runs to a tick; an
 //! [`AnalogEngine`] is a continuous-time kernel that integrates over an
-//! interval and watches comparators. The [`Coordinator`] drives both so that
-//! neither passes a tick at which the other must see a change, following the
-//! conservative lockstep of Accellera Verilog-AMS cosimulation: the analog
-//! solution never integrates past the next digital event, and an analog event
-//! at a comparator crossing becomes a digital event at that time.
+//! interval and watches comparators. The [`Coordinator`] drives both as
+//! [section 4 of the co-simulation
+//! contract](https://github.com/2AMLogic/capsaicin/blob/7cce265/docs/specs/mixed-signal-cosim.md#4-the-coupling-model)
+//! orders: the analog integration is the master clock, the digital engine is
+//! advanced only at ticks the analog engine has committed, and an analog
+//! event at a comparator crossing becomes a digital event on the precision
+//! grid.
 //!
 //! - **Horizon.** From the committed tick, the coordinator proposes the
 //!   interval ending at the earliest of the next digital event, the analog
-//!   engine's next wakeup, the earliest registered breakpoint and the
-//!   requested stop tick.
-//! - **Interruption.** A comparator crossing inside the proposal interrupts
-//!   it: the crossing tick becomes the committed tick, ahead of any later
-//!   digital event.
+//!   engine's next wakeup, the earliest registered breakpoint, the delivery
+//!   tick of a queued input change and the requested stop tick.
+//! - **Interruption.** A landing at which comparators reach their thresholds
+//!   interrupts the proposal: the landing tick becomes the committed tick,
+//!   ahead of any later digital event.
+//! - **Precision grid.** [`Options::precision_fs`] is the digital precision
+//!   P: every digital event lies on its grid, and the coordinator runs the
+//!   digital engine at grid ticks only. A comparator level the analog side
+//!   shows at a landing is delivered at the first grid tick at or after it,
+//!   so under 1 ps precision a crossing solved at 1.4 ps or at 1.6 ps is seen
+//!   by a clock at 2 ps, and one solved at 2.1 ps by the clock at 3 ps. A
+//!   change that the settle at a grid tick causes in the analog side is due
+//!   at the next grid tick, because the digital engine has already settled
+//!   that tick (contract 4.4).
+//! - **One batch, then one settle.** At a grid tick the analog engine has
+//!   committed at, the coordinator delivers every input whose level differs
+//!   from what the digital side was last shown, as one batch, before the
+//!   design's own events at that tick. A clock edge there samples the new
+//!   levels. The design then settles once, and the settled outputs are
+//!   applied to the drivers from that tick. After start-up nothing repeats
+//!   an exchange at one tick: a zero-delay feedback loop through the bridge
+//!   advances one grid tick per change until the stop tick and reports no
+//!   convergence error. The only convergence limit is the initialisation's
+//!   (contract 4.6).
+//! - **Same-tick pulses.** The batch carries the final level of each input
+//!   at the tick. A level that appears and is replaced within one tick is
+//!   not delivered, and two inputs that change at one tick are delivered
+//!   together. The coordinator therefore reads
+//!   [`AnalogEngine::comparator_levels`] once per tick and offers no way to
+//!   take one level change at a time: under this rule no receiver needs an
+//!   intermediate level, so there is no such operation to call.
+//! - **Crossings.** [`AnalogEngine::advance`] reports the complete set of
+//!   comparators that reached their thresholds on a landing, not one of
+//!   them. Two comparators that cross on one landing at a clock edge are
+//!   both in the batch that clock sees. The set names what fired; the levels
+//!   themselves come from `comparator_levels`.
+//! - **Timer versus crossing at one tick.** Contract 4.6 processes crossing
+//!   records before timers due at the same tick, and a crossing invalidates
+//!   a timer whose condition no longer holds. The coordinator lands on that
+//!   tick and shows the digital side the levels the analog engine reports
+//!   afterwards, so the order is the engine's to keep: a receiver sampled at
+//!   the landing applies the sample first, and its timer fires at its
+//!   deadline only if the sample still supports it. `E2lReceiver` does so,
+//!   so a pulse of exactly `t_glitch` ends before the candidate it armed
+//!   is accepted.
 //! - **Receiver timers.** A receiver's glitch or grace expiry changes a
-//!   comparator level at a tick of its own. The analog engine reports the
-//!   armed deadline as its next wakeup, so the coordinator commits that tick
-//!   and the change, with the digital feedback it causes, settles there
-//!   before either engine advances. A sample cancels or moves the timer, and
-//!   the next horizon reads the new deadline.
+//!   comparator level at the tick of its deadline. The analog engine reports
+//!   the armed deadline as its next wakeup, so the coordinator commits that
+//!   tick, and the change is delivered at the first grid tick at or after
+//!   it. Contract section 3 measures receiver durations from grid ticks, so
+//!   an engine that keeps them there has its wakeups delivered at once. The
+//!   digital feedback a delivered timer causes reaches the digital side one
+//!   grid tick later, like every change a settle causes.
 //! - **Conservative and speculative engines.** An engine without checkpoints
-//!   stops at the first crossing. An engine with checkpoints may instead run
-//!   to the end of the proposal and report the crossing it passed; the
+//!   stops at the first landing. An engine with checkpoints may instead run
+//!   to the end of the proposal and report the first landing it passed; the
 //!   coordinator restores the checkpoint taken at the interval start,
-//!   re-advances to the crossing, and only then publishes boundary updates.
-//! - **Rounding.** A fractional crossing time is committed at
-//!   [`commit_tick`], the smallest integer tick at or after it.
+//!   re-advances to the landing and only then publishes boundary updates.
+//! - **Rounding.** A fractional crossing time lands at [`commit_tick`], the
+//!   smallest integer tick at or after it, and is delivered from there on
+//!   the grid.
 //! - **Shared endpoints.** A crossing, a digital event and a breakpoint on
-//!   the same tick are committed once and resolved in one delta loop.
-//! - **Delta iteration.** At a committed tick, boundary values are exchanged
-//!   until neither side changes, or until [`Error::ConvergenceLimit`]. Level
-//!   changes the analog side produces in order on one tick, such as a timer
-//!   expiry followed by the sample at that same tick, each reach the digital
-//!   side as an event of their own.
+//!   one grid tick are committed once: the batch is applied, the design's
+//!   events run, and the settled outputs are applied once.
 //! - **Initialisation.** Before the first advance, the coordinator brings
 //!   both engines to one consistent state at tick zero, in the order
 //!   [section 4.5 of the co-simulation
@@ -52,7 +93,7 @@
 use crate::connect::Logic;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 
 /// The tick at which a crossing at fractional femtosecond time `time_fs` is
 /// committed: the smallest integer tick at or after it.
@@ -67,32 +108,33 @@ pub fn commit_tick(time_fs: f64) -> Option<u64> {
     (time_fs >= 0.0 && tick.is_finite() && tick < u64::MAX as f64).then_some(tick as u64)
 }
 
-/// A comparator threshold crossing found while advancing an analog engine.
+/// A comparator that reached its threshold on a landing of an analog engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Crossing {
-    /// Committed tick of the crossing, already rounded by [`commit_tick`].
+    /// Tick of the landing, already rounded by [`commit_tick`].
     pub tick_fs: u64,
-    /// Index of the comparator that crossed. When several comparators cross
-    /// on one tick, an engine reports the lowest index.
+    /// Index of the comparator that crossed.
     pub comparator: usize,
 }
 
 /// Where an [`AnalogEngine::advance`] stopped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalogStep {
     /// Tick of the analog solution when `advance` returns.
     pub reached_fs: u64,
-    /// The first crossing strictly after the interval start, if there was one.
-    pub crossing: Option<Crossing>,
+    /// Every comparator that reached its threshold on the landing, in index
+    /// order and all at one tick, or empty when none did.
+    pub crossings: Vec<Crossing>,
 }
 
 /// An event-driven digital kernel behind a four-state logic boundary.
 ///
-/// A fresh engine sits at tick 0. Every timestamp is in integer femtoseconds,
-/// and the coordinator only calls [`Self::run_until`] with non-decreasing
-/// ticks. The engine owns two boundary vectors: the outputs it drives onto
-/// the analog side, read by [`Self::outputs`], and the inputs the analog
-/// side drives onto it, written by [`Self::drive_inputs`].
+/// A fresh engine sits at tick 0. Every timestamp is in integer femtoseconds
+/// on the precision grid of the coordinator's [`Options`], and the coordinator
+/// only calls [`Self::run_until`] with non-decreasing grid ticks. The engine
+/// owns two boundary vectors: the outputs it drives onto the analog side,
+/// read by [`Self::outputs`], and the inputs the analog side drives onto it,
+/// written by [`Self::drive_inputs`].
 pub trait DigitalEngine {
     /// Timestamp of the earliest scheduled event, or `None` when none is
     /// scheduled.
@@ -100,9 +142,14 @@ pub trait DigitalEngine {
 
     /// Run every event with a timestamp at or before `until_fs`, including
     /// events that processing schedules at `until_fs` itself, and leave the
-    /// engine at `until_fs`. On return the next event is strictly later than
-    /// `until_fs`; the coordinator reports an engine that leaves one behind
-    /// with [`Error::StaleDigitalEvent`].
+    /// engine at `until_fs`. A batch delivered for `until_fs` by
+    /// [`Self::drive_inputs`] is applied before any design event at
+    /// `until_fs`, and the engine settles `until_fs` once: an event that
+    /// processing schedules at `until_fs` runs in that settle, and anything
+    /// scheduled later is left for a later call. On return the next event is
+    /// strictly later than `until_fs`; the coordinator reports an engine
+    /// that leaves one behind with [`Error::StaleDigitalEvent`], as it does
+    /// an event off the precision grid, a tick it never runs the engine to.
     ///
     /// Whenever an output starts a transition, request the ticks at which the
     /// analog solution must place a time point, the edge itself and every
@@ -110,10 +157,13 @@ pub trait DigitalEngine {
     fn run_until(&mut self, until_fs: u64, request_breakpoint: impl FnMut(u64));
 
     /// Deliver the logic levels the analog side drives onto the inputs, as
-    /// events at `at_fs`, the tick the engine is at. The coordinator calls
-    /// this only when the vector differs from the last one delivered. One
-    /// tick can carry several, in the order the analog side produced them,
-    /// and the engine runs between them.
+    /// one batch for `at_fs`, a tick of the precision grid. The coordinator
+    /// calls it before [`Self::run_until`] reaches `at_fs`, and only when
+    /// the vector differs from the last one delivered: each input at its
+    /// final level for that tick. The engine applies the whole batch before
+    /// any design event at `at_fs`, so a clock edge there samples the new
+    /// levels. At initialisation the engine may already be at `at_fs`; the
+    /// settle that follows then runs only the work the batch triggers.
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]);
 
     /// The logic level driven onto each boundary output at the engine's
@@ -135,14 +185,20 @@ pub trait AnalogEngine {
     /// Advance the solution from `from_fs`, the tick the engine is at, over
     /// the proposed interval `(from_fs, until_fs]`.
     ///
-    /// An engine without checkpoints stops at the first comparator crossing
-    /// inside the interval and reports it, leaving its solution at the
-    /// crossing tick. An engine that offers checkpoints may instead run to
-    /// `until_fs` and report the first crossing it passed; the coordinator
-    /// rewinds it with [`Self::restore`] before publishing anything. Either
-    /// way, a comparator already past its threshold at `from_fs` is not a new
-    /// crossing, the crossing tick is [`commit_tick`] of the refined crossing
-    /// time, and every returned tick lies in `(from_fs, until_fs]`.
+    /// An engine without checkpoints stops at the first landing inside the
+    /// interval at which a comparator reaches its threshold and reports it,
+    /// leaving its solution at the landing tick. An engine that offers
+    /// checkpoints may instead run to `until_fs` and report the first landing
+    /// it passed; the coordinator rewinds it with [`Self::restore`] before
+    /// publishing anything and repeats the advance to the landing, which
+    /// must report the same set. Every entry of [`AnalogStep::crossings`]
+    /// names the same landing tick: the complete set of comparators that
+    /// reached their thresholds there, in index order, so that comparators
+    /// crossing together are delivered together. A comparator already past
+    /// its threshold at `from_fs` is not a new crossing, the landing tick is
+    /// [`commit_tick`] of the refined crossing time, and it lies in
+    /// `(from_fs, until_fs]`, the limit included. Afterwards
+    /// [`Self::comparator_levels`] reports the levels at the landing.
     fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep;
 
     /// Register a tick at which the analog solution must place a time point
@@ -152,14 +208,20 @@ pub trait AnalogEngine {
     /// or before the current tick is already satisfied.
     fn add_breakpoint(&mut self, at_fs: u64);
 
-    /// Apply new digital output levels at `at_fs`, the tick the engine is at,
-    /// starting the driven transitions there. The levels the digital side
-    /// settles at tick zero arrive through [`Self::initialize`] instead.
+    /// Apply new digital output levels at `at_fs`, the grid tick the engine
+    /// is at and the digital side has just settled, starting the driven
+    /// transitions there. A comparator level this changes is shown to the
+    /// digital side at the next grid tick after `at_fs`, never at `at_fs`.
+    /// The levels the digital side settles at tick zero arrive through
+    /// [`Self::initialize`] instead.
     fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]);
 
     /// The logic level of each comparator at the engine's current tick, in
-    /// index order. After [`Self::initialize`] these are the regions at the
-    /// solved initial point.
+    /// index order: what the digital side is shown from the landing's
+    /// delivery tick on. The vector is read as a whole, once per tick, so a
+    /// level that changes twice between two reads reaches the digital side,
+    /// if at all, as its final value. After [`Self::initialize`] these are
+    /// the regions at the solved initial point.
     fn comparator_levels(&self) -> Vec<Logic>;
 
     /// Start the run at tick 0 from a consistent state, in the order
@@ -174,12 +236,10 @@ pub trait AnalogEngine {
     /// The coordinator calls it once per initial-state solve, and again with
     /// newly settled levels while a solve changes a driver's value. Each
     /// call supersedes the last: a restamped driver holds its new stamp from
-    /// tick zero. The coordinator reads [`Self::comparator_levels`] after
-    /// each call and never [`Self::take_level_change`], so an engine reports
-    /// its receivers' regions there and queues no level change of its own.
-    /// Breakpoints the digital side requests while settling tick zero stay
-    /// registered, so the end of a ramp that a static stamp makes needless
-    /// only costs a point.
+    /// tick zero, and a receiver is evaluated again from `x` as its previous
+    /// value. Breakpoints the digital side requests while settling tick zero
+    /// stay registered, so the end of a ramp that a static stamp makes
+    /// needless only costs a point.
     ///
     /// The default forwards to [`Self::apply_outputs`] at tick 0, which is
     /// what an engine without an operating point wants: its drivers start
@@ -198,27 +258,13 @@ pub trait AnalogEngine {
     /// grace expiry, or `None` when none is armed.
     ///
     /// The coordinator never proposes an interval ending after it, so the
-    /// change lands on a committed tick and the digital feedback it causes
-    /// settles there. An engine that samples a receiver reports the deadline
-    /// of its current timer, since a sample can cancel it or move it, and the
-    /// coordinator reads it again for every horizon. A wakeup at or before
-    /// the engine's current tick is reported with
+    /// change lands on a committed tick and is delivered at the first grid
+    /// tick at or after it. An engine that samples a receiver reports the
+    /// deadline of its current timer, since a sample can cancel it or move
+    /// it, and the coordinator reads it again for every horizon. A wakeup at
+    /// or before the engine's current tick is reported with
     /// [`Error::StaleAnalogWakeup`].
     fn next_wakeup_fs(&self) -> Option<u64> {
-        None
-    }
-
-    /// Remove and return the next comparator level change at the engine's
-    /// current tick that the digital side has not been shown, oldest first,
-    /// or `None` when only the level [`Self::comparator_levels`] reports is
-    /// left.
-    ///
-    /// A receiver whose timer expires at the tick of a sample that changes
-    /// its output again emits two changes on one tick. An engine that owns
-    /// one queues every level it emits; the coordinator shows each to the
-    /// digital side as an event of its own, in order, before comparing the
-    /// final level, so a pulse back to the previous level is not lost.
-    fn take_level_change(&mut self) -> Option<Vec<Logic>> {
         None
     }
 
@@ -233,12 +279,13 @@ pub trait AnalogEngine {
     fn restore(&mut self, checkpoint: Self::Checkpoint);
 }
 
-/// Coordinator limits.
+/// Coordinator limits and time base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
-    /// Largest number of delta iterations allowed at one tick before the
-    /// coordinator reports [`Error::ConvergenceLimit`].
-    pub max_deltas: NonZeroU32,
+    /// The digital precision P in femtoseconds: the grid every digital event
+    /// lies on and the coordinator runs the digital engine on. One
+    /// femtosecond by default, the finest precision Verilog has.
+    pub precision_fs: NonZeroU64,
     /// Largest number of initial-state solves allowed at tick zero before
     /// the coordinator reports [`Error::InitialisationLimit`].
     pub max_initial_solves: NonZeroU32,
@@ -247,7 +294,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            max_deltas: NonZeroU32::new(32).expect("32 is nonzero"),
+            precision_fs: NonZeroU64::new(1).expect("1 is nonzero"),
             max_initial_solves: NonZeroU32::new(32).expect("32 is nonzero"),
         }
     }
@@ -260,10 +307,8 @@ pub struct RunSummary {
     pub final_fs: u64,
     /// Ticks committed in this call, one per analog advance.
     pub commits: usize,
-    /// Commits caused by a comparator crossing.
+    /// Commits caused by a landing at which a comparator crossed.
     pub crossings: usize,
-    /// Largest number of delta iterations spent at one tick in this call.
-    pub max_deltas: u32,
     /// Initial-state solves at tick zero in this call: none in a call after
     /// the one that initialised the run.
     pub initial_solves: u32,
@@ -272,14 +317,6 @@ pub struct RunSummary {
 /// Coordinator and engine contract failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// The boundary exchange at `tick_fs` still changed after `limit` delta
-    /// iterations.
-    ConvergenceLimit {
-        /// Tick at which the boundary failed to settle.
-        tick_fs: u64,
-        /// The [`Options::max_deltas`] in force.
-        limit: u32,
-    },
     /// The initial state at tick zero still changed a driver's stamp after
     /// `limit` solves, so the run has no consistent state to start from.
     InitialisationLimit {
@@ -306,18 +343,18 @@ pub enum Error {
         /// Reported crossing tick.
         tick_fs: u64,
     },
-    /// The engine ran past the crossing at `tick_fs` to `reached_fs` without
+    /// The engine ran past the landing at `tick_fs` to `reached_fs` without
     /// offering a checkpoint to rewind with.
     CrossingPassedWithoutCheckpoint {
-        /// Crossing that was passed.
+        /// Landing that was passed.
         tick_fs: u64,
         /// Where the engine stopped.
         reached_fs: u64,
     },
-    /// After a restore, the repeated advance did not reproduce the crossing
-    /// at `tick_fs`.
+    /// After a restore, the repeated advance did not reproduce the crossings
+    /// of the landing at `tick_fs`.
     RestoreMismatch {
-        /// Crossing that was not reproduced.
+        /// Tick of the landing that was not reproduced.
         tick_fs: u64,
     },
     /// [`DigitalEngine::run_until`] left an event at `tick_fs`, at or before
@@ -337,10 +374,6 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ConvergenceLimit { tick_fs, limit } => write!(
-                f,
-                "boundary state at tick {tick_fs} fs did not settle within {limit} delta iterations"
-            ),
             Self::InitialisationLimit { limit } => write!(
                 f,
                 "initial state at tick 0 fs did not settle within {limit} initialisation solves"
@@ -400,8 +433,13 @@ pub struct Coordinator {
     now_fs: u64,
     initialised: bool,
     pending_breakpoints: BTreeSet<u64>,
+    /// Output vector the analog side was last given.
     outputs: Vec<Logic>,
+    /// Input vector the digital side was last shown.
     levels: Vec<Logic>,
+    /// Delivery tick of an input change the analog side has shown and the
+    /// digital side has not seen yet.
+    pending_fs: Option<u64>,
 }
 
 impl Coordinator {
@@ -414,6 +452,7 @@ impl Coordinator {
             pending_breakpoints: BTreeSet::new(),
             outputs: Vec::new(),
             levels: Vec::new(),
+            pending_fs: None,
         }
     }
 
@@ -423,8 +462,9 @@ impl Coordinator {
     }
 
     /// Run both engines to `stop_fs`, never stepping either past the earliest
-    /// digital event, analog wakeup, analog crossing or registered breakpoint
-    /// on the way.
+    /// digital event, analog wakeup, analog crossing, input delivery or
+    /// registered breakpoint on the way. Everything due at `stop_fs` is
+    /// processed before returning.
     pub fn run_to<D: DigitalEngine, A: AnalogEngine>(
         &mut self,
         digital: &mut D,
@@ -447,19 +487,16 @@ impl Coordinator {
             final_fs: self.now_fs,
             commits: 0,
             crossings: 0,
-            max_deltas: 0,
             initial_solves: 0,
         };
         if stop_fs <= self.now_fs {
             return Ok(summary);
         }
-        if self.initialised {
-            summary.max_deltas = self.settle(digital, analog, self.now_fs)?;
-        } else {
+        if !self.initialised {
             summary.initial_solves = self.initialise(digital, analog)?;
             self.initialised = true;
+            committed(digital, analog)?;
         }
-        committed(digital, analog)?;
         while self.now_fs < stop_fs {
             let horizon_fs = self.horizon_fs(digital, analog, stop_fs)?;
             let from_fs = self.now_fs;
@@ -473,50 +510,46 @@ impl Coordinator {
                 }
                 .into());
             }
-            let crossing = match step.crossing {
-                Some(crossing)
-                    if crossing.tick_fs <= from_fs || crossing.tick_fs > step.reached_fs =>
-                {
-                    return Err(Error::CrossingOutside {
-                        from_fs,
-                        reached_fs: step.reached_fs,
-                        tick_fs: crossing.tick_fs,
-                    }
-                    .into());
+            if let Some(tick_fs) = step
+                .crossings
+                .iter()
+                .map(|crossing| crossing.tick_fs)
+                .find(|&tick_fs| tick_fs <= from_fs || tick_fs > step.reached_fs)
+            {
+                return Err(Error::CrossingOutside {
+                    from_fs,
+                    reached_fs: step.reached_fs,
+                    tick_fs,
                 }
-                crossing => crossing,
-            };
-            let commit_fs = match crossing {
-                Some(crossing) if crossing.tick_fs < step.reached_fs => {
+                .into());
+            }
+            let landing_fs = step.crossings.first().map(|crossing| crossing.tick_fs);
+            let commit_fs = match landing_fs {
+                Some(tick_fs) if tick_fs < step.reached_fs => {
                     match checkpoint {
                         Some(checkpoint) => {
                             analog.restore(checkpoint);
-                            let again = analog.advance(from_fs, crossing.tick_fs);
-                            if again.reached_fs != crossing.tick_fs
-                                || again.crossing != Some(crossing)
-                            {
-                                return Err(Error::RestoreMismatch {
-                                    tick_fs: crossing.tick_fs,
-                                }
-                                .into());
+                            let again = analog.advance(from_fs, tick_fs);
+                            if again.reached_fs != tick_fs || again.crossings != step.crossings {
+                                return Err(Error::RestoreMismatch { tick_fs }.into());
                             }
                         }
                         None => {
                             return Err(Error::CrossingPassedWithoutCheckpoint {
-                                tick_fs: crossing.tick_fs,
+                                tick_fs,
                                 reached_fs: step.reached_fs,
                             }
                             .into());
                         }
                     }
-                    crossing.tick_fs
+                    tick_fs
                 }
-                Some(crossing) => crossing.tick_fs,
+                Some(tick_fs) => tick_fs,
                 None => step.reached_fs,
             };
             self.now_fs = commit_fs;
             summary.commits += 1;
-            summary.crossings += usize::from(crossing.is_some());
+            summary.crossings += usize::from(landing_fs.is_some());
             while self
                 .pending_breakpoints
                 .first()
@@ -524,8 +557,7 @@ impl Coordinator {
             {
                 self.pending_breakpoints.pop_first();
             }
-            let deltas = self.settle(digital, analog, commit_fs)?;
-            summary.max_deltas = summary.max_deltas.max(deltas);
+            self.exchange(digital, analog, commit_fs);
             committed(digital, analog)?;
         }
         summary.final_fs = self.now_fs;
@@ -541,7 +573,8 @@ impl Coordinator {
     /// engine solves the initial state; the receivers' regions are compared
     /// with the inputs the digital side already sees and any change settles
     /// as one batch; and the last three steps repeat while that changed any
-    /// driver's port.
+    /// driver's port. This is the one place where a tick settles more than
+    /// once.
     fn initialise<D: DigitalEngine, A: AnalogEngine>(
         &mut self,
         digital: &mut D,
@@ -606,60 +639,65 @@ impl Coordinator {
         if let Some(&breakpoint_fs) = self.pending_breakpoints.first() {
             horizon_fs = horizon_fs.min(breakpoint_fs);
         }
+        if let Some(due_fs) = self.pending_fs {
+            horizon_fs = horizon_fs.min(due_fs);
+        }
         Ok(horizon_fs)
     }
 
-    /// Exchange boundary values at `now_fs` until neither side changes. Each
-    /// level change the analog side has not shown yet is delivered first and
-    /// in order; only then is the level it reports now compared.
-    fn settle<D: DigitalEngine, A: AnalogEngine>(
+    /// Exchange boundary values once at `now_fs`, the tick the analog engine
+    /// has just committed.
+    ///
+    /// A level the analog side shows that the digital side has not seen is
+    /// queued for the first grid tick at or after the landing. On a grid tick
+    /// the batch that is due is delivered before the design settles once,
+    /// and the settled outputs are applied to the drivers; a level change
+    /// that causes is queued for the next grid tick. Off the grid nothing is
+    /// shown to the digital engine.
+    fn exchange<D: DigitalEngine, A: AnalogEngine>(
         &mut self,
         digital: &mut D,
         analog: &mut A,
         now_fs: u64,
-    ) -> Result<u32, Error> {
-        let limit = self.options.max_deltas.get();
-        let mut deltas = 0;
-        let mut levels_stale = true;
-        loop {
-            self.run_digital(digital, analog, now_fs);
-            let mut changed = false;
-            let outputs = digital.outputs();
-            if outputs != self.outputs {
-                self.outputs = outputs;
-                analog.apply_outputs(now_fs, &self.outputs);
-                levels_stale = true;
-                changed = true;
-            }
-            if !levels_stale {
-                return Ok(deltas);
-            }
-            if deltas >= limit {
-                return Err(Error::ConvergenceLimit {
-                    tick_fs: now_fs,
-                    limit,
-                });
-            }
-            match analog.take_level_change() {
-                Some(levels) => {
-                    self.levels = levels;
-                    digital.drive_inputs(now_fs, &self.levels);
-                    changed = true;
-                }
-                None => {
-                    levels_stale = false;
-                    let levels = analog.comparator_levels();
-                    if levels != self.levels {
-                        self.levels = levels;
-                        digital.drive_inputs(now_fs, &self.levels);
-                        changed = true;
-                    }
-                }
-            }
-            if changed {
-                deltas += 1;
+    ) {
+        if self.pending_fs.is_none() && analog.comparator_levels() != self.levels {
+            self.pending_fs = Some(self.grid_at_or_after(now_fs));
+        }
+        if !self.on_grid(now_fs) {
+            return;
+        }
+        if self.pending_fs.is_some_and(|due_fs| due_fs <= now_fs) {
+            self.pending_fs = None;
+            let levels = analog.comparator_levels();
+            if levels != self.levels {
+                self.levels = levels;
+                digital.drive_inputs(now_fs, &self.levels);
             }
         }
+        self.run_digital(digital, analog, now_fs);
+        let outputs = digital.outputs();
+        if outputs != self.outputs {
+            self.outputs = outputs;
+            analog.apply_outputs(now_fs, &self.outputs);
+            if self.pending_fs.is_none() && analog.comparator_levels() != self.levels {
+                self.pending_fs = Some(self.grid_after(now_fs));
+            }
+        }
+    }
+
+    /// The first tick of the precision grid at or after `tick_fs`.
+    fn grid_at_or_after(&self, tick_fs: u64) -> u64 {
+        let precision_fs = self.options.precision_fs.get();
+        tick_fs.div_ceil(precision_fs).saturating_mul(precision_fs)
+    }
+
+    /// The first tick of the precision grid after `tick_fs`.
+    fn grid_after(&self, tick_fs: u64) -> u64 {
+        self.grid_at_or_after(tick_fs.saturating_add(1))
+    }
+
+    fn on_grid(&self, tick_fs: u64) -> bool {
+        tick_fs.is_multiple_of(self.options.precision_fs.get())
     }
 }
 
@@ -675,27 +713,12 @@ mod tests {
         }
     }
 
+    /// A comparator that crosses resolves to One from x, then alternates.
     fn toggle(level: Logic) -> Logic {
         match level {
             Logic::One => Logic::Zero,
             _ => Logic::One,
         }
-    }
-
-    fn zero() -> Vec<Logic> {
-        vec![Logic::Zero]
-    }
-
-    fn one() -> Vec<Logic> {
-        vec![Logic::One]
-    }
-
-    fn x() -> Vec<Logic> {
-        vec![Logic::X]
-    }
-
-    fn xx() -> Vec<Logic> {
-        vec![Logic::X, Logic::X]
     }
 
     type Combine = fn(&[Logic], bool) -> Vec<Logic>;
@@ -718,6 +741,22 @@ mod tests {
         } else {
             vec![invert(inputs[0])]
         }
+    }
+
+    fn zero() -> Vec<Logic> {
+        vec![Logic::Zero]
+    }
+
+    fn one() -> Vec<Logic> {
+        vec![Logic::One]
+    }
+
+    fn x() -> Vec<Logic> {
+        vec![Logic::X]
+    }
+
+    fn xx() -> Vec<Logic> {
+        vec![Logic::X, Logic::X]
     }
 
     /// Runs the given events in order, flipping `fired` at each one. The
@@ -803,30 +842,80 @@ mod tests {
         }
     }
 
+    /// A register that samples every input at each of its clock edges and
+    /// drives the sampled vector, as a clocked design does.
+    #[derive(Debug)]
+    struct Sampler {
+        edges: Vec<u64>,
+        inputs: Vec<Logic>,
+        sampled: Vec<Logic>,
+        samples: Vec<(u64, Vec<Logic>)>,
+        driven: Vec<(u64, Vec<Logic>)>,
+    }
+
+    impl Sampler {
+        fn new(edges: &[u64], width: usize) -> Self {
+            Self {
+                edges: edges.to_vec(),
+                inputs: vec![Logic::X; width],
+                sampled: vec![Logic::X; width],
+                samples: Vec::new(),
+                driven: Vec::new(),
+            }
+        }
+    }
+
+    impl DigitalEngine for Sampler {
+        fn next_event_fs(&self) -> Option<u64> {
+            self.edges.first().copied()
+        }
+
+        fn run_until(&mut self, until_fs: u64, mut request_breakpoint: impl FnMut(u64)) {
+            while self.edges.first().is_some_and(|&edge| edge <= until_fs) {
+                let edge_fs = self.edges.remove(0);
+                self.sampled = self.inputs.clone();
+                self.samples.push((edge_fs, self.sampled.clone()));
+                request_breakpoint(edge_fs);
+            }
+        }
+
+        fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
+            self.driven.push((at_fs, inputs.to_vec()));
+            self.inputs = inputs.to_vec();
+        }
+
+        fn outputs(&self) -> Vec<Logic> {
+            self.sampled.clone()
+        }
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct AnalogState {
         time_fs: u64,
         levels: Vec<Logic>,
         outputs: Vec<Logic>,
-        wakeup: Option<(u64, Vec<Vec<Logic>>)>,
-        unshown: Vec<Vec<Logic>>,
+        wakeup: Option<(u64, Vec<Logic>)>,
     }
 
-    /// Toggles comparator `comparator` at each `(tick, comparator)` crossing.
-    /// A conservative engine stops at the first crossing inside the proposal;
-    /// a speculative one runs to the proposal's end. `advances` records every
-    /// proposal `(from, until)`.
+    /// Toggles comparator `comparator` at each `(tick, comparator)` crossing
+    /// and shows the levels of a timer at its deadline. A landing is the
+    /// earliest crossing tick in the proposal, and its set holds every
+    /// comparator crossing there. A conservative engine stops at the first
+    /// landing; a speculative one runs to the proposal's end. `advances`
+    /// records every proposal `(from, until)`.
     #[derive(Debug)]
     struct MockAnalog {
         state: AnalogState,
         crossings: Vec<(u64, usize)>,
         wired: bool,
         speculative: bool,
+        /// The negative control: on a shared landing, report and apply only
+        /// the lowest-index comparator.
+        lowest_only: bool,
         checkpointable: bool,
         restore_noop: bool,
         step_override: Option<AnalogStep>,
         sticky_wakeup: Option<u64>,
-        endless_changes: bool,
         advances: Vec<(u64, u64)>,
         initialised: Vec<Vec<Logic>>,
         applied: Vec<(u64, Vec<Logic>)>,
@@ -842,16 +931,15 @@ mod tests {
                     levels: vec![Logic::X; comparators],
                     outputs: vec![Logic::Z; comparators],
                     wakeup: None,
-                    unshown: Vec::new(),
                 },
                 crossings: Vec::new(),
                 wired: false,
                 speculative: false,
+                lowest_only: false,
                 checkpointable: false,
                 restore_noop: false,
                 step_override: None,
                 sticky_wakeup: None,
-                endless_changes: false,
                 advances: Vec::new(),
                 initialised: Vec::new(),
                 applied: Vec::new(),
@@ -887,6 +975,11 @@ mod tests {
             self
         }
 
+        fn lowest_only(mut self) -> Self {
+            self.lowest_only = true;
+            self
+        }
+
         fn with_step_override(mut self, step: AnalogStep) -> Self {
             self.step_override = Some(step);
             self
@@ -897,10 +990,10 @@ mod tests {
             self
         }
 
-        /// Arm a timer at `tick_fs` that shows the nonempty `levels` in order
-        /// once the engine reaches it, as a receiver's expiry followed by a
-        /// sample at the same tick does. Its last level is the level left.
-        fn with_wakeup(mut self, tick_fs: u64, levels: Vec<Vec<Logic>>) -> Self {
+        /// Arm a timer at `tick_fs` that shows `levels` once the engine
+        /// reaches it, as a receiver's expiry does. Its level is the level
+        /// left.
+        fn with_wakeup(mut self, tick_fs: u64, levels: Vec<Logic>) -> Self {
             self.state.wakeup = Some((tick_fs, levels));
             self
         }
@@ -910,17 +1003,7 @@ mod tests {
             self
         }
 
-        fn with_endless_changes(mut self) -> Self {
-            self.endless_changes = true;
-            self
-        }
-    }
-
-    impl AnalogEngine for MockAnalog {
-        type Checkpoint = AnalogState;
-
-        fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
-            self.advances.push((from_fs, until_fs));
+        fn step(&mut self, until_fs: u64) -> AnalogStep {
             if let Some(step) = self.step_override.take() {
                 return step;
             }
@@ -933,10 +1016,10 @@ mod tests {
                     comparator,
                 })
                 .collect();
-            let mut stop_fs = if self.speculative || hits.is_empty() {
-                until_fs
-            } else {
-                hits[0].tick_fs
+            let landing_fs = hits.first().map(|crossing| crossing.tick_fs);
+            let mut stop_fs = match landing_fs {
+                Some(tick_fs) if !self.speculative => tick_fs,
+                _ => until_fs,
             };
             if let Some((tick_fs, _)) = self
                 .state
@@ -946,8 +1029,17 @@ mod tests {
             {
                 stop_fs = stop_fs.min(*tick_fs);
             }
+            let mut crossings: Vec<Crossing> = hits
+                .iter()
+                .filter(|crossing| Some(crossing.tick_fs) == landing_fs)
+                .copied()
+                .collect();
+            crossings.sort_by_key(|crossing| crossing.comparator);
+            if self.lowest_only {
+                crossings.truncate(1);
+            }
             if !self.wired {
-                for crossing in hits.iter().filter(|c| c.tick_fs <= stop_fs) {
+                for crossing in &crossings {
                     let level = &mut self.state.levels[crossing.comparator];
                     *level = toggle(*level);
                 }
@@ -959,14 +1051,22 @@ mod tests {
                 .is_some_and(|(tick_fs, _)| *tick_fs == stop_fs)
             {
                 let (_, levels) = self.state.wakeup.take().expect("armed a line above");
-                self.state.levels = levels.last().cloned().expect("a wakeup shows a level");
-                self.state.unshown.extend(levels);
+                self.state.levels = levels;
             }
             self.state.time_fs = stop_fs;
             AnalogStep {
                 reached_fs: stop_fs,
-                crossing: hits.first().copied(),
+                crossings,
             }
+        }
+    }
+
+    impl AnalogEngine for MockAnalog {
+        type Checkpoint = AnalogState;
+
+        fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+            self.advances.push((from_fs, until_fs));
+            self.step(until_fs)
         }
 
         fn next_wakeup_fs(&self) -> Option<u64> {
@@ -977,13 +1077,6 @@ mod tests {
                 (Some(tick_fs), Some(sticky)) => Some(tick_fs.min(sticky)),
                 (tick_fs, sticky) => tick_fs.or(sticky),
             }
-        }
-
-        fn take_level_change(&mut self) -> Option<Vec<Logic>> {
-            if self.endless_changes {
-                return Some(x());
-            }
-            (!self.state.unshown.is_empty()).then(|| self.state.unshown.remove(0))
         }
 
         fn add_breakpoint(&mut self, at_fs: u64) {
@@ -1016,6 +1109,13 @@ mod tests {
             if !self.restore_noop {
                 self.state = checkpoint;
             }
+        }
+    }
+
+    fn ps(precision_fs: u64) -> Options {
+        Options {
+            precision_fs: NonZeroU64::new(precision_fs).unwrap(),
+            ..Options::default()
         }
     }
 
@@ -1070,7 +1170,6 @@ mod tests {
                 final_fs: 20,
                 commits: 3,
                 crossings: 3,
-                max_deltas: 1,
                 initial_solves: 1
             }
         );
@@ -1091,7 +1190,6 @@ mod tests {
                 final_fs: 100,
                 commits: 4,
                 crossings: 1,
-                max_deltas: 1,
                 initial_solves: 1
             }
         );
@@ -1249,7 +1347,8 @@ mod tests {
         // driver does. The first solve shows the digital side a level it
         // had not seen, which changes its driver, so the initial state is
         // solved again under the new stamp; the second solve changes
-        // nothing further.
+        // nothing further. Each tick settles once: tick zero once after its
+        // batch, and the stop tick once.
         let drives_low_until_high = |inputs: &[Logic], _: bool| {
             vec![match inputs[0] {
                 Logic::One => Logic::One,
@@ -1264,7 +1363,7 @@ mod tests {
         assert_eq!(analog.initialised, [zero(), one()]);
         assert_eq!(analog.applied, [(0, zero()), (0, one())]);
         assert_eq!(digital.driven, [(0, one())]);
-        assert_eq!(digital.run, [0, 0, 20, 20]);
+        assert_eq!(digital.run, [0, 0, 20]);
         assert_eq!(analog.advances, [(0, 20)]);
         assert_eq!(
             summary,
@@ -1272,14 +1371,16 @@ mod tests {
                 final_fs: 20,
                 commits: 1,
                 crossings: 0,
-                max_deltas: 0,
                 initial_solves: 2
             }
         );
     }
 
     #[test]
-    fn same_tick_feedback_settles_in_a_bounded_number_of_deltas() {
+    fn same_tick_feedback_settles_with_one_exchange() {
+        // The buffer feeds the crossing straight back to the driver, and
+        // the mock's comparator does not move again: one batch and one
+        // settle at the crossing tick carry the whole exchange.
         let mut digital = MockDigital::new(&[], buffer);
         let mut analog = MockAnalog::new(1).with_crossings(&[(10, 0)]);
         let summary = Coordinator::new(Options::default())
@@ -1291,12 +1392,164 @@ mod tests {
                 final_fs: 20,
                 commits: 2,
                 crossings: 1,
-                max_deltas: 2,
                 initial_solves: 1
             }
         );
         assert_eq!(digital.driven, [(0, x()), (10, one())]);
         assert_eq!(analog.applied, [(0, x()), (10, one())]);
+        assert_eq!(digital.run, [0, 0, 10, 20]);
+    }
+
+    #[test]
+    fn a_batch_is_applied_before_the_design_events_of_its_tick() {
+        // Contract 4.6: a clock edge on the landing tick samples the level
+        // the crossing produced, not the one it had before, and the ramp it
+        // commands starts at that tick.
+        let mut digital = Sampler::new(&[20], 1);
+        let mut analog = MockAnalog::new(1).with_crossings(&[(20, 0)]);
+        let summary = Coordinator::new(Options::default())
+            .run_to(&mut digital, &mut analog, 20)
+            .unwrap();
+        assert_eq!(digital.samples, [(20, one())]);
+        assert_eq!(digital.driven, [(0, x()), (20, one())]);
+        assert_eq!(analog.applied, [(0, x()), (20, one())]);
+        assert_eq!((summary.commits, summary.crossings), (1, 1));
+    }
+
+    /// What a clock with an edge at tick 20 sees of a landing at tick 20.
+    fn clock_sees(analog: MockAnalog) -> Vec<(u64, Vec<Logic>)> {
+        let mut analog = analog;
+        let mut digital = Sampler::new(&[20], 2);
+        Coordinator::new(Options::default())
+            .run_to(&mut digital, &mut analog, 30)
+            .unwrap();
+        assert_eq!(digital.driven[0], (0, xx()), "tick zero is batched too");
+        digital.samples
+    }
+
+    #[test]
+    fn comparators_that_cross_together_are_both_seen_by_a_clock_at_their_landing() {
+        // Contract 4.6, coincident inputs: two watches reach their target
+        // sides on one landing at a clock edge, and the clock sees both.
+        let both = || vec![Logic::One, Logic::One];
+        assert_eq!(
+            clock_sees(MockAnalog::new(2).with_crossings(&[(20, 0), (20, 1)])),
+            [(20, both())]
+        );
+        // The set does not depend on the order the engine lists it in.
+        assert_eq!(
+            clock_sees(MockAnalog::new(2).with_crossings(&[(20, 1), (20, 0)])),
+            [(20, both())]
+        );
+    }
+
+    #[test]
+    fn an_engine_that_reports_only_the_lowest_comparator_of_a_landing_loses_the_other() {
+        // Negative control for the test above. The coordinator shows the
+        // levels the engine reports, so it cannot tell; an engine double
+        // that, on the shared landing, reports and applies only comparator 0
+        // leaves the clock seeing x on its second input, and the assertion
+        // of that test fails on it. Dropping the index from the record alone
+        // changes nothing, since the levels come from comparator_levels.
+        let seen = clock_sees(
+            MockAnalog::new(2)
+                .with_crossings(&[(20, 0), (20, 1)])
+                .lowest_only(),
+        );
+        assert_eq!(seen, [(20, vec![Logic::One, Logic::X])]);
+        assert_ne!(seen, [(20, vec![Logic::One, Logic::One])]);
+    }
+
+    #[test]
+    fn a_landing_between_grid_ticks_is_delivered_at_the_next_grid_tick() {
+        // Contract 4.6: 1 ps precision, a clock at 2 ps and a receiver with
+        // zero delay. A crossing solved at 1.4 ps or at 1.6 ps lands there,
+        // the analog then commits at 2 ps, and the input is applied before
+        // the clock samples it: the responding ramp starts at 2 ps. One
+        // solved at exactly 2 ps is due there too, the limit included, and
+        // one at 2.1 ps waits for the clock at 3 ps.
+        let clock_at = |edges: &[u64]| Sampler::new(edges, 1);
+        let again = one();
+        for (crossing_fs, due_fs, advances, samples) in [
+            (
+                1_400,
+                2_000,
+                vec![(0, 2_000), (1_400, 2_000), (2_000, 3_000), (3_000, 4_000)],
+                vec![(2_000, again.clone()), (3_000, again.clone())],
+            ),
+            (
+                1_600,
+                2_000,
+                vec![(0, 2_000), (1_600, 2_000), (2_000, 3_000), (3_000, 4_000)],
+                vec![(2_000, again.clone()), (3_000, again.clone())],
+            ),
+            (
+                2_000,
+                2_000,
+                vec![(0, 2_000), (2_000, 3_000), (3_000, 4_000)],
+                vec![(2_000, again.clone()), (3_000, again.clone())],
+            ),
+            (
+                2_100,
+                3_000,
+                vec![(0, 2_000), (2_000, 3_000), (2_100, 3_000), (3_000, 4_000)],
+                vec![(2_000, x()), (3_000, again.clone())],
+            ),
+        ] {
+            let mut digital = clock_at(&[2_000, 3_000]);
+            let mut analog = MockAnalog::new(1).with_crossings(&[(crossing_fs, 0)]);
+            let summary = Coordinator::new(ps(1_000))
+                .run_to(&mut digital, &mut analog, 4_000)
+                .unwrap();
+            assert_eq!(digital.driven, [(0, x()), (due_fs, one())], "{crossing_fs}");
+            assert_eq!(digital.samples, samples, "{crossing_fs}");
+            assert_eq!(
+                analog.applied.last(),
+                Some(&(due_fs, one())),
+                "{crossing_fs}"
+            );
+            assert_eq!(analog.advances, advances, "{crossing_fs}");
+            assert_eq!(summary.final_fs, 4_000);
+        }
+
+        // A speculative engine passes the 1.4 ps landing, is rewound and
+        // re-advances to it; the digital side sees the same batch.
+        let mut digital = clock_at(&[2_000, 3_000]);
+        let mut analog = MockAnalog::new(1)
+            .with_crossings(&[(1_400, 0)])
+            .speculative()
+            .checkpointable();
+        Coordinator::new(ps(1_000))
+            .run_to(&mut digital, &mut analog, 4_000)
+            .unwrap();
+        assert_eq!(digital.driven, [(0, x()), (2_000, one())]);
+        assert_eq!(analog.restores, 1);
+        assert_eq!(
+            analog.advances,
+            [
+                (0, 2_000),
+                (0, 1_400),
+                (1_400, 2_000),
+                (2_000, 3_000),
+                (3_000, 4_000)
+            ]
+        );
+
+        // With no design event at all, the delivery tick still bounds the
+        // horizon, so the level is shown at 2 ps and the clock-free run
+        // settles there.
+        let mut digital = MockDigital::new(&[], buffer);
+        let mut analog = MockAnalog::new(1).with_crossings(&[(1_400, 0)]);
+        let summary = Coordinator::new(ps(1_000))
+            .run_to(&mut digital, &mut analog, 4_000)
+            .unwrap();
+        assert_eq!(digital.driven, [(0, x()), (2_000, one())]);
+        assert_eq!(analog.applied, [(0, x()), (2_000, one())]);
+        assert_eq!(
+            analog.advances,
+            [(0, 4_000), (1_400, 2_000), (2_000, 4_000)]
+        );
+        assert_eq!((summary.commits, summary.crossings), (3, 1));
     }
 
     #[test]
@@ -1311,11 +1564,26 @@ mod tests {
     }
 
     #[test]
+    fn a_digital_event_off_the_precision_grid_is_never_run() {
+        // The coordinator runs the digital engine on its grid only. An event
+        // between grid ticks is committed on the analog side and then stops
+        // the run as an event left behind.
+        let mut digital = MockDigital::new(&[1_500], toggled_output);
+        let mut analog = MockAnalog::new(1);
+        let error = Coordinator::new(ps(1_000))
+            .run_to(&mut digital, &mut analog, 4_000)
+            .unwrap_err();
+        assert_eq!(error, Error::StaleDigitalEvent { tick_fs: 1_500 });
+        assert_eq!(analog.advances, [(0, 1_500)]);
+        assert!(digital.run.iter().all(|&tick_fs| tick_fs == 0));
+    }
+
+    #[test]
     fn a_wakeup_is_one_of_the_ticks_the_horizon_stops_at() {
         let mut digital = MockDigital::new(&[30, 70], toggled_output);
         let mut analog = MockAnalog::new(1)
             .with_crossings(&[(50, 0)])
-            .with_wakeup(17, vec![one()]);
+            .with_wakeup(17, one());
         let summary = Coordinator::new(Options::default())
             .run_to(&mut digital, &mut analog, 100)
             .unwrap();
@@ -1331,7 +1599,7 @@ mod tests {
     #[test]
     fn a_wakeup_settles_the_digital_feedback_at_its_tick() {
         let mut digital = MockDigital::new(&[], buffer);
-        let mut analog = MockAnalog::new(1).with_wakeup(15, vec![one()]);
+        let mut analog = MockAnalog::new(1).with_wakeup(15, one());
         let summary = Coordinator::new(Options::default())
             .run_to(&mut digital, &mut analog, 100)
             .unwrap();
@@ -1344,24 +1612,9 @@ mod tests {
                 final_fs: 100,
                 commits: 2,
                 crossings: 0,
-                max_deltas: 2,
                 initial_solves: 1
             }
         );
-    }
-
-    #[test]
-    fn level_changes_from_one_tick_reach_the_digital_side_in_order() {
-        let mut digital = MockDigital::new(&[], buffer);
-        let mut analog = MockAnalog::new(1).with_wakeup(15, vec![one(), x()]);
-        let summary = Coordinator::new(Options::default())
-            .run_to(&mut digital, &mut analog, 100)
-            .unwrap();
-        assert_eq!(analog.advances, [(0, 15), (15, 100)]);
-        assert_eq!(digital.driven, [(0, x()), (15, one()), (15, x())]);
-        assert_eq!(analog.applied, [(0, x()), (15, one()), (15, x())]);
-        assert_eq!(digital.outputs(), x());
-        assert_eq!((summary.max_deltas, summary.initial_solves), (3, 1));
     }
 
     #[test]
@@ -1376,62 +1629,42 @@ mod tests {
     }
 
     #[test]
-    fn unending_level_changes_report_their_convergence_limit() {
-        // Tick zero is the initialisation, so the delta limit is reported at
-        // the first tick settled afterwards.
-        let mut digital = MockDigital::new(&[], buffer);
-        let mut analog = MockAnalog::new(1).with_endless_changes();
-        let options = Options {
-            max_deltas: NonZeroU32::new(4).unwrap(),
-            ..Options::default()
-        };
-        let error = Coordinator::new(options)
-            .run_to(&mut digital, &mut analog, 10)
-            .unwrap_err();
-        assert_eq!(
-            error,
-            Error::ConvergenceLimit {
-                tick_fs: 10,
-                limit: 4
-            }
-        );
-        assert_eq!(analog.initialised, [x()]);
-        assert_eq!(digital.driven.len(), 5);
-        assert_eq!(analog.advances, [(0, 10)]);
-    }
-
-    #[test]
-    fn a_zero_delay_feedback_loop_reports_its_convergence_limit() {
-        // At tick zero the inverter and the wire agree on x. The level the
-        // wakeup shows at tick 10 starts a loop that never settles there.
-        let mut digital = MockDigital::new(&[], inverter);
-        let mut analog = MockAnalog::new(1).wired().with_wakeup(10, vec![one()]);
-        let options = Options {
-            max_deltas: NonZeroU32::new(4).unwrap(),
-            ..Options::default()
-        };
-        let error = Coordinator::new(options)
-            .run_to(&mut digital, &mut analog, 20)
-            .unwrap_err();
-        assert_eq!(
-            error,
-            Error::ConvergenceLimit {
-                tick_fs: 10,
-                limit: 4
-            }
-        );
-        assert_eq!(analog.initialised, [x()]);
-        assert_eq!(
-            digital.driven,
-            [
-                (0, x()),
-                (10, one()),
-                (10, zero()),
-                (10, one()),
-                (10, zero())
-            ]
-        );
-        assert_eq!(analog.advances, [(0, 10)]);
+    fn a_zero_delay_feedback_loop_advances_one_grid_tick_per_change() {
+        // At tick zero the inverter and the wire agree on x, so the run
+        // starts. The level the wakeup shows at `first` starts a loop that
+        // never settles at one tick: the inverter's output at that tick is
+        // the wire's level at the next. Under the contract each tick settles
+        // once and a change the settle causes is due at the next grid tick,
+        // so the loop advances one grid tick per change until the stop tick.
+        // It neither hangs nor reports a convergence error, at 1 fs and at
+        // 1 ps precision.
+        for (precision_fs, first_fs) in [(1, 10), (1_000, 10_000)] {
+            let stop_fs = 2 * first_fs;
+            let mut digital = MockDigital::new(&[], inverter);
+            let mut analog = MockAnalog::new(1).wired().with_wakeup(first_fs, one());
+            let summary = Coordinator::new(ps(precision_fs))
+                .run_to(&mut digital, &mut analog, stop_fs)
+                .unwrap();
+            let expected: Vec<(u64, Vec<Logic>)> = (first_fs..=stop_fs)
+                .step_by(precision_fs as usize)
+                .enumerate()
+                .map(|(index, tick_fs)| (tick_fs, if index % 2 == 0 { one() } else { zero() }))
+                .collect();
+            let mut driven = vec![(0, x())];
+            driven.extend(expected);
+            assert_eq!(digital.driven, driven, "precision {precision_fs}");
+            assert_eq!(analog.initialised, [x()]);
+            assert_eq!(
+                summary,
+                RunSummary {
+                    final_fs: stop_fs,
+                    commits: 1 + (stop_fs - first_fs) as usize / precision_fs as usize,
+                    crossings: 0,
+                    initial_solves: 1
+                },
+                "precision {precision_fs}"
+            );
+        }
     }
 
     #[test]
@@ -1440,7 +1673,7 @@ mod tests {
             (
                 AnalogStep {
                     reached_fs: 0,
-                    crossing: None,
+                    crossings: Vec::new(),
                 },
                 Error::AnalogStoppedOutside {
                     from_fs: 0,
@@ -1451,7 +1684,7 @@ mod tests {
             (
                 AnalogStep {
                     reached_fs: 101,
-                    crossing: None,
+                    crossings: Vec::new(),
                 },
                 Error::AnalogStoppedOutside {
                     from_fs: 0,
@@ -1462,10 +1695,10 @@ mod tests {
             (
                 AnalogStep {
                     reached_fs: 50,
-                    crossing: Some(Crossing {
+                    crossings: vec![Crossing {
                         tick_fs: 60,
                         comparator: 0,
-                    }),
+                    }],
                 },
                 Error::CrossingOutside {
                     from_fs: 0,
@@ -1476,10 +1709,16 @@ mod tests {
             (
                 AnalogStep {
                     reached_fs: 50,
-                    crossing: Some(Crossing {
-                        tick_fs: 0,
-                        comparator: 0,
-                    }),
+                    crossings: vec![
+                        Crossing {
+                            tick_fs: 50,
+                            comparator: 0,
+                        },
+                        Crossing {
+                            tick_fs: 0,
+                            comparator: 1,
+                        },
+                    ],
                 },
                 Error::CrossingOutside {
                     from_fs: 0,
@@ -1490,7 +1729,7 @@ mod tests {
         ];
         for (step, expected) in cases {
             let mut digital = MockDigital::new(&[], toggled_output);
-            let mut analog = MockAnalog::new(1).with_step_override(step);
+            let mut analog = MockAnalog::new(2).with_step_override(step.clone());
             let error = Coordinator::new(Options::default())
                 .run_to(&mut digital, &mut analog, 100)
                 .unwrap_err();
@@ -1513,7 +1752,6 @@ mod tests {
                 final_fs: 10,
                 commits: 1,
                 crossings: 0,
-                max_deltas: 0,
                 initial_solves: 1
             }
         );
@@ -1523,7 +1761,6 @@ mod tests {
                 final_fs: 10,
                 commits: 0,
                 crossings: 0,
-                max_deltas: 0,
                 initial_solves: 0
             }
         );
@@ -1533,15 +1770,15 @@ mod tests {
                 final_fs: 40,
                 commits: 2,
                 crossings: 0,
-                max_deltas: 1,
                 initial_solves: 0
             }
         );
         assert_eq!(analog.advances, [(0, 10), (10, 30), (30, 40)]);
         assert_eq!(coordinator.now_fs(), 40);
-        // The run is initialised once: a later call only settles its resume tick.
+        // The run is initialised once, and each committed tick is settled
+        // once: a later call resumes without settling its resume tick.
         assert_eq!(analog.initialised, [zero()]);
-        assert_eq!(digital.run, [0, 0, 10, 10, 10, 10, 30, 30, 40, 40]);
+        assert_eq!(digital.run, [0, 0, 10, 30, 40]);
     }
 
     #[test]
@@ -1557,7 +1794,6 @@ mod tests {
                 final_fs: 100,
                 commits: 1,
                 crossings: 0,
-                max_deltas: 1,
                 initial_solves: 1
             }
         );
@@ -1566,18 +1802,42 @@ mod tests {
     }
 
     #[test]
+    fn an_undelivered_change_survives_into_the_next_call() {
+        // A level shown at an off-grid landing waits for its delivery tick
+        // even when the stop comes first.
+        let mut digital = MockDigital::new(&[], buffer);
+        let mut analog = MockAnalog::new(1).with_crossings(&[(1_400, 0)]);
+        let mut coordinator = Coordinator::new(ps(1_000));
+        let first = coordinator
+            .run_to(&mut digital, &mut analog, 1_500)
+            .unwrap();
+        assert_eq!(first.final_fs, 1_500);
+        assert_eq!(digital.driven, [(0, x())]);
+        assert_eq!(analog.applied, [(0, x())]);
+        let rest = coordinator
+            .run_to(&mut digital, &mut analog, 2_500)
+            .unwrap();
+        assert_eq!(rest.final_fs, 2_500);
+        assert_eq!(digital.driven, [(0, x()), (2_000, one())]);
+        assert_eq!(analog.applied, [(0, x()), (2_000, one())]);
+        assert_eq!(
+            analog.advances,
+            [(0, 1_500), (1_400, 1_500), (1_500, 2_000), (2_000, 2_500)]
+        );
+    }
+
+    #[test]
     fn errors_name_their_ticks() {
         let cases = [
-            (
-                Error::ConvergenceLimit { tick_fs: 3, limit: 4 },
-                "boundary state at tick 3 fs did not settle within 4 delta iterations",
-            ),
             (
                 Error::InitialisationLimit { limit: 4 },
                 "initial state at tick 0 fs did not settle within 4 initialisation solves",
             ),
             (
-                Error::CrossingPassedWithoutCheckpoint { tick_fs: 5, reached_fs: 20 },
+                Error::CrossingPassedWithoutCheckpoint {
+                    tick_fs: 5,
+                    reached_fs: 20,
+                },
                 "analog engine passed the crossing at 5 fs up to 20 fs without offering a checkpoint",
             ),
             (

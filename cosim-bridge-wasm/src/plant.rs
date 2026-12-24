@@ -368,7 +368,6 @@ pub struct PlantAnalog {
     out_refs: Vec<OutRef>,
     comp_refs: Vec<CompRef>,
     fresh_samples: Vec<(u64, Vec<f64>)>,
-    unshown_levels: VecDeque<Vec<Logic>>,
     breakpoints: BTreeSet<u64>,
     crossings_by_node: Vec<Vec<CrossingPoint>>,
     runtime_fault: Option<String>,
@@ -637,10 +636,10 @@ impl PlantAnalog {
     }
 
     fn observe_receivers_at(&mut self, at_fs: u64, v_caps: &[f64]) {
-        let mut current = self.comparator_levels();
-        let mut pending_snapshots: Vec<Vec<Logic>> = Vec::new();
-
-        for (comp_idx, &cref) in self.comp_refs.iter().enumerate() {
+        // Each receiver is sampled once at this landing. The coordinator
+        // reads the resulting levels as one batch, so no intermediate level
+        // is queued here (contract 4.6).
+        for &cref in self.comp_refs.iter() {
             match cref {
                 CompRef::E2l(i) => {
                     let node_idx = self.e2ls[i].node_idx;
@@ -651,12 +650,7 @@ impl PlantAnalog {
                         v_dd,
                         v_ss: 0.0,
                     };
-                    if let Err(err) = self.e2ls[i].receiver.sample(at_fs, sample, |_, lvl| {
-                        if current[comp_idx] != lvl {
-                            current[comp_idx] = lvl;
-                            pending_snapshots.push(current.clone());
-                        }
-                    }) {
+                    if let Err(err) = self.e2ls[i].receiver.sample(at_fs, sample, |_, _| {}) {
                         self.runtime_fault.get_or_insert_with(|| {
                             format!("E2L receiver fault at {at_fs} fs: {err}")
                         });
@@ -671,25 +665,12 @@ impl PlantAnalog {
                         v_dd,
                         v_ss: 0.0,
                     };
-                    if let Err(err) = self.bidirs[i].pin.sample(at_fs, sample, |_, lvl| {
-                        if current[comp_idx] != lvl {
-                            current[comp_idx] = lvl;
-                            pending_snapshots.push(current.clone());
-                        }
-                    }) {
+                    if let Err(err) = self.bidirs[i].pin.sample(at_fs, sample, |_, _| {}) {
                         self.runtime_fault.get_or_insert_with(|| {
                             format!("Bidir receiver fault at {at_fs} fs: {err}")
                         });
                     }
                 }
-            }
-        }
-
-        // Only queue multi-event bursts on a single tick; a single change is
-        // picked up directly by `Coordinator::settle` via `comparator_levels()`.
-        if pending_snapshots.len() >= 2 {
-            for snap in pending_snapshots {
-                self.unshown_levels.push_back(snap);
             }
         }
     }
@@ -709,8 +690,10 @@ impl AnalogEngine for PlantAnalog {
             .collect();
 
         // Scan global multiples of `probe_step_fs` in `(from_fs, until_fs]` so
-        // probe knots before any crossing are independent of `until_fs`.
-        let mut crossing: Option<Crossing> = None;
+        // probe knots before any crossing are independent of `until_fs`. The
+        // first landing is the earliest refined tick in a bracket, and its
+        // set holds every comparator that lands there (contract 4.4).
+        let mut crossings: Vec<Crossing> = Vec::new();
         if !self.comp_refs.is_empty() {
             let step = self.probe_step_fs;
             let mut prev_t = from_fs;
@@ -718,7 +701,7 @@ impl AnalogEngine for PlantAnalog {
             loop {
                 let probe_t = next_probe.min(until_fs);
                 if probe_t > prev_t {
-                    let mut earliest_on_bracket: Option<Crossing> = None;
+                    let mut on_bracket: Vec<Crossing> = Vec::new();
                     for (comp_idx, &start_reg) in start_regions.iter().enumerate() {
                         let (node_idx, _, _, _, _, _) = self.comp_meta(comp_idx);
                         let (_, v_probe) =
@@ -740,24 +723,16 @@ impl AnalogEngine for PlantAnalog {
                                     lo = mid;
                                 }
                             }
-                            let candidate = Crossing {
+                            on_bracket.push(Crossing {
                                 tick_fs: hi,
                                 comparator: comp_idx,
-                            };
-                            earliest_on_bracket = Some(match earliest_on_bracket {
-                                Some(best)
-                                    if best.tick_fs < candidate.tick_fs
-                                        || (best.tick_fs == candidate.tick_fs
-                                            && best.comparator <= candidate.comparator) =>
-                                {
-                                    best
-                                }
-                                _ => candidate,
                             });
                         }
                     }
-                    if earliest_on_bracket.is_some() {
-                        crossing = earliest_on_bracket;
+                    if let Some(landing_fs) = on_bracket.iter().map(|c| c.tick_fs).min() {
+                        on_bracket.retain(|c| c.tick_fs == landing_fs);
+                        on_bracket.sort_by_key(|c| c.comparator);
+                        crossings = on_bracket;
                         break;
                     }
                     prev_t = probe_t;
@@ -769,10 +744,12 @@ impl AnalogEngine for PlantAnalog {
             }
         }
 
-        let passed = crossing.filter(|c| self.speculative && c.tick_fs < until_fs);
-        let reached_fs = match (crossing, passed) {
-            (Some(c), None) => c.tick_fs,
-            _ => until_fs,
+        let landing_fs = crossings.first().map(|c| c.tick_fs);
+        let passed = self.speculative && landing_fs.is_some_and(|t| t < until_fs);
+        let reached_fs = if passed {
+            until_fs
+        } else {
+            landing_fs.unwrap_or(until_fs)
         };
 
         // Emit waveform points on global multiples of `sample_grid_fs` in
@@ -793,7 +770,7 @@ impl AnalogEngine for PlantAnalog {
                 .collect();
             let row = self.build_sample_row(pt, &caps_at_pt);
             self.fresh_samples.push((pt, row));
-            if passed.is_none() {
+            if !passed {
                 self.observe_receivers_at(pt, &caps_at_pt);
             }
             if pt == reached_fs {
@@ -806,8 +783,8 @@ impl AnalogEngine for PlantAnalog {
         }
         self.time_fs = reached_fs;
 
-        if passed.is_none() {
-            if let Some(c) = crossing {
+        if !passed {
+            for c in &crossings {
                 let (node_idx, _, _, _, _, _) = self.comp_meta(c.comparator);
                 let v_cross = final_caps[node_idx] + self.node_disturbance_at(node_idx, reached_fs);
                 self.crossings_by_node[node_idx].push(CrossingPoint {
@@ -820,7 +797,7 @@ impl AnalogEngine for PlantAnalog {
 
         AnalogStep {
             reached_fs,
-            crossing,
+            crossings,
         }
     }
 
@@ -890,10 +867,6 @@ impl AnalogEngine for PlantAnalog {
             }
         }
         earliest
-    }
-
-    fn take_level_change(&mut self) -> Option<Vec<Logic>> {
-        self.unshown_levels.pop_front()
     }
 
     fn checkpoint(&self) -> Option<Self::Checkpoint> {
@@ -1442,7 +1415,6 @@ pub fn build_plant(
         out_refs,
         comp_refs,
         fresh_samples: Vec::new(),
-        unshown_levels: VecDeque::new(),
         breakpoints: BTreeSet::new(),
         crossings_by_node,
         runtime_fault: None,

@@ -167,9 +167,10 @@ impl Stream {
         digital.changes.clear();
         digital.values.clear();
 
-        // Keep only the last revision of the newest sample. A subsequent
-        // settle at this tick may report it again. A fresh scheduler checkpoint
-        // will mark these shortened buffers before any speculative advance.
+        // Keep only the last revision of the newest sample. A later
+        // initialisation settle at this tick may report it again. A fresh
+        // scheduler checkpoint will mark these shortened buffers before any
+        // speculative advance.
         let end = analog.ticks.len().saturating_sub(1);
         self.points.write(
             &mut self.raw_body,

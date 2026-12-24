@@ -209,8 +209,9 @@ impl Bidir {
     }
 
     /// Apply the resolved node voltage as one receiver sample in tick order,
-    /// emitting each timer expiry before any change the sample causes.
-    /// Errors change nothing and emit nothing.
+    /// emitting each timer expiry before any change the sample causes, unless
+    /// the sample at the timer's own deadline has ended its condition, as on
+    /// a bare receiver. Errors change nothing and emit nothing.
     pub fn sample(
         &mut self,
         at_fs: u64,

@@ -139,6 +139,7 @@ pre,
   letter-spacing: 0.16em;
   color: var(--neon-orange);
   text-decoration: none;
+  white-space: nowrap;
   text-shadow:
     0 0 6px rgb(255 160 40 / 0.9),
     0 0 24px rgb(255 160 40 / 0.45),
@@ -161,6 +162,7 @@ pre,
   font-size: 0.95rem;
   color: #ffffff;
   text-decoration: none;
+  white-space: nowrap;
 }
 
 .instrument-tag {
@@ -187,10 +189,13 @@ pre,
   background: var(--night-800);
   font-family: var(--mono);
   font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .status-meta {
   color: var(--fog-400);
+  white-space: nowrap;
 }
 
 .status-dot {
@@ -198,6 +203,7 @@ pre,
   height: 7px;
   background: var(--neon-orange);
   display: inline-block;
+  flex-shrink: 0;
 }
 
 .engine-status[data-state="ready"] {
@@ -231,6 +237,8 @@ pre,
   border: 1px solid var(--night-700);
   background: var(--night-900);
   color: var(--fog-200);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .gh-link:hover {
@@ -941,5 +949,69 @@ pre,
 
   .left-pane {
     min-height: 480px;
+  }
+}
+
+@media (max-width: 960px) {
+  .scope-pane {
+    order: -1;
+  }
+
+  .left-pane {
+    min-height: 0;
+  }
+
+  .source-editor {
+    min-height: 220px;
+    max-height: 280px;
+  }
+}
+
+@media (max-width: 680px) {
+  .shell {
+    padding: 0 10px;
+  }
+
+  .topbar {
+    height: auto;
+    min-height: 0;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    padding: 8px 0;
+  }
+
+  .brand-cluster {
+    gap: 6px;
+    flex-wrap: nowrap;
+  }
+
+  .owl-sign {
+    width: 34px;
+    height: 28px;
+  }
+
+  .brand-wordmark {
+    font-size: 0.84rem;
+    letter-spacing: 0.12em;
+  }
+
+  .instrument-id {
+    font-size: 0.86rem;
+  }
+
+  .instrument-tag,
+  .status-meta {
+    display: none;
+  }
+
+  .topbar-right {
+    gap: 5px;
+  }
+
+  .engine-status,
+  .gh-link {
+    padding: 3px 6px;
+    font-size: 10.5px;
+    white-space: nowrap;
   }
 }

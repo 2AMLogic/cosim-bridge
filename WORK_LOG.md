@@ -12,6 +12,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #50**: Bind a validated manifest to connect modules and engine ports
+- **PR #49**: Build workbench waveforms from the traces instead of re-parsing their files
+- **Issue #42** (closed): Bind a validated manifest to connect modules and engine ports
+- **Issue #47** (closed): Build workbench waveforms from the traces instead of re-parsing VCD and rawfile output in cosim-bridge-wasm
 - **PR #46**: Settle once per tick on the precision grid and deliver crossings as one batch
 - **PR #44**: Start a run from a consistent initial state
 - **Issue #41** (closed): Align settling and crossing batches with the co-simulation contract

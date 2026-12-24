@@ -811,6 +811,7 @@ fn a_cosimulation_writes_a_bundle_whose_two_waveform_files_align_to_the_femtosec
             step_count: run.summary.commits as u64,
             breakpoint_count: 10,
             rollback_count: 0,
+            initial_solve_count: 1,
             timescale: Timescale::Femtosecond,
             signal_count: 3,
             change_count: vcd.changes.len() as u64,
@@ -821,13 +822,15 @@ fn a_cosimulation_writes_a_bundle_whose_two_waveform_files_align_to_the_femtosec
     );
     assert_eq!(hex(bundle.summary.manifest_sha256), MANIFEST_SHA256);
     assert_eq!(bundle.json, bundle.summary.to_json());
+    assert_eq!(run.summary.initial_solves, 1);
     for member in [
         "\"schema\": \"cosim-bridge.trace-summary\"".to_owned(),
-        "\"schema_version\": 1".to_owned(),
+        "\"schema_version\": 2".to_owned(),
         format!("\"manifest_sha256\": \"{MANIFEST_SHA256}\""),
         format!("\"step_count\": {}", run.summary.commits),
         "\"breakpoint_count\": 10".to_owned(),
         "\"rollback_count\": 0".to_owned(),
+        "\"initial_solve_count\": 1".to_owned(),
     ] {
         assert!(bundle.json.contains(&member), "{member} in {}", bundle.json);
     }

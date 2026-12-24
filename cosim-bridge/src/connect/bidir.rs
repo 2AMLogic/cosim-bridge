@@ -34,6 +34,13 @@
 //! receiver each keep their own input order, so samples may arrive between
 //! two intents or after the last one. Errors change nothing and emit nothing.
 //!
+//! At tick zero a run starts from its initial state, as section 4.5 of the
+//! co-simulation contract orders: [`Bidir::initialize_driver`] takes the
+//! settled intent as the driver's static stamp, without a ramp, and
+//! [`Bidir::initialize_receiver`] takes the solved node voltage as the
+//! receiver's operating point, so a pulled-up bus reads high from tick zero
+//! rather than after its first glitch filter.
+//!
 //! A multi-bit boundary is one `Bidir` per bit, each on its own electrical
 //! node with its own driver and receiver parameters. Bus DAC and ADC helpers
 //! are compositions of these electrical and logic primitives, one pin per
@@ -94,8 +101,8 @@ impl From<e2l::Error> for Error {
     }
 }
 
-/// A single pin on one shared electrical node, initially released at Z with
-/// its output at X at tick zero.
+/// A single pin on one shared electrical node. Until it is driven or
+/// initialized, it is released at Z with its output at X.
 #[derive(Debug)]
 pub struct Bidir {
     mode: Mode,
@@ -159,13 +166,39 @@ impl Bidir {
         intent: Logic,
         request_breakpoint: impl FnMut(u64),
     ) -> Result<(), Error> {
-        let drive = match (self.mode, intent) {
-            (Mode::OpenDrain, Logic::One) => Logic::Z,
-            _ => intent,
-        };
-        self.driver.drive(at_fs, drive, request_breakpoint)?;
+        self.driver
+            .drive(at_fs, self.staged(intent), request_breakpoint)?;
         self.intent = intent;
         Ok(())
+    }
+
+    /// Take `intent` as the driver's stamp from tick zero, for a run that
+    /// starts from its initial state: mapped through [`Mode`] and applied
+    /// exactly as [`L2eDriver::initialize`] would, so the stamp holds at
+    /// every tick without a ramp or a breakpoint, an `X` follows the driver's
+    /// [`XPolicy`](l2e::XPolicy), and a rejected intent leaves the
+    /// trajectory and the reported intent unchanged.
+    pub fn initialize_driver(&mut self, intent: Logic) -> Result<(), Error> {
+        self.driver.initialize(self.staged(intent))?;
+        self.intent = intent;
+        Ok(())
+    }
+
+    /// Take `sample` as the receiver's operating point at tick zero, exactly
+    /// as [`E2lReceiver::initialize`] would, so the logic the digital side
+    /// reads is the node's region from tick zero. Errors change nothing.
+    pub fn initialize_receiver(&mut self, sample: Sample) -> Result<(), Error> {
+        self.receiver.initialize(sample)?;
+        Ok(())
+    }
+
+    /// The value the output stage drives for an intent. An open-drain stage
+    /// has no pull-up device, so a high intent releases the node like `Z`.
+    fn staged(&self, intent: Logic) -> Logic {
+        match (self.mode, intent) {
+            (Mode::OpenDrain, Logic::One) => Logic::Z,
+            _ => intent,
+        }
     }
 
     /// Run the receiver to `at_fs` without a new sample, emitting each timer
@@ -338,6 +371,123 @@ mod tests {
                 (Logic::Z, stamp(-1.0, 1.0e-9))
             );
         }
+    }
+
+    #[test]
+    fn initialize_driver_stamps_the_settled_intent_statically_in_both_modes() {
+        // Contract 4.5 step 2 through the mode: 0 and z are stamped as on a
+        // bare driver, and a high intent drives a tri-state node but
+        // releases an open-drain one to its pull-up.
+        let (driver, receiver) = parameters();
+        for mode in [Mode::OpenDrain, Mode::TriState] {
+            let mut pin = Bidir::new(mode, driver, receiver).unwrap();
+            pin.initialize_driver(Logic::Zero).unwrap();
+            assert_eq!(
+                (pin.intent(), pin.stamp_at(1_000).unwrap()),
+                (Logic::Zero, stamp(-1.0, 0.25))
+            );
+            pin.initialize_driver(Logic::Z).unwrap();
+            assert_eq!(
+                (pin.intent(), pin.stamp_at(0).unwrap()),
+                (Logic::Z, stamp(-1.0, 1.0e-9))
+            );
+            let high = match mode {
+                Mode::OpenDrain => stamp(-1.0, 1.0e-9),
+                Mode::TriState => stamp(3.0, 0.5),
+            };
+            pin.initialize_driver(Logic::One).unwrap();
+            assert_eq!(
+                (pin.intent(), pin.stamp_at(u64::MAX).unwrap()),
+                (Logic::One, high)
+            );
+            assert_eq!(pin.output(), Logic::X);
+        }
+    }
+
+    #[test]
+    fn an_x_intent_at_tick_zero_follows_the_driver_policy_in_both_modes() {
+        let (driver, receiver) = parameters();
+        for mode in [Mode::OpenDrain, Mode::TriState] {
+            let mut pin = Bidir::new(
+                mode,
+                instant(with_policy(XPolicy::MidRail, driver)),
+                receiver,
+            )
+            .unwrap();
+            pin.initialize_driver(Logic::X).unwrap();
+            assert_eq!(
+                (pin.intent(), pin.stamp_at(0).unwrap()),
+                (Logic::X, stamp(1.0, 0.375))
+            );
+
+            let mut pin = Bidir::new(
+                mode,
+                instant(with_policy(XPolicy::HoldPrevious, driver)),
+                receiver,
+            )
+            .unwrap();
+            pin.initialize_driver(Logic::X).unwrap();
+            assert_eq!(
+                (pin.intent(), pin.stamp_at(0).unwrap()),
+                (Logic::X, stamp(-1.0, 1.0e-9))
+            );
+            pin.initialize_driver(Logic::Zero).unwrap();
+            pin.initialize_driver(Logic::X).unwrap();
+            assert_eq!(
+                (pin.intent(), pin.stamp_at(0).unwrap()),
+                (Logic::X, stamp(-1.0, 0.25))
+            );
+
+            let mut pin =
+                Bidir::new(mode, instant(with_policy(XPolicy::Fault, driver)), receiver).unwrap();
+            assert_eq!(
+                pin.initialize_driver(Logic::X),
+                Err(Error::Driver(l2e::Error::UnknownLogic))
+            );
+            assert_eq!(
+                (pin.intent(), pin.stamp_at(0).unwrap()),
+                (Logic::Z, stamp(-1.0, 1.0e-9))
+            );
+        }
+    }
+
+    #[test]
+    fn initialize_receiver_takes_the_operating_point_and_never_feeds_the_driver() {
+        let (driver, receiver) = parameters();
+        let mut pin = Bidir::new(
+            Mode::TriState,
+            instant(with_policy(XPolicy::Fault, driver)),
+            e2l::Parameters {
+                t_glitch: 5,
+                ..receiver
+            },
+        )
+        .unwrap();
+        pin.initialize_driver(Logic::Zero).unwrap();
+        pin.initialize_receiver(sample(3.0)).unwrap();
+        assert_eq!(
+            (pin.intent(), pin.output(), pin.next_wakeup_fs()),
+            (Logic::Zero, Logic::One, None)
+        );
+        assert_eq!(pin.stamp_at(0).unwrap(), stamp(-1.0, 0.25));
+        // Each re-evaluation starts from X again.
+        pin.initialize_receiver(sample(1.0)).unwrap();
+        assert_eq!(pin.output(), Logic::X);
+        pin.initialize_receiver(sample(-2.0)).unwrap();
+        assert_eq!(pin.output(), Logic::Zero);
+        let mut events = Vec::new();
+        assert_eq!(
+            pin.initialize_receiver(sample(f64::NAN)),
+            Err(Error::Receiver(e2l::Error::InvalidInput))
+        );
+        assert_eq!((pin.intent(), pin.output()), (Logic::Zero, Logic::Zero));
+        pin.advance_to(1, sink(&mut events)).unwrap();
+        assert_eq!(
+            pin.initialize_receiver(sample(3.0)),
+            Err(Error::Receiver(e2l::Error::OutOfOrder))
+        );
+        assert_eq!(pin.output(), Logic::Zero);
+        assert!(events.is_empty());
     }
 
     #[test]

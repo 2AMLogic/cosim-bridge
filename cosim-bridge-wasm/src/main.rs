@@ -154,6 +154,7 @@ pub struct CoordinatorStats {
     pub commits: usize,
     pub crossings: usize,
     pub max_deltas: u32,
+    pub initial_solves: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -162,6 +163,7 @@ pub struct TraceSummaryStats {
     pub step_count: u64,
     pub breakpoint_count: u64,
     pub rollback_count: u64,
+    pub initial_solve_count: u64,
     pub vcd_timescale: &'static str,
     pub signal_count: u64,
     pub change_count: u64,
@@ -575,6 +577,7 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
         step_count: analog_trace.step_count(),
         breakpoint_count: analog_trace.breakpoint_count(),
         rollback_count: analog_trace.rollback_count(),
+        initial_solve_count: analog_trace.initial_solve_count(),
         timescale: vcd_timescale,
         signal_count: digital_trace.signal_count() as u64,
         change_count: digital_trace.change_count() as u64,
@@ -617,12 +620,14 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
                 commits: run_summary.commits,
                 crossings: run_summary.crossings,
                 max_deltas: run_summary.max_deltas,
+                initial_solves: run_summary.initial_solves,
             },
             trace_summary: TraceSummaryStats {
                 final_fs: summary.final_fs,
                 step_count: summary.step_count,
                 breakpoint_count: summary.breakpoint_count,
                 rollback_count: summary.rollback_count,
+                initial_solve_count: summary.initial_solve_count,
                 vcd_timescale: vcd_timescale.as_str(),
                 signal_count: summary.signal_count,
                 change_count: summary.change_count,

@@ -1,6 +1,10 @@
 //! Four-state logic-to-electrical driver. All times are integer femtoseconds.
 //! A digital event selects a Thevenin source and a linear ramp in source voltage
 //! and output conductance. The parallel load capacitance stays constant.
+//!
+//! At tick zero the driver takes the value its port settled at as a static
+//! stamp instead, without a ramp, as section 4.5 of the co-simulation
+//! contract orders (see [`L2eDriver::initialize`]).
 
 use super::Logic;
 use std::fmt;
@@ -78,7 +82,8 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// A single pin driver, initially at Z (`v_low` through `r_off`) at tick zero.
+/// A single pin driver. Until it is driven or [`L2eDriver::initialize`] runs,
+/// it holds the Z stamp, `v_low` through `r_off`.
 #[derive(Debug)]
 pub struct L2eDriver {
     params: Parameters,
@@ -151,6 +156,57 @@ impl L2eDriver {
         })
     }
 
+    /// Take `logic` as the stamp from tick zero, for a run that starts from
+    /// its initial state: the value the digital side settled at is applied
+    /// as section 4.5 of the co-simulation contract orders, so the stamp
+    /// holds at every tick, no ramp runs and no breakpoint is wanted.
+    ///
+    /// The value selects its stamp as in [`Self::drive`]: `Zero`, `One` and
+    /// `Z` give the driven and off stamps, and an `X` follows the
+    /// [`XPolicy`], so `HoldPrevious` keeps the target that stands, the off
+    /// stamp of a driver that was neither driven nor initialized, and
+    /// `Fault` is rejected with [`Error::UnknownLogic`].
+    ///
+    /// Calling it again replaces the stamp, as the initialisation of a run
+    /// restamps every driver from newly settled values. It is in order only
+    /// at tick zero, so a driver that has accepted a later input reports
+    /// [`Error::OutOfOrder`]. Errors change nothing.
+    pub fn initialize(&mut self, logic: Logic) -> Result<(), Error> {
+        if self.last_input_fs > 0 {
+            return Err(Error::OutOfOrder);
+        }
+        let target = self.stamp_for(logic)?;
+        self.last_input_fs = 0;
+        self.start_fs = 0;
+        self.end_fs = 0;
+        self.from = target;
+        self.target = target;
+        Ok(())
+    }
+
+    /// The stamp `logic` selects under the parameters and the X policy.
+    fn stamp_for(&self, logic: Logic) -> Result<Stamp, Error> {
+        let p = &self.params;
+        let (voltage, conductance) = match logic {
+            Logic::Zero => (p.v_low, p.r_out_low.recip()),
+            Logic::One => (p.v_high, p.r_out_high.recip()),
+            Logic::Z => (p.v_low, p.r_off.recip()),
+            Logic::X => match p.x_policy {
+                XPolicy::MidRail => (
+                    p.v_low.midpoint(p.v_high),
+                    p.r_out_low.recip().midpoint(p.r_out_high.recip()),
+                ),
+                XPolicy::HoldPrevious => (self.target.voltage, self.target.conductance),
+                XPolicy::Fault => return Err(Error::UnknownLogic),
+            },
+        };
+        Ok(Stamp {
+            voltage,
+            conductance,
+            c_load: p.c_load,
+        })
+    }
+
     /// Apply an input in timestamp order. A new target starts from the instantaneous
     /// stamp and takes the full rise or fall duration, including after an interruption.
     /// Increasing voltage uses the rise time, decreasing voltage the fall time.
@@ -168,37 +224,19 @@ impl L2eDriver {
         mut request_breakpoint: impl FnMut(u64),
     ) -> Result<(), Error> {
         let from = self.stamp_at(at_fs)?;
-        let p = &self.params;
-        let (voltage, conductance) = match logic {
-            Logic::Zero => (p.v_low, p.r_out_low.recip()),
-            Logic::One => (p.v_high, p.r_out_high.recip()),
-            Logic::Z => (p.v_low, p.r_off.recip()),
-            Logic::X => match p.x_policy {
-                XPolicy::MidRail => (
-                    p.v_low.midpoint(p.v_high),
-                    p.r_out_low.recip().midpoint(p.r_out_high.recip()),
-                ),
-                XPolicy::HoldPrevious => (self.target.voltage, self.target.conductance),
-                XPolicy::Fault => return Err(Error::UnknownLogic),
-            },
-        };
-        let target = Stamp {
-            voltage,
-            conductance,
-            c_load: p.c_load,
-        };
+        let target = self.stamp_for(logic)?;
         if target == self.target {
             self.last_input_fs = at_fs;
             return Ok(());
         }
+        let rising = target.voltage > from.voltage
+            || (target.voltage == from.voltage && target.conductance > from.conductance);
         let duration = if target == from {
             0
-        } else if voltage > from.voltage
-            || (voltage == from.voltage && conductance > from.conductance)
-        {
-            p.t_rise
+        } else if rising {
+            self.params.t_rise
         } else {
-            p.t_fall
+            self.params.t_fall
         };
         let end_fs = at_fs.checked_add(duration).ok_or(Error::TimeOverflow)?;
         self.last_input_fs = at_fs;
@@ -261,6 +299,80 @@ mod tests {
             assert_eq!(driver.stamp_at(at + 1).unwrap(), expected);
         }
         assert_eq!(requests, [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn initialize_takes_each_settled_value_as_a_static_stamp_from_tick_zero() {
+        // Contract 4.5 step 2 and the four-state table of 5.1: 0 is v_low
+        // through r_out_low, 1 is v_high through r_out_high, z is v_low
+        // through r_off, and a mid-rail x is the arithmetic midpoint of the
+        // two voltages and of the two conductances. Each holds from tick
+        // zero: no ramp, so the stamp is the same at every tick.
+        for (logic, expected) in [
+            (Logic::Zero, stamp(-1.0, 0.25)),
+            (Logic::One, stamp(3.0, 0.5)),
+            (Logic::Z, stamp(-1.0, 1.0e-9)),
+            (Logic::X, stamp(1.0, 0.375)),
+        ] {
+            let mut driver = L2eDriver::new(parameters()).unwrap();
+            assert_eq!(driver.stamp_at(0).unwrap(), stamp(-1.0, 1.0e-9));
+            driver.initialize(logic).unwrap();
+            for at in [0, 1, 7, 8, 1_000] {
+                assert_eq!(driver.stamp_at(at).unwrap(), expected, "{logic:?} at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_input_ramps_from_the_static_stamp_and_a_late_initialize_is_out_of_order() {
+        let mut driver = L2eDriver::new(parameters()).unwrap();
+        driver.initialize(Logic::One).unwrap();
+        let mut requests = Vec::new();
+        driver.drive(5, Logic::Zero, |t| requests.push(t)).unwrap();
+        assert_eq!(driver.stamp_at(5).unwrap(), stamp(3.0, 0.5));
+        assert_eq!(driver.stamp_at(6).unwrap(), stamp(1.0, 0.375));
+        assert_eq!(driver.stamp_at(7).unwrap(), stamp(-1.0, 0.25));
+        assert_eq!(requests, [5, 7]);
+        assert_eq!(driver.initialize(Logic::One), Err(Error::OutOfOrder));
+        assert_eq!(driver.stamp_at(8).unwrap(), stamp(-1.0, 0.25));
+    }
+
+    #[test]
+    fn an_x_at_tick_zero_follows_the_policy_under_initialize() {
+        let off = stamp(-1.0, 1.0e-9);
+        for policy in [XPolicy::MidRail, XPolicy::HoldPrevious, XPolicy::Fault] {
+            let mut driver = L2eDriver::new(Parameters {
+                x_policy: policy,
+                ..parameters()
+            })
+            .unwrap();
+            let expected = match policy {
+                XPolicy::MidRail => {
+                    driver.initialize(Logic::X).unwrap();
+                    stamp(1.0, 0.375)
+                }
+                // With no earlier value the target that stands is the off stamp.
+                XPolicy::HoldPrevious => {
+                    driver.initialize(Logic::X).unwrap();
+                    off
+                }
+                // A rejected x leaves the driver as it was.
+                XPolicy::Fault => {
+                    assert_eq!(driver.initialize(Logic::X), Err(Error::UnknownLogic));
+                    off
+                }
+            };
+            assert_eq!(driver.stamp_at(0).unwrap(), expected, "{policy:?}");
+        }
+        // With an earlier value, HoldPrevious keeps that target.
+        let mut driver = L2eDriver::new(Parameters {
+            x_policy: XPolicy::HoldPrevious,
+            ..parameters()
+        })
+        .unwrap();
+        driver.initialize(Logic::One).unwrap();
+        driver.initialize(Logic::X).unwrap();
+        assert_eq!(driver.stamp_at(0).unwrap(), stamp(3.0, 0.5));
     }
 
     #[test]

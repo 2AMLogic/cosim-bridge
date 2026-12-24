@@ -28,6 +28,11 @@
 //! probe coarsely and then submit a refined crossing tick: any tick at or after
 //! the last accepted one is in order. Advancing past a tick commits the
 //! receiver to it, so refine before advancing.
+//!
+//! At tick zero a run starts from its initial state, and the receiver takes its
+//! operating point through [`E2lReceiver::initialize`]: the region rule applies
+//! at once, as section 4.5 of the co-simulation contract orders, where a first
+//! [`E2lReceiver::sample`] would hold a known region behind `t_glitch`.
 
 use super::Logic;
 use std::fmt;
@@ -106,6 +111,9 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// The output an armed timer will produce, and the tick it takes effect.
+/// A glitch candidate or a grace window opened by a sample always has a
+/// target other than the output; only the grace window that
+/// [`E2lReceiver::initialize`] opens at tick zero shares its target.
 #[derive(Clone, Copy, Debug)]
 struct Pending {
     target: Logic,
@@ -166,8 +174,8 @@ impl E2lReceiver {
         self.output
     }
 
-    /// The tick at which the armed timer changes the output, or `None` when
-    /// only another sample can.
+    /// The tick at which the armed timer takes effect, or `None` when only
+    /// another sample can.
     pub fn next_wakeup_fs(&self) -> Option<u64> {
         self.pending.map(|pending| pending.deadline)
     }
@@ -183,6 +191,42 @@ impl E2lReceiver {
             return Err(Error::InvalidThresholds);
         }
         Ok((v_il, v_ih))
+    }
+
+    /// Take `sample` as the receiver's operating point at tick zero, for a
+    /// run that starts from its initial state. The region rule applies at
+    /// once, as section 4.5 of the co-simulation contract orders: a sample at
+    /// or above `v_ih` is One and one at or below `v_il` is Zero, whatever
+    /// `t_glitch` is, with no timer armed. Inside the band the output is X,
+    /// the previous value, and a configured grace window is timed from tick
+    /// zero: its expiry finds the output already X and emits nothing.
+    ///
+    /// Calling it again replaces the result, as the initialisation of a run
+    /// re-evaluates every receiver at a newly solved point; the output then
+    /// starts from X again. It is in order only at tick zero, so a receiver
+    /// that has accepted a sample at a later tick reports [`Error::OutOfOrder`].
+    /// Nothing is emitted. Errors change nothing.
+    pub fn initialize(&mut self, sample: Sample) -> Result<(), Error> {
+        if self.last_fs > 0 {
+            return Err(Error::OutOfOrder);
+        }
+        if !sample.v_in.is_finite() {
+            return Err(Error::InvalidInput);
+        }
+        let (v_il, v_ih) = self.thresholds(sample)?;
+        let level = region(sample.v_in, v_il, v_ih);
+        self.last_fs = 0;
+        self.output = level.unwrap_or(Logic::X);
+        self.pending = None;
+        if level.is_none() {
+            if let Some(grace) = self.params.t_x_grace {
+                self.pending = (grace > 0).then_some(Pending {
+                    target: Logic::X,
+                    deadline: grace,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Run the receiver to `at_fs`, emitting each timer expiry with the exact
@@ -222,13 +266,7 @@ impl E2lReceiver {
             return Err(Error::InvalidInput);
         }
         let (v_il, v_ih) = self.thresholds(sample)?;
-        let level = if sample.v_in >= v_ih {
-            Some(Logic::One)
-        } else if sample.v_in <= v_il {
-            Some(Logic::Zero)
-        } else {
-            None
-        };
+        let level = region(sample.v_in, v_il, v_ih);
         let fired = self.due(at_fs);
         let (output, pending) = match fired {
             Some(fired) => (fired.target, None),
@@ -237,7 +275,7 @@ impl E2lReceiver {
         let pending = self.plan(output, pending, at_fs, level)?;
         self.last_fs = at_fs;
         if let Some(fired) = fired {
-            emit(fired.deadline, fired.target);
+            self.show(fired.deadline, fired.target, &mut emit);
         }
         self.output = output;
         self.pending = pending;
@@ -257,7 +295,10 @@ impl E2lReceiver {
             None => (Logic::X, self.params.t_x_grace),
         };
         if output == target {
-            return Ok(None);
+            // The sample contradicts any candidate for the other level. Only
+            // the grace window opened at tick zero has the output's own
+            // target, and it keeps its deadline.
+            return Ok(pending.filter(|pending| pending.target == target));
         }
         Ok(match (pending, delay) {
             (Some(pending), _) if pending.target == target => Some(pending),
@@ -273,12 +314,33 @@ impl E2lReceiver {
         self.pending.filter(|pending| pending.deadline <= at_fs)
     }
 
+    /// Report `target` taking effect at `deadline` with the exact tick, unless
+    /// the output already holds it: the grace window opened at tick zero
+    /// closes on an output that is X.
+    fn show(&self, deadline: u64, target: Logic, emit: &mut impl FnMut(u64, Logic)) {
+        if self.output != target {
+            emit(deadline, target);
+        }
+    }
+
     fn fire_due(&mut self, at_fs: u64, emit: &mut impl FnMut(u64, Logic)) {
         if let Some(pending) = self.due(at_fs) {
+            self.show(pending.deadline, pending.target, emit);
             self.pending = None;
             self.output = pending.target;
-            emit(pending.deadline, pending.target);
         }
+    }
+}
+
+/// The region of a voltage: One at or above `v_ih`, Zero at or below `v_il`,
+/// and `None` inside the band.
+fn region(v_in: f64, v_il: f64, v_ih: f64) -> Option<Logic> {
+    if v_in >= v_ih {
+        Some(Logic::One)
+    } else if v_in <= v_il {
+        Some(Logic::Zero)
+    } else {
+        None
     }
 }
 
@@ -321,6 +383,136 @@ mod tests {
             receiver.sample(*at, *sample, sink(&mut events)).unwrap();
         }
         events
+    }
+
+    #[test]
+    fn initialize_applies_the_region_rule_at_once_whatever_the_glitch_filter() {
+        // Contract 4.5 step 4: the region rule applies immediately at the
+        // operating point. A first sample would leave a known region
+        // pending until t_glitch has passed.
+        let mut sampled = E2lReceiver::new(Parameters {
+            t_glitch: 5,
+            ..parameters()
+        })
+        .unwrap();
+        let mut events = Vec::new();
+        sampled.sample(0, sample(3.0), sink(&mut events)).unwrap();
+        assert_eq!(
+            (sampled.output(), sampled.next_wakeup_fs()),
+            (Logic::X, Some(5))
+        );
+        for (v_in, level) in [(3.0, Logic::One), (-2.0, Logic::Zero)] {
+            let mut receiver = E2lReceiver::new(Parameters {
+                t_glitch: 5,
+                ..parameters()
+            })
+            .unwrap();
+            receiver.initialize(sample(v_in)).unwrap();
+            assert_eq!(
+                (receiver.output(), receiver.next_wakeup_fs()),
+                (level, None),
+                "at {v_in} V"
+            );
+            // The first transient sample finds the region already in force.
+            receiver.sample(1, sample(v_in), sink(&mut events)).unwrap();
+            assert_eq!(receiver.output(), level);
+        }
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn initialize_inside_the_band_reports_x_and_times_a_grace_window_from_tick_zero() {
+        // X is the previous value inside the band. The window is timed from
+        // tick zero: a sample inside the band at tick 4 keeps the deadline
+        // at 10 rather than moving it to 14, and its expiry finds the output
+        // already X, so it emits nothing.
+        let receiver = || {
+            E2lReceiver::new(Parameters {
+                t_glitch: 5,
+                t_x_grace: Some(10),
+                ..parameters()
+            })
+            .unwrap()
+        };
+        let mut held = receiver();
+        held.initialize(sample(1.0)).unwrap();
+        assert_eq!((held.output(), held.next_wakeup_fs()), (Logic::X, Some(10)));
+        let mut events = Vec::new();
+        held.sample(4, sample(1.5), sink(&mut events)).unwrap();
+        assert_eq!(held.next_wakeup_fs(), Some(10));
+        held.advance_to(10, sink(&mut events)).unwrap();
+        assert_eq!((held.output(), held.next_wakeup_fs()), (Logic::X, None));
+        assert!(events.is_empty());
+
+        // Leaving the band owns the glitch timer instead: a high sample at
+        // tick 4 is a candidate that stays supported until tick 9.
+        let mut left = receiver();
+        left.initialize(sample(1.0)).unwrap();
+        left.sample(4, sample(3.0), sink(&mut events)).unwrap();
+        assert_eq!(left.next_wakeup_fs(), Some(9));
+        left.advance_to(9, sink(&mut events)).unwrap();
+        assert_eq!(events, [(9, Logic::One)]);
+
+        // A zero window has closed at tick zero already.
+        let mut at_once = E2lReceiver::new(Parameters {
+            t_x_grace: Some(0),
+            ..parameters()
+        })
+        .unwrap();
+        at_once.initialize(sample(1.0)).unwrap();
+        assert_eq!(
+            (at_once.output(), at_once.next_wakeup_fs()),
+            (Logic::X, None)
+        );
+    }
+
+    #[test]
+    fn initialize_again_starts_from_x_and_a_late_one_is_out_of_order() {
+        // Each solve of the initialisation re-evaluates the receiver from
+        // X: a point that moves inside the band drops the level it had.
+        let mut receiver = E2lReceiver::new(parameters()).unwrap();
+        receiver.initialize(sample(3.0)).unwrap();
+        assert_eq!(receiver.output(), Logic::One);
+        receiver.initialize(sample(1.0)).unwrap();
+        assert_eq!(receiver.output(), Logic::X);
+        receiver.initialize(sample(-2.0)).unwrap();
+        assert_eq!(receiver.output(), Logic::Zero);
+        let mut events = Vec::new();
+        receiver.advance_to(1, sink(&mut events)).unwrap();
+        assert_eq!(receiver.initialize(sample(3.0)), Err(Error::OutOfOrder));
+        assert_eq!(receiver.output(), Logic::Zero);
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn initialize_rejects_invalid_samples_and_changes_nothing() {
+        let mut receiver = E2lReceiver::new(Parameters {
+            t_glitch: 5,
+            t_x_grace: Some(10),
+            ..parameters()
+        })
+        .unwrap();
+        receiver.initialize(sample(1.0)).unwrap();
+        let before = (receiver.output(), receiver.next_wakeup_fs());
+        for (bad, error) in [
+            (
+                Sample {
+                    v_in: f64::NAN,
+                    ..sample(3.0)
+                },
+                Error::InvalidInput,
+            ),
+            (
+                Sample {
+                    v_dd: -1.0,
+                    ..sample(3.0)
+                },
+                Error::InvalidSupply,
+            ),
+        ] {
+            assert_eq!(receiver.initialize(bad), Err(error));
+            assert_eq!((receiver.output(), receiver.next_wakeup_fs()), before);
+        }
     }
 
     #[test]

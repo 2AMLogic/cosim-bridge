@@ -17,7 +17,7 @@ use cosim_bridge::connect::l2e::{L2eDriver, Stamp, XPolicy};
 use cosim_bridge::connect::Logic;
 use cosim_bridge::manifest::{Direction, Manifest, Profile};
 use cosim_bridge::scheduler::{AnalogEngine, AnalogStep, Crossing, DigitalEngine};
-use cosim_bridge::trace::{AnalogProbe, DigitalProbe, Quantity};
+use cosim_bridge::trace::{AnalogProbe, AnalogTrace, DigitalProbe, Quantity};
 use serde::{Deserialize, Serialize};
 
 const FS_PER_SECOND: f64 = 1.0e15;
@@ -382,17 +382,20 @@ impl PlantAnalog {
         self.breakpoints.iter().copied().collect()
     }
 
-    pub fn build_node_waveforms(&self, ticks_fs: &[u64], rows: &[Vec<f64>]) -> Vec<NodeWaveform> {
+    pub fn build_node_waveforms(&self, trace: &AnalogTrace) -> Vec<NodeWaveform> {
         let bps = self.breakpoints_fs();
         self.nodes
             .iter()
             .enumerate()
             .map(|(idx, node)| {
                 let c_total_f = self.node_total_cap(idx);
-                let mut v_node = Vec::with_capacity(rows.len());
-                let mut v_drv = Vec::with_capacity(rows.len());
-                let mut i_drv_ma = Vec::with_capacity(rows.len());
-                for row in rows {
+                let points = trace.point_count();
+                let mut ticks_fs = Vec::with_capacity(points);
+                let mut v_node = Vec::with_capacity(points);
+                let mut v_drv = Vec::with_capacity(points);
+                let mut i_drv_ma = Vec::with_capacity(points);
+                for (tick_fs, row) in trace.points() {
+                    ticks_fs.push(tick_fs);
                     v_node.push(row[3 * idx]);
                     v_drv.push(row[3 * idx + 1]);
                     i_drv_ma.push(row[3 * idx + 2] * 1.0e3);
@@ -408,7 +411,7 @@ impl PlantAnalog {
                     c_total_f,
                     breakpoints_fs: bps.clone(),
                     crossings: self.crossings_by_node[idx].clone(),
-                    ticks_fs: ticks_fs.to_vec(),
+                    ticks_fs,
                     v_node,
                     v_drv,
                     i_drv_ma,

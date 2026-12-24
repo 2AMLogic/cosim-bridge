@@ -11,12 +11,14 @@
 //!   tick, such as a pulse a design drives inside one settle, stay in
 //!   sequence under one timestamp. A boundary input changes at most once per
 //!   tick: the coordinator delivers its final level as one batch.
+//!   [`DigitalTrace::values`] yields what the file writes, in its order.
 //! - **Analog.** [`AnalogTrace`] holds named node voltages and branch
 //!   currents sampled at ticks and writes them as one real transient plot in
 //!   the SPICE3 rawfile layout that the Nutmeg post-processor and its
 //!   descendants read, with the values in text ([`RawEncoding::Ascii`]) or as
 //!   little-endian IEEE 754 doubles ([`RawEncoding::Binary`]). The point at
-//!   tick `n` has time `n / 1e15` seconds.
+//!   tick `n` has time `n / 1e15` seconds. [`AnalogTrace::points`] yields
+//!   the points the file writes.
 //! - **Sidecar.** [`Summary`] is the run metadata: the SHA-256 of the
 //!   manifest bytes and the initial-solve, step, breakpoint and rollback
 //!   counts, written as JSON under a fixed, versioned schema.
@@ -124,6 +126,14 @@ impl Timescale {
         match self {
             Self::Femtosecond => "1fs",
             Self::Picosecond => "1ps",
+        }
+    }
+
+    /// Femtoseconds in one unit.
+    pub fn unit_fs(self) -> u64 {
+        match self {
+            Self::Femtosecond => 1,
+            Self::Picosecond => 1_000,
         }
     }
 
@@ -437,6 +447,31 @@ impl DigitalTrace {
         self.last_fs
     }
 
+    /// The values the VCD file writes, in its order: the declared value of
+    /// every signal at tick 0, one signal after another, then each recorded
+    /// change at the tick it was recorded at, which the file writes at
+    /// [`Timescale::timestamp`]. A value is its signal's bits, most
+    /// significant bit first, and the index is the signal's position in
+    /// declaration order.
+    pub fn values(&self) -> impl Iterator<Item = (u64, usize, &[Logic])> + '_ {
+        (0..self.signals.len())
+            .map(|index| (0, index, self.signals[index].initial.as_slice()))
+            .chain(self.recorded_changes())
+    }
+
+    /// The recorded changes, in recording order: the tick, the signal's
+    /// index and the value it took.
+    fn recorded_changes(&self) -> impl Iterator<Item = (u64, usize, &[Logic])> + '_ {
+        self.changes
+            .iter()
+            .scan(self.values.as_slice(), |rest, &(tick_fs, index)| {
+                let width = self.signals[index].initial.len();
+                let (value, tail) = rest.split_at(width);
+                *rest = tail;
+                Some((tick_fs, index, value))
+            })
+    }
+
     /// Write the trace as a four-state VCD file. Every signal is a `wire` in
     /// the one scope `cosim`; `$dumpvars` at `#0` lists the declared initial
     /// values, and the changes follow under the timestamps
@@ -492,10 +527,7 @@ impl DigitalTrace {
         timescale: Timescale,
         timestamp: &mut u64,
     ) -> io::Result<()> {
-        let mut values = self.values.as_slice();
-        for &(tick_fs, index) in &self.changes {
-            let (value, rest) = values.split_at(self.signals[index].initial.len());
-            values = rest;
+        for (tick_fs, index, value) in self.recorded_changes() {
             let at = timescale.timestamp(tick_fs);
             if at != *timestamp {
                 writeln!(out, "#{at}")?;
@@ -697,9 +729,25 @@ impl AnalogTrace {
         self.rows().count()
     }
 
+    /// The points the rawfile writes, in time order: the tick and the value
+    /// of every variable, in declaration order, at the last sample taken on
+    /// that tick.
+    pub fn points(&self) -> impl Iterator<Item = (u64, &[f64])> + '_ {
+        self.rows().map(|row| self.point(row))
+    }
+
     /// The rows that are written: the last one of every tick.
     fn rows(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.ticks.len()).filter(|&row| self.ticks.get(row + 1) != Some(&self.ticks[row]))
+    }
+
+    /// The tick and the values of row `row`.
+    fn point(&self, row: usize) -> (u64, &[f64]) {
+        let width = self.variables.len();
+        (
+            self.ticks[row],
+            &self.values[row * width..(row + 1) * width],
+        )
     }
 
     /// Write the trace as one real transient plot in the SPICE3 rawfile
@@ -775,15 +823,10 @@ impl RawPoints {
         encoding: RawEncoding,
         timescale: Timescale,
     ) -> io::Result<()> {
-        let width = trace.variables.len();
         for row in trace.rows().take_while(|&row| row < end_row) {
-            let tick = trace.ticks[row];
+            let (tick, values) = trace.point(row);
             let time = tick as f64 / FS_PER_SECOND;
-            let unit = match timescale {
-                Timescale::Femtosecond => 1,
-                Timescale::Picosecond => 1000,
-            };
-            let vcd_fs = u128::from(timescale.timestamp(tick)) * unit;
+            let vcd_fs = u128::from(timescale.timestamp(tick) * timescale.unit_fs());
             if self.previous.is_some_and(|previous| previous >= time)
                 || !aligned(time, u128::from(tick))
                 || !aligned(time, vcd_fs)
@@ -793,7 +836,6 @@ impl RawPoints {
                     format!("rawfile time precision at {tick} fs cannot preserve ordering and 1 ps alignment"),
                 ));
             }
-            let values = &trace.values[row * width..(row + 1) * width];
             match encoding {
                 RawEncoding::Ascii => {
                     writeln!(out, "{}\t{time:.16e}", self.count)?;

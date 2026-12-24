@@ -22,15 +22,14 @@ use std::process::ExitCode;
 use cosim_bridge::connect::bidir::Mode;
 use cosim_bridge::connect::e2l::{E2lReceiver, Sample, Threshold};
 use cosim_bridge::connect::l2e::XPolicy;
+use cosim_bridge::connect::Logic;
 use cosim_bridge::manifest::{Limits, Manifest, Profile, Report, REPORT_SCHEMA};
 use cosim_bridge::scheduler::{Coordinator, Options};
 use cosim_bridge::trace::{
-    sha256, RawEncoding, RecordingAnalog, RecordingDigital, Summary, Timescale,
+    sha256, DigitalTrace, RawEncoding, RecordingAnalog, RecordingDigital, Summary, Timescale,
 };
 use plant::{build_plant, LaneMeta, NodeWaveform, PlantOverrides, Scenario};
 use serde::{Deserialize, Serialize};
-
-const FS_PER_SECOND: f64 = 1.0e15;
 
 fn main() -> ExitCode {
     let mut input = String::new();
@@ -171,7 +170,6 @@ pub struct TraceSummaryStats {
     pub raw_encoding: &'static str,
     pub variable_count: u64,
     pub point_count: u64,
-    pub raw_binary_bytes: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -319,38 +317,18 @@ fn summarize_bindings(manifest: &Manifest) -> Vec<BindingSummary> {
         .collect()
 }
 
-fn parse_vcd_lanes(
-    vcd_text: &str,
+fn build_digital_lanes(
+    trace: &DigitalTrace,
     metas: &[LaneMeta],
-    unit_fs: u64,
+    timescale: Timescale,
 ) -> Result<Vec<DigitalLane>, String> {
-    let (_, body) = vcd_text
-        .split_once("$enddefinitions $end\n")
-        .ok_or_else(|| "malformed VCD header".to_owned())?;
-    let header = vcd_text
-        .split_once("$enddefinitions $end\n")
-        .map(|(h, _)| h)
-        .unwrap_or("");
-
-    let mut codes: Vec<String> = Vec::new();
-    let mut tokens = header.split_whitespace();
-    while let Some(tok) = tokens.next() {
-        if tok == "$var" {
-            let _wire = tokens.next();
-            let _width = tokens.next();
-            if let Some(code) = tokens.next() {
-                codes.push(code.to_owned());
-            }
-        }
-    }
-    if codes.len() != metas.len() {
+    let signal_count = trace.signal_count();
+    if signal_count != metas.len() {
         return Err(format!(
-            "VCD signal count ({}) did not match lane metadata ({})",
-            codes.len(),
+            "VCD signal count ({signal_count}) did not match lane metadata ({})",
             metas.len()
         ));
     }
-
     let mut lanes: Vec<DigitalLane> = metas
         .iter()
         .map(|m| DigitalLane {
@@ -360,91 +338,22 @@ fn parse_vcd_lanes(
             transitions: Vec::new(),
         })
         .collect();
-
-    let mut current_tick_fs = 0u64;
-    for line in body.lines() {
-        if line.is_empty() || line == "$dumpvars" || line == "$end" {
-            continue;
-        }
-        if let Some(digits) = line.strip_prefix('#') {
-            let ts: u64 = digits
-                .parse()
-                .map_err(|_| format!("invalid VCD timestamp `{line}`"))?;
-            current_tick_fs = ts.saturating_mul(unit_fs);
-            continue;
-        }
-        let (raw_state, code) = match line.strip_prefix('b') {
-            Some(rest) => rest
-                .split_once(' ')
-                .ok_or_else(|| format!("malformed vector VCD change `{line}`"))?,
-            None => line.split_at(1),
-        };
-        if let Some(sig_idx) = codes.iter().position(|c| c == code) {
-            let state = raw_state.to_ascii_uppercase();
-            let list = &mut lanes[sig_idx].transitions;
-            // Replace same-tick initial value or append distinct same-tick transition.
-            if list.len() == 1
-                && list[0].tick_fs == 0
-                && current_tick_fs == 0
-                && list[0].state == state
-            {
-                continue;
-            }
-            list.push(VcdTransition {
-                tick_fs: current_tick_fs,
-                state,
-            });
-        }
+    for (tick_fs, index, value) in trace.values() {
+        let state = value
+            .iter()
+            .map(|bit| match bit {
+                Logic::Zero => '0',
+                Logic::One => '1',
+                Logic::X => 'X',
+                Logic::Z => 'Z',
+            })
+            .collect();
+        lanes[index].transitions.push(VcdTransition {
+            tick_fs: timescale.timestamp(tick_fs) * timescale.unit_fs(),
+            state,
+        });
     }
     Ok(lanes)
-}
-
-fn parse_binary_raw(bytes: &[u8]) -> Result<(Vec<u64>, Vec<Vec<f64>>), String> {
-    let marker = b"\nBinary:\n";
-    let pos = bytes
-        .windows(marker.len())
-        .position(|w| w == marker)
-        .ok_or_else(|| "missing Binary: section in rawfile".to_owned())?;
-    let header = std::str::from_utf8(&bytes[..pos]).map_err(|e| e.to_string())?;
-    let field = |prefix: &str| -> Result<usize, String> {
-        header
-            .lines()
-            .find_map(|l| l.strip_prefix(prefix))
-            .ok_or_else(|| format!("missing `{prefix}` in rawfile"))?
-            .trim()
-            .parse::<usize>()
-            .map_err(|e| e.to_string())
-    };
-    let var_count = field("No. Variables:")?;
-    let pt_count = field("No. Points:")?;
-    let payload = &bytes[pos + marker.len()..];
-    let expected_len = 8 * var_count * pt_count;
-    if payload.len() != expected_len {
-        return Err(format!(
-            "rawfile binary payload length {} != expected {expected_len}",
-            payload.len()
-        ));
-    }
-    let mut ticks = Vec::with_capacity(pt_count);
-    let mut rows = Vec::with_capacity(pt_count);
-    for p in 0..pt_count {
-        let base = p * var_count * 8;
-        let mut t_bytes = [0u8; 8];
-        t_bytes.copy_from_slice(&payload[base..base + 8]);
-        let time_sec = f64::from_le_bytes(t_bytes);
-        let tick_fs = (time_sec * FS_PER_SECOND).round() as u64;
-        ticks.push(tick_fs);
-
-        let mut row = Vec::with_capacity(var_count.saturating_sub(1));
-        for v in 1..var_count {
-            let off = base + v * 8;
-            let mut v_bytes = [0u8; 8];
-            v_bytes.copy_from_slice(&payload[off..off + 8]);
-            row.push(f64::from_le_bytes(v_bytes));
-        }
-        rows.push(row);
-    }
-    Ok((ticks, rows))
 }
 
 pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
@@ -492,10 +401,6 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
     let vcd_timescale = match req.vcd_timescale.trim() {
         "1ps" => Timescale::Picosecond,
         _ => Timescale::Femtosecond,
-    };
-    let vcd_unit_fs = match vcd_timescale {
-        Timescale::Femtosecond => 1,
-        Timescale::Picosecond => 1_000,
     };
 
     let scenario = Scenario::parse(&req.scenario);
@@ -573,11 +478,6 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
         .map_err(|e| e.to_string())?;
     let raw_ascii = String::from_utf8(raw_ascii_bytes).map_err(|e| e.to_string())?;
 
-    let mut raw_binary_bytes = Vec::new();
-    analog_trace
-        .write_raw(&mut raw_binary_bytes, RawEncoding::Binary)
-        .map_err(|e| e.to_string())?;
-
     let summary = Summary {
         manifest_sha256: sha256(req.manifest_text.as_bytes()),
         final_fs,
@@ -594,9 +494,8 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
     };
     let summary_json = summary.to_json();
 
-    let digital_lanes = parse_vcd_lanes(&vcd_text, &built.lane_metas, vcd_unit_fs)?;
-    let (ticks_fs, rows) = parse_binary_raw(&raw_binary_bytes)?;
-    let analog_nodes = analog_plant.build_node_waveforms(&ticks_fs, &rows);
+    let digital_lanes = build_digital_lanes(&digital_trace, &built.lane_metas, vcd_timescale)?;
+    let analog_nodes = analog_plant.build_node_waveforms(&analog_trace);
 
     let supply_domains = manifest
         .supply_domains
@@ -641,7 +540,6 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
                 raw_encoding: summary.raw_encoding.as_str(),
                 variable_count: summary.variable_count,
                 point_count: summary.point_count,
-                raw_binary_bytes: raw_binary_bytes.len(),
             },
             digital_lanes,
             analog_nodes,
@@ -1094,5 +992,44 @@ supply_domain = "io"
             .runtime_error
             .unwrap()
             .contains("unknown logic value under the fault policy"));
+    }
+
+    #[test]
+    fn picosecond_lanes_place_each_change_at_its_vcd_timestamp() {
+        let fs_sim = run_request(&req("cmos_rc", PRESET_CMOS_RC_TOML, true))
+            .unwrap()
+            .simulation
+            .unwrap();
+        let mut ps_req = req("cmos_rc", PRESET_CMOS_RC_TOML, true);
+        ps_req.vcd_timescale = "1ps".to_owned();
+        let ps_sim = run_request(&ps_req).unwrap().simulation.unwrap();
+        assert_eq!(fs_sim.trace_summary.vcd_timescale, "1fs");
+        assert_eq!(ps_sim.trace_summary.vcd_timescale, "1ps");
+        assert_ne!(fs_sim.artifacts.vcd, ps_sim.artifacts.vcd);
+        assert_eq!(fs_sim.artifacts.raw_ascii, ps_sim.artifacts.raw_ascii);
+
+        let ps = Timescale::Picosecond;
+        let mut off_grid = 0;
+        assert_eq!(fs_sim.digital_lanes.len(), ps_sim.digital_lanes.len());
+        for (fs_lane, ps_lane) in fs_sim.digital_lanes.iter().zip(&ps_sim.digital_lanes) {
+            assert_eq!(fs_lane.name, ps_lane.name);
+            assert_eq!(fs_lane.role, ps_lane.role);
+            assert_eq!(fs_lane.width, ps_lane.width);
+            assert_eq!(fs_lane.transitions.len(), ps_lane.transitions.len());
+            for (fs_change, ps_change) in fs_lane.transitions.iter().zip(&ps_lane.transitions) {
+                assert_eq!(fs_change.state, ps_change.state);
+                assert_eq!(
+                    ps_change.tick_fs,
+                    ps.timestamp(fs_change.tick_fs) * ps.unit_fs()
+                );
+                off_grid += usize::from(fs_change.tick_fs % ps.unit_fs() != 0);
+            }
+        }
+        assert!(off_grid > 0, "no change tested the rounding");
+        assert_eq!(fs_sim.analog_nodes.len(), ps_sim.analog_nodes.len());
+        for (fs_node, ps_node) in fs_sim.analog_nodes.iter().zip(&ps_sim.analog_nodes) {
+            assert_eq!(fs_node.ticks_fs, ps_node.ticks_fs);
+            assert_eq!(fs_node.v_node, ps_node.v_node);
+        }
     }
 }

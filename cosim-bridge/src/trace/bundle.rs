@@ -96,6 +96,7 @@ fn summary(
         step_count: analog.step_count(),
         breakpoint_count: analog.breakpoint_count(),
         rollback_count: analog.rollback_count(),
+        initial_solve_count: analog.initial_solve_count(),
         timescale: options.timescale,
         signal_count: digital.signal_count() as u64,
         change_count: digital.change_count() as u64,

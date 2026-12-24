@@ -17,8 +17,8 @@
 //!   little-endian IEEE 754 doubles ([`RawEncoding::Binary`]). The point at
 //!   tick `n` has time `n / 1e15` seconds.
 //! - **Sidecar.** [`Summary`] is the run metadata: the SHA-256 of the
-//!   manifest bytes and the step, breakpoint and rollback counts, written as
-//!   JSON under a fixed, versioned schema.
+//!   manifest bytes and the initial-solve, step, breakpoint and rollback
+//!   counts, written as JSON under a fixed, versioned schema.
 //! - **Recording.** [`RecordingDigital`] and [`RecordingAnalog`] wrap the two
 //!   engines of a [`Coordinator`](crate::scheduler::Coordinator) run and fill
 //!   the two traces in memory. [`write_bundle`]
@@ -35,6 +35,15 @@
 //! consecutive distinct ticks that serialize to the same time, and samples
 //! whose serialized time differs from the tick or its VCD time by over 1 ps.
 //!
+//! # Initial state
+//!
+//! A run starts from the state the coordinator's initialisation solves at
+//! tick zero ([`AnalogEngine::initialize`]). [`RecordingAnalog`] counts one
+//! initial-state solve per call and takes the point the engine reports at
+//! tick 0 afterwards in place of the one it took when recording started, so
+//! the rawfile opens at the solved initial state rather than at the state
+//! the engine was built with.
+//!
 //! # Rollback
 //!
 //! A checkpointing analog engine may integrate past a crossing before the
@@ -50,7 +59,7 @@
 //! optional `$date` section and the rawfile's `Date:` line holds the Unix
 //! epoch. Identical inputs therefore give byte-identical files.
 //!
-//! # Sidecar schema, version 1
+//! # Sidecar schema, version 2
 //!
 //! `summary.json` is one object with these members, in this order:
 //!
@@ -63,13 +72,17 @@
 //! | `step_count` | analog advances that were kept |
 //! | `breakpoint_count` | distinct ticks registered as breakpoints |
 //! | `rollback_count` | checkpoint restores |
+//! | `initial_solve_count` | initial-state solves at tick zero |
 //! | `vcd` | `{ file, timescale, signal_count, change_count }` |
 //! | `raw` | `{ file, encoding, variable_count, point_count }` |
 //!
 //! `timescale` is `1fs` or `1ps` and `encoding` is `ascii` or `binary`.
 //! `variable_count` counts `time` as the rawfile header does. Every other
 //! number is a nonnegative integer. A change to a member's name, meaning or
-//! position raises the version.
+//! position raises the version: version 2 added `initial_solve_count`.
+//!
+//! The counts are those of the [`AnalogTrace`], which [`RecordingAnalog`]
+//! fills.
 
 use crate::connect::Logic;
 use crate::scheduler::{AnalogEngine, AnalogStep, DigitalEngine};
@@ -89,7 +102,7 @@ pub const SUMMARY_FILE: &str = "summary.json";
 /// The sidecar's `schema` member.
 pub const SUMMARY_SCHEMA: &str = "cosim-bridge.trace-summary";
 /// The sidecar's `schema_version` member.
-pub const SUMMARY_SCHEMA_VERSION: u32 = 1;
+pub const SUMMARY_SCHEMA_VERSION: u32 = 2;
 
 const FS_PER_SECOND: f64 = 1.0e15;
 
@@ -543,8 +556,8 @@ pub struct Mark {
     now_fs: u64,
 }
 
-/// Named analog variables sampled at ticks, with the step, breakpoint and
-/// rollback counts of the run that produced them.
+/// Named analog variables sampled at ticks, with the initial-solve, step,
+/// breakpoint and rollback counts of the run that produced them.
 #[derive(Debug, Clone)]
 pub struct AnalogTrace {
     variables: Vec<(String, Quantity)>,
@@ -554,6 +567,7 @@ pub struct AnalogTrace {
     steps: u64,
     breakpoints: BTreeSet<u64>,
     rollbacks: u64,
+    initial_solves: u64,
     now_fs: u64,
 }
 
@@ -579,6 +593,7 @@ impl AnalogTrace {
             steps: 0,
             breakpoints: BTreeSet::new(),
             rollbacks: 0,
+            initial_solves: 0,
             now_fs: 0,
         })
     }
@@ -586,7 +601,8 @@ impl AnalogTrace {
     /// Record one solution point: the value of every variable at `tick_fs`,
     /// in declaration order. Ticks must not decrease. Of several points on
     /// one tick the last is the one written, so time is strictly increasing
-    /// in the rawfile. An error records nothing.
+    /// in the rawfile, and the point the initialisation solves at tick 0
+    /// replaces the initial one. An error records nothing.
     pub fn sample(&mut self, tick_fs: u64, values: &[f64]) -> Result<(), Error> {
         if values.len() != self.variables.len() {
             return Err(Error::WidthMismatch {
@@ -652,6 +668,17 @@ impl AnalogTrace {
     /// Rollbacks so far.
     pub fn rollback_count(&self) -> u64 {
         self.rollbacks
+    }
+
+    /// Count one initial-state solve at tick zero. A rollback never takes
+    /// one back, since the initialisation precedes every checkpoint.
+    pub fn initial_solve(&mut self) {
+        self.initial_solves += 1;
+    }
+
+    /// Initial-state solves at tick zero so far.
+    pub fn initial_solve_count(&self) -> u64 {
+        self.initial_solves
     }
 
     /// The tick the latest kept advance reached, or 0 before the first.
@@ -802,6 +829,8 @@ pub struct Summary {
     pub breakpoint_count: u64,
     /// Checkpoint restores.
     pub rollback_count: u64,
+    /// Initial-state solves at tick zero.
+    pub initial_solve_count: u64,
     /// Time unit of the VCD file.
     pub timescale: Timescale,
     /// Signals in the VCD file.
@@ -817,7 +846,7 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// The sidecar document: schema version 1, members in schema order, two
+    /// The sidecar document: schema version 2, members in schema order, two
     /// spaces of indentation and a final newline.
     pub fn to_json(&self) -> String {
         let digest: String = self
@@ -835,6 +864,7 @@ impl Summary {
                 "  \"step_count\": {steps},\n",
                 "  \"breakpoint_count\": {breakpoints},\n",
                 "  \"rollback_count\": {rollbacks},\n",
+                "  \"initial_solve_count\": {initial_solves},\n",
                 "  \"vcd\": {{\n",
                 "    \"file\": \"{vcd}\",\n",
                 "    \"timescale\": \"{timescale}\",\n",
@@ -856,6 +886,7 @@ impl Summary {
             steps = self.step_count,
             breakpoints = self.breakpoint_count,
             rollbacks = self.rollback_count,
+            initial_solves = self.initial_solve_count,
             vcd = VCD_FILE,
             timescale = self.timescale.as_str(),
             signals = self.signal_count,
@@ -920,7 +951,9 @@ pub trait AnalogProbe {
 
     /// Report every solution point since the last call as its tick and one
     /// value per variable, in time order. The first call reports the initial
-    /// point at tick 0. An engine that is rewound need not take back what it
+    /// point at tick 0, and the call after [`AnalogEngine::initialize`] the
+    /// point that solve settled on at tick 0, which replaces it in the
+    /// trace. An engine that is rewound need not take back what it
     /// reported: the recorder drops the points of the abandoned interval.
     fn drain_samples(&mut self, emit: impl FnMut(u64, &[f64]));
 }
@@ -1066,7 +1099,8 @@ impl<D: DigitalEngine + DigitalProbe> DigitalEngine for RecordingDigital<D> {
 
 /// An [`AnalogEngine`] that records what its inner engine does: the solution
 /// points it reports through [`AnalogProbe`], one step per advance, the
-/// distinct breakpoint ticks, and one rollback per restore.
+/// distinct breakpoint ticks, one initial-state solve per initialisation and
+/// one rollback per restore.
 ///
 /// Its checkpoint is the inner engine's paired with a [`Mark`] of the trace,
 /// so a restore returns the trace to where the checkpoint was taken. A
@@ -1081,7 +1115,8 @@ pub struct RecordingAnalog<A> {
 
 impl<A: AnalogEngine + AnalogProbe> RecordingAnalog<A> {
     /// Start recording `inner` at tick 0, taking its variables and its
-    /// initial point.
+    /// initial point. The point the coordinator's initialisation solves at
+    /// tick 0 then takes that point's place.
     pub fn new(inner: A) -> Result<Self, Error> {
         let variables = inner.variables();
         let named: Vec<(&str, Quantity)> = variables
@@ -1142,6 +1177,12 @@ impl<A: AnalogEngine + AnalogProbe> AnalogEngine for RecordingAnalog<A> {
         self.trace.breakpoint(at_fs);
         self.inner.add_breakpoint(at_fs);
         self.capture();
+    }
+
+    fn initialize(&mut self, outputs: &[Logic]) {
+        self.inner.initialize(outputs);
+        self.capture();
+        self.trace.initial_solve();
     }
 
     fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
@@ -1530,13 +1571,14 @@ mod tests {
     }
 
     #[test]
-    fn the_sidecar_is_schema_version_1_in_a_fixed_member_order() {
+    fn the_sidecar_is_schema_version_2_in_a_fixed_member_order() {
         let summary = Summary {
             manifest_sha256: sha256(b"abc"),
             final_fs: 45_000_123,
             step_count: 17,
             breakpoint_count: 8,
             rollback_count: 4,
+            initial_solve_count: 2,
             timescale: Timescale::Picosecond,
             signal_count: 3,
             change_count: 12,
@@ -1548,12 +1590,13 @@ mod tests {
             summary.to_json(),
             r#"{
   "schema": "cosim-bridge.trace-summary",
-  "schema_version": 1,
+  "schema_version": 2,
   "manifest_sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
   "final_fs": 45000123,
   "step_count": 17,
   "breakpoint_count": 8,
   "rollback_count": 4,
+  "initial_solve_count": 2,
   "vcd": {
     "file": "trace.vcd",
     "timescale": "1ps",
@@ -1673,5 +1716,81 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Reports one point per initial-state solve, at tick 0, and refuses
+    /// every call the default of `initialize` would make.
+    #[derive(Debug, Default)]
+    struct Solving {
+        solves: usize,
+        points: Vec<(u64, f64)>,
+    }
+
+    impl AnalogEngine for Solving {
+        type Checkpoint = ();
+
+        fn initialize(&mut self, _: &[Logic]) {
+            self.solves += 1;
+            self.points.push((0, self.solves as f64));
+        }
+
+        fn advance(&mut self, _: u64, _: u64) -> AnalogStep {
+            unreachable!("this engine is only initialised")
+        }
+
+        fn add_breakpoint(&mut self, _: u64) {}
+
+        fn apply_outputs(&mut self, _: u64, _: &[Logic]) {
+            unreachable!("the trait default must not stand in for the initialisation")
+        }
+
+        fn comparator_levels(&self) -> Vec<Logic> {
+            Vec::new()
+        }
+
+        fn restore(&mut self, _: ()) {}
+    }
+
+    impl AnalogProbe for Solving {
+        fn variables(&self) -> Vec<(String, Quantity)> {
+            vec![("v(node)".to_owned(), Quantity::Voltage)]
+        }
+
+        fn drain_samples(&mut self, mut emit: impl FnMut(u64, &[f64])) {
+            for (at_fs, value) in self.points.drain(..) {
+                emit(at_fs, &[value]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_recorder_forwards_each_initial_solve_and_keeps_the_last_solved_point() {
+        // The point taken when recording starts is the state the engine was
+        // built with; the last point solved at tick 0 replaces it in the
+        // rawfile, and each solve is counted.
+        let mut engine = Solving::default();
+        engine.points.push((0, -1.0));
+        let mut analog = RecordingAnalog::new(engine).unwrap();
+        analog.initialize(&[]);
+        analog.initialize(&[]);
+        let (engine, trace) = analog.finish().unwrap();
+        assert_eq!(engine.solves, 2);
+        assert_eq!(trace.initial_solve_count(), 2);
+        assert_eq!(trace.point_count(), 1);
+        let mut bytes = Vec::new();
+        trace.write_raw(&mut bytes, RawEncoding::Binary).unwrap();
+        let marker = b"\nBinary:\n";
+        let at = bytes
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .unwrap()
+            + marker.len();
+        let point: Vec<f64> = bytes[at..]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|double| f64::from_le_bytes(*double))
+            .collect();
+        assert_eq!(point, [0.0, 2.0]);
     }
 }

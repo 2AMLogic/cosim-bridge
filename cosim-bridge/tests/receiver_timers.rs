@@ -4,6 +4,10 @@
 //! events of its own and feeds each level it is shown back as its drive, so a
 //! transition the coordinator delivered late, or not at all, shows in the
 //! shared trace of what each side did and when.
+//!
+//! The run starts from the node's first corner as its operating point: the
+//! receiver takes it through `E2lReceiver::initialize`, so a node outside
+//! the band is reported at tick zero whatever `t_glitch` is.
 
 use cosim_bridge::connect::e2l::{E2lReceiver, Parameters, Sample, Threshold};
 use cosim_bridge::connect::Logic;
@@ -64,7 +68,7 @@ struct Pin {
 impl Pin {
     fn new(params: Parameters, waveform: &[(u64, f64)], trace: &Trace) -> Self {
         assert_eq!(waveform[0].0, 0, "the waveform must start at tick zero");
-        let mut pin = Self {
+        Self {
             receiver: E2lReceiver::new(params).unwrap(),
             waveform: waveform.to_vec(),
             time_fs: 0,
@@ -73,21 +77,22 @@ impl Pin {
             advances: Vec::new(),
             applied: Vec::new(),
             events: Vec::new(),
-        };
-        pin.observe(0);
-        pin
+        }
+    }
+
+    fn voltage_at(&self, at_fs: u64) -> f64 {
+        self.waveform
+            .iter()
+            .rev()
+            .find(|(tick_fs, _)| *tick_fs <= at_fs)
+            .map(|(_, v_in)| *v_in)
+            .unwrap()
     }
 
     /// Sample the node at `at_fs`. A timer due there expires inside the
     /// receiver before the sample applies.
     fn observe(&mut self, at_fs: u64) {
-        let v_in = self
-            .waveform
-            .iter()
-            .rev()
-            .find(|(tick_fs, _)| *tick_fs <= at_fs)
-            .map(|(_, v_in)| *v_in)
-            .unwrap();
+        let v_in = self.voltage_at(at_fs);
         self.receiver
             .sample(
                 at_fs,
@@ -107,6 +112,21 @@ impl Pin {
 
 impl AnalogEngine for Pin {
     type Checkpoint = ();
+
+    /// The node is a scripted voltage, so its operating point is the first
+    /// corner whatever the drivers stamp: the receiver takes it as its
+    /// region from tick zero.
+    fn initialize(&mut self, outputs: &[Logic]) {
+        self.trace.log(format!("drive 0 {outputs:?}"));
+        self.applied.push((0, outputs.to_vec()));
+        self.receiver
+            .initialize(Sample {
+                v_in: self.voltage_at(0),
+                v_dd: V_DD,
+                v_ss: V_SS,
+            })
+            .unwrap();
+    }
 
     /// Stop at the next waveform corner, where the node changes, or at the
     /// end of the proposal, and sample the node there.
@@ -222,6 +242,7 @@ fn simulate(params: Parameters, waveform: &[(u64, f64)], stop_fs: u64) -> Run {
 fn a_glitch_expiry_drives_the_analog_side_before_the_next_advance() {
     let run = simulate(receiver(5, None), &[(0, BAND), (10, HIGH)], 100);
     assert_eq!(run.events, [(15, Logic::One)]);
+    assert_eq!(run.summary.initial_solves, 1);
     assert_eq!(run.advances, [(0, 100), (10, 15), (15, 100)]);
     assert_eq!(
         run.trace,
@@ -241,7 +262,8 @@ fn a_glitch_expiry_drives_the_analog_side_before_the_next_advance() {
             final_fs: 100,
             commits: 3,
             crossings: 0,
-            max_deltas: 2
+            max_deltas: 2,
+            initial_solves: 1
         }
     );
 }
@@ -249,7 +271,10 @@ fn a_glitch_expiry_drives_the_analog_side_before_the_next_advance() {
 #[test]
 fn a_grace_expiry_drives_the_analog_side_before_the_next_advance() {
     let run = simulate(receiver(0, Some(5)), &[(0, HIGH), (10, BAND)], 100);
-    assert_eq!(run.events, [(0, Logic::One), (15, Logic::X)]);
+    // The operating point is high, so One is reported at tick zero rather
+    // than emitted, and only the grace expiry at tick 15 is an event.
+    assert_eq!(run.events, [(15, Logic::X)]);
+    assert_eq!(run.summary.initial_solves, 2);
     assert_eq!(run.advances, [(0, 100), (10, 15), (15, 100)]);
     assert_eq!(
         run.trace,
@@ -270,6 +295,7 @@ fn a_grace_expiry_drives_the_analog_side_before_the_next_advance() {
 fn a_sample_that_cancels_the_candidate_retires_its_deadline() {
     let run = simulate(receiver(5, None), &[(0, BAND), (10, HIGH), (12, BAND)], 100);
     assert!(run.events.is_empty());
+    assert_eq!(run.summary.initial_solves, 1);
     assert_eq!(run.advances, [(0, 100), (10, 15), (12, 100)]);
     assert_eq!(run.driven, [(0, levels(Logic::X))]);
     assert_eq!(run.applied, [(0, levels(Logic::X))]);
@@ -279,6 +305,7 @@ fn a_sample_that_cancels_the_candidate_retires_its_deadline() {
 fn a_sample_that_replaces_the_candidate_moves_the_deadline() {
     let run = simulate(receiver(5, None), &[(0, BAND), (10, HIGH), (12, LOW)], 100);
     assert_eq!(run.events, [(17, Logic::Zero)]);
+    assert_eq!(run.summary.initial_solves, 1);
     assert_eq!(run.advances, [(0, 100), (10, 15), (12, 17), (17, 100)]);
     assert_eq!(
         run.driven,
@@ -327,7 +354,73 @@ fn a_sample_at_the_deadline_shows_both_changes_in_the_receiver_s_order() {
             final_fs: 100,
             commits: 3,
             crossings: 0,
-            max_deltas: 3
+            max_deltas: 3,
+            initial_solves: 1
         }
+    );
+}
+
+#[test]
+fn a_node_outside_the_band_at_the_operating_point_is_reported_at_tick_zero() {
+    // With t_glitch = 5 a first sample would hold One back until tick 5.
+    // The initialisation applies the region rule at once: the digital
+    // side is shown One at tick zero, which changes its drive, so the
+    // initial state is solved a second time under the new stamp. Nothing
+    // changes at tick 5.
+    let run = simulate(receiver(5, None), &[(0, HIGH)], 100);
+    assert_eq!(run.events, Vec::new());
+    assert_eq!(run.driven, [(0, levels(Logic::One))]);
+    assert_eq!(
+        run.applied,
+        [(0, levels(Logic::X)), (0, levels(Logic::One))]
+    );
+    assert_eq!(run.summary.initial_solves, 2);
+    assert_eq!(run.advances, [(0, 100)]);
+    assert_eq!(
+        run.trace,
+        [
+            "drive 0 [X]",
+            "level 0 [One]",
+            "drive 0 [One]",
+            "advance 0->100",
+        ]
+    );
+    assert_eq!(
+        run.summary,
+        RunSummary {
+            final_fs: 100,
+            commits: 1,
+            crossings: 0,
+            max_deltas: 0,
+            initial_solves: 2
+        }
+    );
+
+    let run = simulate(receiver(5, None), &[(0, LOW)], 100);
+    assert_eq!(run.events, Vec::new());
+    assert_eq!(run.driven, [(0, levels(Logic::Zero))]);
+    assert_eq!(run.summary.initial_solves, 2);
+}
+
+#[test]
+fn a_node_inside_the_band_at_the_operating_point_is_x_with_its_grace_window_from_tick_zero() {
+    // Inside the band the receiver reports x. Its grace window is timed
+    // from tick zero, so the coordinator lands on tick 10, where the
+    // window closes on an output that is already x: nothing changes and
+    // nothing is emitted.
+    let run = simulate(receiver(5, Some(10)), &[(0, BAND)], 100);
+    assert_eq!(run.events, Vec::new());
+    assert_eq!(run.driven, [(0, levels(Logic::X))]);
+    assert_eq!(run.applied, [(0, levels(Logic::X))]);
+    assert_eq!(run.summary.initial_solves, 1);
+    assert_eq!(run.advances, [(0, 10), (10, 100)]);
+    assert_eq!(
+        run.trace,
+        [
+            "drive 0 [X]",
+            "level 0 [X]",
+            "advance 0->10",
+            "advance 10->100",
+        ]
     );
 }

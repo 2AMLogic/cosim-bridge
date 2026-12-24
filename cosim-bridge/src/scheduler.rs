@@ -36,6 +36,18 @@
 //!   changes the analog side produces in order on one tick, such as a timer
 //!   expiry followed by the sample at that same tick, each reach the digital
 //!   side as an event of their own.
+//! - **Initialisation.** Before the first advance, the coordinator brings
+//!   both engines to one consistent state at tick zero, in the order
+//!   [section 4.5 of the co-simulation
+//!   contract](https://github.com/2AMLogic/capsaicin/blob/7cce265/docs/specs/mixed-signal-cosim.md#45-initialisation-d8)
+//!   fixes: the digital side settles tick zero, every driver takes the
+//!   settled value of its port as a static stamp, the analog engine solves
+//!   the initial state and the receivers report their regions, and the last
+//!   three steps repeat while a driver's value changes, or until
+//!   [`Error::InitialisationLimit`]. An engine that solves an operating
+//!   point therefore starts every driver from the value its port settled at
+//!   rather than from an off state, and an analog circuit from its
+//!   operating point.
 
 use crate::connect::Logic;
 use std::collections::BTreeSet;
@@ -141,12 +153,45 @@ pub trait AnalogEngine {
     fn add_breakpoint(&mut self, at_fs: u64);
 
     /// Apply new digital output levels at `at_fs`, the tick the engine is at,
-    /// starting the driven transitions there.
+    /// starting the driven transitions there. The levels the digital side
+    /// settles at tick zero arrive through [`Self::initialize`] instead.
     fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]);
 
     /// The logic level of each comparator at the engine's current tick, in
-    /// index order.
+    /// index order. After [`Self::initialize`] these are the regions at the
+    /// solved initial point.
     fn comparator_levels(&self) -> Vec<Logic>;
+
+    /// Start the run at tick 0 from a consistent state, in the order
+    /// [section 4.5 of the co-simulation
+    /// contract](https://github.com/2AMLogic/capsaicin/blob/7cce265/docs/specs/mixed-signal-cosim.md#45-initialisation-d8)
+    /// fixes: take `outputs`, the levels the digital side settled at, as
+    /// every driver's static stamp, without a ramp or a breakpoint; solve
+    /// the initial state for those stamps; and evaluate each receiver at
+    /// the solved point by its region rule, so that [`Self::comparator_levels`]
+    /// reports the regions from tick zero.
+    ///
+    /// The coordinator calls it once per initial-state solve, and again with
+    /// newly settled levels while a solve changes a driver's value. Each
+    /// call supersedes the last: a restamped driver holds its new stamp from
+    /// tick zero. The coordinator reads [`Self::comparator_levels`] after
+    /// each call and never [`Self::take_level_change`], so an engine reports
+    /// its receivers' regions there and queues no level change of its own.
+    /// Breakpoints the digital side requests while settling tick zero stay
+    /// registered, so the end of a ramp that a static stamp makes needless
+    /// only costs a point.
+    ///
+    /// The default forwards to [`Self::apply_outputs`] at tick 0, which is
+    /// what an engine without an operating point wants: its drivers start
+    /// their transitions at tick zero from the state it was built with, as
+    /// every run did before tick zero was initialised, and its receivers
+    /// keep whatever levels they hold. An engine that solves an operating
+    /// point overrides it, and so does one with drivers that prescribes its
+    /// initial conditions: the levels then become static stamps without a
+    /// solve.
+    fn initialize(&mut self, outputs: &[Logic]) {
+        self.apply_outputs(0, outputs);
+    }
 
     /// The tick at which a timer inside the engine next changes a comparator
     /// level without an advance of its own, such as a receiver's glitch or
@@ -194,12 +239,16 @@ pub struct Options {
     /// Largest number of delta iterations allowed at one tick before the
     /// coordinator reports [`Error::ConvergenceLimit`].
     pub max_deltas: NonZeroU32,
+    /// Largest number of initial-state solves allowed at tick zero before
+    /// the coordinator reports [`Error::InitialisationLimit`].
+    pub max_initial_solves: NonZeroU32,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
             max_deltas: NonZeroU32::new(32).expect("32 is nonzero"),
+            max_initial_solves: NonZeroU32::new(32).expect("32 is nonzero"),
         }
     }
 }
@@ -215,6 +264,9 @@ pub struct RunSummary {
     pub crossings: usize,
     /// Largest number of delta iterations spent at one tick in this call.
     pub max_deltas: u32,
+    /// Initial-state solves at tick zero in this call: none in a call after
+    /// the one that initialised the run.
+    pub initial_solves: u32,
 }
 
 /// Coordinator and engine contract failures.
@@ -226,6 +278,12 @@ pub enum Error {
         /// Tick at which the boundary failed to settle.
         tick_fs: u64,
         /// The [`Options::max_deltas`] in force.
+        limit: u32,
+    },
+    /// The initial state at tick zero still changed a driver's stamp after
+    /// `limit` solves, so the run has no consistent state to start from.
+    InitialisationLimit {
+        /// The [`Options::max_initial_solves`] in force.
         limit: u32,
     },
     /// [`AnalogEngine::advance`] stopped at `reached_fs`, outside the
@@ -283,6 +341,10 @@ impl fmt::Display for Error {
                 f,
                 "boundary state at tick {tick_fs} fs did not settle within {limit} delta iterations"
             ),
+            Self::InitialisationLimit { limit } => write!(
+                f,
+                "initial state at tick 0 fs did not settle within {limit} initialisation solves"
+            ),
             Self::AnalogStoppedOutside {
                 from_fs,
                 until_fs,
@@ -328,12 +390,15 @@ impl std::error::Error for Error {}
 ///
 /// Call [`Self::run_to`] with any stop ticks; each call resumes at the tick
 /// the previous one committed, and a stop at or before that tick does
-/// nothing. After an error the engines and the coordinator hold the state of
-/// the failing tick and should be discarded.
+/// nothing. The first call that advances initialises the run at tick zero
+/// once, through [`AnalogEngine::initialize`]. After an error the engines
+/// and the coordinator hold the state of the failing tick and should be
+/// discarded.
 #[derive(Debug)]
 pub struct Coordinator {
     options: Options,
     now_fs: u64,
+    initialised: bool,
     pending_breakpoints: BTreeSet<u64>,
     outputs: Vec<Logic>,
     levels: Vec<Logic>,
@@ -345,6 +410,7 @@ impl Coordinator {
         Self {
             options,
             now_fs: 0,
+            initialised: false,
             pending_breakpoints: BTreeSet::new(),
             outputs: Vec::new(),
             levels: Vec::new(),
@@ -382,11 +448,17 @@ impl Coordinator {
             commits: 0,
             crossings: 0,
             max_deltas: 0,
+            initial_solves: 0,
         };
         if stop_fs <= self.now_fs {
             return Ok(summary);
         }
-        summary.max_deltas = self.settle(digital, analog, self.now_fs)?;
+        if self.initialised {
+            summary.max_deltas = self.settle(digital, analog, self.now_fs)?;
+        } else {
+            summary.initial_solves = self.initialise(digital, analog)?;
+            self.initialised = true;
+        }
         committed(digital, analog)?;
         while self.now_fs < stop_fs {
             let horizon_fs = self.horizon_fs(digital, analog, stop_fs)?;
@@ -460,6 +532,58 @@ impl Coordinator {
         Ok(summary)
     }
 
+    /// Bring both engines to one consistent state at tick zero and return
+    /// the number of initial-state solves it took, in the order
+    /// [section 4.5 of the co-simulation
+    /// contract](https://github.com/2AMLogic/capsaicin/blob/7cce265/docs/specs/mixed-signal-cosim.md#45-initialisation-d8)
+    /// fixes: the digital side settles tick zero on its own; every driver
+    /// takes the settled value of its port as a static stamp; the analog
+    /// engine solves the initial state; the receivers' regions are compared
+    /// with the inputs the digital side already sees and any change settles
+    /// as one batch; and the last three steps repeat while that changed any
+    /// driver's port.
+    fn initialise<D: DigitalEngine, A: AnalogEngine>(
+        &mut self,
+        digital: &mut D,
+        analog: &mut A,
+    ) -> Result<u32, Error> {
+        let limit = self.options.max_initial_solves.get();
+        self.run_digital(digital, analog, 0);
+        let mut solves = 0;
+        loop {
+            self.outputs = digital.outputs();
+            analog.initialize(&self.outputs);
+            solves += 1;
+            let levels = analog.comparator_levels();
+            if levels != self.levels {
+                self.levels = levels;
+                digital.drive_inputs(0, &self.levels);
+                self.run_digital(digital, analog, 0);
+            }
+            if digital.outputs() == self.outputs {
+                return Ok(solves);
+            }
+            if solves >= limit {
+                return Err(Error::InitialisationLimit { limit });
+            }
+        }
+    }
+
+    /// Run the digital side to `now_fs` and register a breakpoint for every
+    /// tick its outputs request there or later.
+    fn run_digital<D: DigitalEngine, A: AnalogEngine>(
+        &mut self,
+        digital: &mut D,
+        analog: &mut A,
+        now_fs: u64,
+    ) {
+        digital.run_until(now_fs, |at_fs| {
+            if at_fs <= now_fs || self.pending_breakpoints.insert(at_fs) {
+                analog.add_breakpoint(at_fs);
+            }
+        });
+    }
+
     fn horizon_fs<D: DigitalEngine, A: AnalogEngine>(
         &self,
         digital: &D,
@@ -498,11 +622,7 @@ impl Coordinator {
         let mut deltas = 0;
         let mut levels_stale = true;
         loop {
-            digital.run_until(now_fs, |at_fs| {
-                if at_fs <= now_fs || self.pending_breakpoints.insert(at_fs) {
-                    analog.add_breakpoint(at_fs);
-                }
-            });
+            self.run_digital(digital, analog, now_fs);
             let mut changed = false;
             let outputs = digital.outputs();
             if outputs != self.outputs {
@@ -708,6 +828,7 @@ mod tests {
         sticky_wakeup: Option<u64>,
         endless_changes: bool,
         advances: Vec<(u64, u64)>,
+        initialised: Vec<Vec<Logic>>,
         applied: Vec<(u64, Vec<Logic>)>,
         breakpoints: Vec<u64>,
         restores: usize,
@@ -732,6 +853,7 @@ mod tests {
                 sticky_wakeup: None,
                 endless_changes: false,
                 advances: Vec::new(),
+                initialised: Vec::new(),
                 applied: Vec::new(),
                 breakpoints: Vec::new(),
                 restores: 0,
@@ -745,6 +867,13 @@ mod tests {
 
         fn wired(mut self) -> Self {
             self.wired = true;
+            self
+        }
+
+        /// Hold `levels` from construction on, as receivers at a fixed
+        /// operating point do.
+        fn starting_at(mut self, levels: Vec<Logic>) -> Self {
+            self.state.levels = levels;
             self
         }
 
@@ -861,6 +990,11 @@ mod tests {
             self.breakpoints.push(at_fs);
         }
 
+        fn initialize(&mut self, outputs: &[Logic]) {
+            self.initialised.push(outputs.to_vec());
+            self.apply_outputs(0, outputs);
+        }
+
         fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
             self.applied.push((at_fs, outputs.to_vec()));
             self.state.outputs = outputs.to_vec();
@@ -907,11 +1041,13 @@ mod tests {
         let mut coordinator = Coordinator::new(Options::default());
         let summary = coordinator.run_to(&mut digital, &mut analog, 100).unwrap();
         assert_eq!(analog.advances, [(0, 30), (30, 70), (50, 70), (70, 100)]);
+        assert_eq!(analog.initialised, [zero()]);
         assert_eq!(analog.applied, [(0, zero()), (30, one()), (70, zero())]);
         assert_eq!(digital.driven, [(0, x()), (50, one())]);
         assert_eq!(summary.final_fs, 100);
         assert_eq!(summary.commits, 4);
         assert_eq!(summary.crossings, 1);
+        assert_eq!(summary.initial_solves, 1);
         assert_eq!(coordinator.now_fs(), 100);
     }
 
@@ -923,6 +1059,7 @@ mod tests {
             .run_to(&mut digital, &mut analog, 20)
             .unwrap();
         assert_eq!(analog.advances, [(0, 20), (5, 20), (9, 20)]);
+        assert_eq!(analog.initialised, [zero()]);
         assert_eq!(
             digital.driven,
             [(0, x()), (5, one()), (9, zero()), (20, one())]
@@ -933,7 +1070,8 @@ mod tests {
                 final_fs: 20,
                 commits: 3,
                 crossings: 3,
-                max_deltas: 1
+                max_deltas: 1,
+                initial_solves: 1
             }
         );
     }
@@ -953,7 +1091,8 @@ mod tests {
                 final_fs: 100,
                 commits: 4,
                 crossings: 1,
-                max_deltas: 1
+                max_deltas: 1,
+                initial_solves: 1
             }
         );
     }
@@ -1071,24 +1210,72 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_delay_feedback_loop_reports_its_convergence_limit() {
+    fn a_loop_with_no_stable_state_reports_its_initialisation_limit_at_tick_zero() {
+        // An inverter around a comparator that echoes its driver: every
+        // solve flips the driver, so no consistent state exists. After the
+        // configured number of solves the run fails at tick zero, before
+        // any advance.
         let mut digital = MockDigital::new(&[], inverter).with_input(Logic::One);
         let mut analog = MockAnalog::new(1).wired();
-        let options = Options {
-            max_deltas: NonZeroU32::new(4).unwrap(),
-        };
-        let error = Coordinator::new(options)
+        let mut coordinator = Coordinator::new(Options {
+            max_initial_solves: NonZeroU32::new(4).unwrap(),
+            ..Options::default()
+        });
+        let error = coordinator
             .run_to(&mut digital, &mut analog, 10)
             .unwrap_err();
+        assert_eq!(error, Error::InitialisationLimit { limit: 4 });
+        assert_eq!(coordinator.now_fs(), 0);
+        assert_eq!(analog.initialised, [zero(), one(), zero(), one()]);
         assert_eq!(
-            error,
-            Error::ConvergenceLimit {
-                tick_fs: 0,
-                limit: 4
+            digital.driven,
+            [(0, zero()), (0, one()), (0, zero()), (0, one())]
+        );
+        assert!(analog.advances.is_empty());
+
+        let mut digital = MockDigital::new(&[], inverter).with_input(Logic::One);
+        let mut analog = MockAnalog::new(1).wired();
+        let error = Coordinator::new(Options::default())
+            .run_to(&mut digital, &mut analog, 10)
+            .unwrap_err();
+        assert_eq!(error, Error::InitialisationLimit { limit: 32 });
+        assert_eq!(analog.initialised.len(), 32);
+    }
+
+    #[test]
+    fn a_comparator_that_changes_a_driver_is_solved_again_until_it_settles() {
+        // The digital side drives low until the comparator reads One, and
+        // the comparator reads its operating point as One whatever the
+        // driver does. The first solve shows the digital side a level it
+        // had not seen, which changes its driver, so the initial state is
+        // solved again under the new stamp; the second solve changes
+        // nothing further.
+        let drives_low_until_high = |inputs: &[Logic], _: bool| {
+            vec![match inputs[0] {
+                Logic::One => Logic::One,
+                _ => Logic::Zero,
+            }]
+        };
+        let mut digital = MockDigital::new(&[], drives_low_until_high);
+        let mut analog = MockAnalog::new(1).starting_at(one());
+        let summary = Coordinator::new(Options::default())
+            .run_to(&mut digital, &mut analog, 20)
+            .unwrap();
+        assert_eq!(analog.initialised, [zero(), one()]);
+        assert_eq!(analog.applied, [(0, zero()), (0, one())]);
+        assert_eq!(digital.driven, [(0, one())]);
+        assert_eq!(digital.run, [0, 0, 20, 20]);
+        assert_eq!(analog.advances, [(0, 20)]);
+        assert_eq!(
+            summary,
+            RunSummary {
+                final_fs: 20,
+                commits: 1,
+                crossings: 0,
+                max_deltas: 0,
+                initial_solves: 2
             }
         );
-        assert_eq!(digital.driven.len(), 4);
-        assert!(analog.advances.is_empty());
     }
 
     #[test]
@@ -1104,7 +1291,8 @@ mod tests {
                 final_fs: 20,
                 commits: 2,
                 crossings: 1,
-                max_deltas: 2
+                max_deltas: 2,
+                initial_solves: 1
             }
         );
         assert_eq!(digital.driven, [(0, x()), (10, one())]);
@@ -1156,7 +1344,8 @@ mod tests {
                 final_fs: 100,
                 commits: 2,
                 crossings: 0,
-                max_deltas: 2
+                max_deltas: 2,
+                initial_solves: 1
             }
         );
     }
@@ -1172,7 +1361,7 @@ mod tests {
         assert_eq!(digital.driven, [(0, x()), (15, one()), (15, x())]);
         assert_eq!(analog.applied, [(0, x()), (15, one()), (15, x())]);
         assert_eq!(digital.outputs(), x());
-        assert_eq!(summary.max_deltas, 3);
+        assert_eq!((summary.max_deltas, summary.initial_solves), (3, 1));
     }
 
     #[test]
@@ -1188,10 +1377,13 @@ mod tests {
 
     #[test]
     fn unending_level_changes_report_their_convergence_limit() {
+        // Tick zero is the initialisation, so the delta limit is reported at
+        // the first tick settled afterwards.
         let mut digital = MockDigital::new(&[], buffer);
         let mut analog = MockAnalog::new(1).with_endless_changes();
         let options = Options {
             max_deltas: NonZeroU32::new(4).unwrap(),
+            ..Options::default()
         };
         let error = Coordinator::new(options)
             .run_to(&mut digital, &mut analog, 10)
@@ -1199,12 +1391,47 @@ mod tests {
         assert_eq!(
             error,
             Error::ConvergenceLimit {
-                tick_fs: 0,
+                tick_fs: 10,
                 limit: 4
             }
         );
-        assert_eq!(digital.driven.len(), 4);
-        assert!(analog.advances.is_empty());
+        assert_eq!(analog.initialised, [x()]);
+        assert_eq!(digital.driven.len(), 5);
+        assert_eq!(analog.advances, [(0, 10)]);
+    }
+
+    #[test]
+    fn a_zero_delay_feedback_loop_reports_its_convergence_limit() {
+        // At tick zero the inverter and the wire agree on x. The level the
+        // wakeup shows at tick 10 starts a loop that never settles there.
+        let mut digital = MockDigital::new(&[], inverter);
+        let mut analog = MockAnalog::new(1).wired().with_wakeup(10, vec![one()]);
+        let options = Options {
+            max_deltas: NonZeroU32::new(4).unwrap(),
+            ..Options::default()
+        };
+        let error = Coordinator::new(options)
+            .run_to(&mut digital, &mut analog, 20)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            Error::ConvergenceLimit {
+                tick_fs: 10,
+                limit: 4
+            }
+        );
+        assert_eq!(analog.initialised, [x()]);
+        assert_eq!(
+            digital.driven,
+            [
+                (0, x()),
+                (10, one()),
+                (10, zero()),
+                (10, one()),
+                (10, zero())
+            ]
+        );
+        assert_eq!(analog.advances, [(0, 10)]);
     }
 
     #[test]
@@ -1286,7 +1513,8 @@ mod tests {
                 final_fs: 10,
                 commits: 1,
                 crossings: 0,
-                max_deltas: 1
+                max_deltas: 0,
+                initial_solves: 1
             }
         );
         assert_eq!(
@@ -1295,7 +1523,8 @@ mod tests {
                 final_fs: 10,
                 commits: 0,
                 crossings: 0,
-                max_deltas: 0
+                max_deltas: 0,
+                initial_solves: 0
             }
         );
         assert_eq!(
@@ -1304,11 +1533,15 @@ mod tests {
                 final_fs: 40,
                 commits: 2,
                 crossings: 0,
-                max_deltas: 1
+                max_deltas: 1,
+                initial_solves: 0
             }
         );
         assert_eq!(analog.advances, [(0, 10), (10, 30), (30, 40)]);
         assert_eq!(coordinator.now_fs(), 40);
+        // The run is initialised once: a later call only settles its resume tick.
+        assert_eq!(analog.initialised, [zero()]);
+        assert_eq!(digital.run, [0, 0, 10, 10, 10, 10, 30, 30, 40, 40]);
     }
 
     #[test]
@@ -1324,7 +1557,8 @@ mod tests {
                 final_fs: 100,
                 commits: 1,
                 crossings: 0,
-                max_deltas: 1
+                max_deltas: 1,
+                initial_solves: 1
             }
         );
         assert_eq!(digital.outputs(), one());
@@ -1337,6 +1571,10 @@ mod tests {
             (
                 Error::ConvergenceLimit { tick_fs: 3, limit: 4 },
                 "boundary state at tick 3 fs did not settle within 4 delta iterations",
+            ),
+            (
+                Error::InitialisationLimit { limit: 4 },
+                "initial state at tick 0 fs did not settle within 4 initialisation solves",
             ),
             (
                 Error::CrossingPassedWithoutCheckpoint { tick_fs: 5, reached_fs: 20 },

@@ -1,6 +1,10 @@
 //! One capacitor driven through a resistance by an ideal switched voltage source.
 //! The plant solves RC dV/dt = Vs - V between events. Each test derives its
 //! expected waveform from the circuit parameters and the intended switch sequence.
+//!
+//! The plant takes the initial conditions the test prescribes, the voltage it
+//! is built with, rather than solving an operating point, so it leaves
+//! [`AnalogEngine::initialize`] at its default.
 
 use cosim_bridge::connect::Logic;
 use cosim_bridge::scheduler::{

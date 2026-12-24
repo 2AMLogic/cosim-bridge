@@ -1,0 +1,19 @@
+[package]
+name = "cosim-bridge-wasm"
+description = "WASI WebAssembly mixed-signal cosimulation boundary runner for the cosim-bridge browser workbench."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "cosim_bridge_wasm"
+path = "src/main.rs"
+
+[dependencies]
+cosim-bridge = { path = "../cosim-bridge" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }

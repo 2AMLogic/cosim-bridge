@@ -12,6 +12,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cosim-bridge-wasm"
+version = "0.0.0"
+dependencies = [
+ "cosim-bridge",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

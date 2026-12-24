@@ -2,6 +2,10 @@
 target/
 *.rs.bk
 
+# Static workbench build output (never commit compiled .wasm or staged dist/)
+site/dist/
+*.wasm
+
 # Python (oracle harnesses, benches)
 .venv/
 __pycache__/

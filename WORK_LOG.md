@@ -10,6 +10,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-24
+
+- **PR #46**: Settle once per tick on the precision grid and deliver crossings as one batch
+- **PR #44**: Start a run from a consistent initial state
+- **Issue #41** (closed): Align settling and crossing batches with the co-simulation contract
+- **Issue #40** (closed): Start a run from a consistent initial state
+
 ### 2026-12-23
 
 - **PR #36**: feat: add partition-boundary manifest parser and validator

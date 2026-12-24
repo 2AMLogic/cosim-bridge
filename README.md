@@ -11,6 +11,9 @@ writes a time-aligned VCD, SPICE rawfile and run-metadata sidecar, and a
 TOML/JSON partition manifest parser with an electrical-rule validator. Binding
 a manifest to engines and the simulator adapters are planned.
 
+The workspace also holds `cosim-bridge-wasm`, an unpublished WASI runner that
+drives an in-crate test plant for the browser workbench in [`site/`](site/).
+
 See [WORK_PLAN.md](WORK_PLAN.md) for the backlog snapshot and
 [WORK_LOG.md](WORK_LOG.md) for completed work.
 

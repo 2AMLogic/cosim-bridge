@@ -1000,6 +1000,105 @@ function renderNodeTabs(resp) {
   }
 }
 
+function wrapPlainWords(text, maxChars) {
+  const rawWords = String(text || "").trim().split(/\s+/).filter(Boolean);
+  if (!rawWords.length) return [""];
+  const words = [];
+  for (const w of rawWords) {
+    if (w.length <= maxChars) {
+      words.push(w);
+    } else {
+      for (let i = 0; i < w.length; i += maxChars) {
+        words.push(w.slice(i, i + maxChars));
+      }
+    }
+  }
+  const out = [];
+  let cur = words[0];
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i];
+    if (cur.length + 1 + w.length <= maxChars) {
+      cur += " " + w;
+    } else {
+      out.push(cur);
+      cur = w;
+    }
+  }
+  out.push(cur);
+  return out;
+}
+
+function distPointToSegSq(px, py, x1, y1, x2, y2) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 1e-9) {
+    const ex = px - x1;
+    const ey = py - y1;
+    return ex * ex + ey * ey;
+  }
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+  const cx = x1 + t * dx;
+  const cy = y1 + t * dy;
+  const ox = px - cx;
+  const oy = py - cy;
+  return ox * ox + oy * oy;
+}
+
+function segsIntersect(ax, ay, bx, by, cx, cy, dx, dy) {
+  const ccw = (p1x, p1y, p2x, p2y, p3x, p3y) =>
+    (p3y - p1y) * (p2x - p1x) - (p2y - p1y) * (p3x - p1x);
+  const d1 = ccw(cx, cy, dx, dy, ax, ay);
+  const d2 = ccw(cx, cy, dx, dy, bx, by);
+  const d3 = ccw(ax, ay, bx, by, cx, cy);
+  const d4 = ccw(ax, ay, bx, by, dx, dy);
+  return (
+    ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) &&
+    ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
+  );
+}
+
+function distSegToRect(x1, y1, x2, y2, rx0, ry0, rx1, ry1) {
+  if (
+    (x1 >= rx0 && x1 <= rx1 && y1 >= ry0 && y1 <= ry1) ||
+    (x2 >= rx0 && x2 <= rx1 && y2 >= ry0 && y2 <= ry1)
+  ) {
+    return 0;
+  }
+  if (Math.max(x1, x2) < rx0 - 60 || Math.min(x1, x2) > rx1 + 60) {
+    const dx = x1 < rx0 ? rx0 - Math.max(x1, x2) : Math.min(x1, x2) - rx1;
+    const dy =
+      Math.max(y1, y2) < ry0
+        ? ry0 - Math.max(y1, y2)
+        : Math.min(y1, y2) > ry1
+        ? Math.min(y1, y2) - ry1
+        : 0;
+    return Math.hypot(Math.max(0, dx), Math.max(0, dy));
+  }
+  if (
+    segsIntersect(x1, y1, x2, y2, rx0, ry0, rx1, ry0) ||
+    segsIntersect(x1, y1, x2, y2, rx1, ry0, rx1, ry1) ||
+    segsIntersect(x1, y1, x2, y2, rx1, ry1, rx0, ry1) ||
+    segsIntersect(x1, y1, x2, y2, rx0, ry1, rx0, ry0)
+  ) {
+    return 0;
+  }
+  const dPointRectSq = (px, py) => {
+    const dx = px < rx0 ? rx0 - px : px > rx1 ? px - rx1 : 0;
+    const dy = py < ry0 ? ry0 - py : py > ry1 ? py - ry1 : 0;
+    return dx * dx + dy * dy;
+  };
+  const minSq = Math.min(
+    dPointRectSq(x1, y1),
+    dPointRectSq(x2, y2),
+    distPointToSegSq(rx0, ry0, x1, y1, x2, y2),
+    distPointToSegSq(rx1, ry0, x1, y1, x2, y2),
+    distPointToSegSq(rx1, ry1, x1, y1, x2, y2),
+    distPointToSegSq(rx0, ry1, x1, y1, x2, y2)
+  );
+  return Math.sqrt(minSq);
+}
+
 function renderOscilloscope(resp) {
   const W = 1030;
   const LEFT = 196;
@@ -1008,24 +1107,71 @@ function renderOscilloscope(resp) {
 
   if (resp.status !== "ok" || !resp.simulation || !resp.simulation.analog_nodes.length) {
     state.scopeGeometry = null;
-    const H = 310;
-    dom.scopeSvg.setAttribute("viewBox", `0 0 ${W} ${H}`);
     const diags = (resp.erc_report && resp.erc_report.diagnostics) || [];
-    const lines = diags.slice(0, 4).map((d, idx) => {
-      const y = 134 + idx * 28;
-      return `<text x="52" y="${y}" fill="#c6cdd6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">
-        <tspan fill="#ff4d4d" font-weight="700">[${escapeXml(d.code)}]</tspan>
-        <tspan fill="#ffa028"> ${escapeXml(d.path || "<root>")}:</tspan>
-        <tspan fill="#8d97a5"> ${escapeXml(d.message.slice(0, 84))}${d.message.length > 84 ? "..." : ""}</tspan>
-      </text>`;
-    });
-    if (resp.status === "runtime_fault" && resp.runtime_error) {
+    const lines = [];
+    let curY = 124;
+    const MAX_LINE_CHARS = 114;
+    const CONT_LINE_CHARS = 110;
+
+    for (const d of diags.slice(0, 4)) {
+      const pathStr = d.path || "<root>";
+      const prefixLen = d.code.length + 2 + 1 + pathStr.length + 1;
+      const firstCap = Math.max(24, MAX_LINE_CHARS - prefixLen - 1);
+      const words = String(d.message || "").trim().split(/\s+/).filter(Boolean);
+      let firstMsg = "";
+      let idx = 0;
+      while (idx < words.length) {
+        const w = words[idx];
+        const nextLen = firstMsg ? firstMsg.length + 1 + w.length : w.length;
+        if (nextLen <= firstCap || (!firstMsg && idx === 0)) {
+          firstMsg = firstMsg ? `${firstMsg} ${w.slice(0, firstCap)}` : w.slice(0, firstCap);
+          if (w.length > firstCap) {
+            words[idx] = w.slice(firstCap);
+            break;
+          }
+          idx += 1;
+        } else {
+          break;
+        }
+      }
+
       lines.push(
-        `<text x="52" y="140" fill="#ff4d4d" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">${escapeXml(
-          resp.runtime_error.slice(0, 108)
-        )}</text>`
+        `<text x="48" y="${curY}" fill="#c6cdd6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">` +
+          `<tspan fill="#ff4d4d" font-weight="700">[${escapeXml(d.code)}]</tspan>` +
+          `<tspan fill="#ffa028"> ${escapeXml(pathStr)}:</tspan>` +
+          `<tspan fill="#8d97a5"> ${escapeXml(firstMsg)}</tspan>` +
+        `</text>`
       );
+
+      if (idx < words.length) {
+        const restLines = wrapPlainWords(words.slice(idx).join(" "), CONT_LINE_CHARS);
+        for (const rl of restLines) {
+          curY += 17;
+          lines.push(
+            `<text x="66" y="${curY}" fill="#8d97a5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">${escapeXml(
+              rl
+            )}</text>`
+          );
+        }
+      }
+      curY += 25;
     }
+
+    if (resp.status === "runtime_fault" && resp.runtime_error) {
+      for (const rl of wrapPlainWords(resp.runtime_error, MAX_LINE_CHARS)) {
+        lines.push(
+          `<text x="48" y="${curY}" fill="#ff4d4d" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">${escapeXml(
+            rl
+          )}</text>`
+        );
+        curY += 18;
+      }
+      curY += 10;
+    }
+
+    const footerY = Math.max(268, curY + 18);
+    const H = footerY + 42;
+    dom.scopeSvg.setAttribute("viewBox", `0 0 ${W} ${H}`);
 
     dom.scopeSvg.innerHTML = `
       <rect x="20" y="20" width="${W - 40}" height="${H - 40}" fill="#10141b" stroke="#ff4d4d" stroke-width="1.4" />
@@ -1034,11 +1180,11 @@ function renderOscilloscope(resp) {
       <text x="38" y="44" fill="#ff4d4d" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" letter-spacing="1">
         OSCILLOSCOPE STANDBY :: ${resp.status === "erc_failed" ? "MANIFEST ELECTRICAL-RULE CHECK REJECTED BOUNDARY" : "BOUNDARY RUNTIME FAULT"}
       </text>
-      <text x="52" y="96" fill="#c6cdd6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">
+      <text x="48" y="92" fill="#c6cdd6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">
         cosim_bridge::manifest halted execution before Coordinator startup:
       </text>
       ${lines.join("")}
-      <text x="52" y="${H - 42}" fill="#3ee0e8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">
+      <text x="48" y="${footerY}" fill="#3ee0e8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">
         Click "Auto-Repair ERC &amp; Simulate" above or edit the manifest on the left to resume waveform capture.
       </text>
     `;
@@ -1391,11 +1537,6 @@ function renderOscilloscope(resp) {
         2
       )}V</text>`
     );
-    parts.push(
-      `<text x="${RIGHT - 8}" y="${(bandTop + bandH / 2 + 3.5).toFixed(
-        1
-      )}" text-anchor="end" fill="#cc7d1a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">HYSTERESIS / X-GRACE BAND</text>`
-    );
   }
 
   for (const bpFs of node.breakpoints_fs) {
@@ -1451,6 +1592,104 @@ function renderOscilloscope(resp) {
       `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(
         1
       )}" r="3.8" fill="#0b0e13" stroke="#3ee0e8" stroke-width="2" />`
+    );
+  }
+
+  if (node.v_il !== null && node.v_ih !== null) {
+    const yVih = yOfV(node.v_ih);
+    const yVil = yOfV(node.v_il);
+    const bandTop = Math.min(yVih, yVil);
+    const bandBot = Math.max(yVih, yVil);
+    const bandH = bandBot - bandTop;
+    const labelW = 152;
+
+    const segs = [];
+    for (let i = 0; i + 1 < node.ticks_fs.length; i++) {
+      const sx0 = xOf(node.ticks_fs[i]);
+      const sx1 = xOf(node.ticks_fs[i + 1]);
+      segs.push([sx0, yOfV(node.v_node[i]), sx1, yOfV(node.v_node[i + 1])]);
+      segs.push([sx0, yOfV(node.v_drv[i]), sx1, yOfV(node.v_drv[i + 1])]);
+    }
+    const circles = node.crossings.map((cr) => [
+      xOf(cr.tick_fs),
+      yOfV(cr.voltage)
+    ]);
+    const guideXs = [
+      ...node.crossings.map((cr) => xOf(cr.tick_fs)),
+      ...node.breakpoints_fs
+        .filter((bp) => bp <= stopFs)
+        .map((bp) => xOf(bp))
+    ];
+
+    const candYs =
+      bandH >= 32
+        ? [
+            { y: bandTop + 13.5, bias: 1.0 },
+            { y: bandBot - 5.5, bias: 1.0 },
+            { y: bandTop + bandH / 2 + 3.5, bias: 0.0 }
+          ]
+        : [{ y: bandTop + bandH / 2 + 3.5, bias: 0.0 }];
+
+    const minXLeft = LEFT + 10;
+    const maxXLeft = Math.max(minXLeft, RIGHT - 10 - labelW);
+    const xSteps = 28;
+    let bestX = maxXLeft;
+    let bestY = candYs[0].y;
+    let bestScore = -Infinity;
+
+    for (let s = xSteps; s >= 0; s--) {
+      const xLeft = minXLeft + ((maxXLeft - minXLeft) * s) / xSteps;
+      const rx0 = xLeft - 5;
+      const rx1 = xLeft + labelW + 5;
+      let guideHits = 0;
+      for (const gx of guideXs) {
+        if (gx >= rx0 && gx <= rx1) guideHits += 1;
+      }
+
+      for (const cyObj of candYs) {
+        const ry0 = cyObj.y - 9.5;
+        const ry1 = cyObj.y + 3.0;
+        let minClear = 80;
+        for (const seg of segs) {
+          const d = distSegToRect(
+            seg[0],
+            seg[1],
+            seg[2],
+            seg[3],
+            rx0,
+            ry0,
+            rx1,
+            ry1
+          );
+          if (d < minClear) {
+            minClear = d;
+            if (minClear <= 0) break;
+          }
+        }
+        if (minClear > 0) {
+          for (const c of circles) {
+            const dx = c[0] < rx0 ? rx0 - c[0] : c[0] > rx1 ? c[0] - rx1 : 0;
+            const dy = c[1] < ry0 ? ry0 - c[1] : c[1] > ry1 ? c[1] - ry1 : 0;
+            const cd = Math.max(0, Math.hypot(dx, dy) - 5.5);
+            if (cd < minClear) minClear = cd;
+          }
+        }
+        const cappedClear = Math.min(minClear, 26) + minClear * 0.05;
+        const edgePref = s === xSteps || s === 0 ? 0.6 : 0;
+        const score =
+          cappedClear - guideHits * 3.2 + cyObj.bias + edgePref;
+        if (score > bestScore) {
+          bestScore = score;
+          bestX = xLeft;
+          bestY = cyObj.y;
+        }
+      }
+    }
+
+    parts.push(
+      `<text x="${bestX.toFixed(1)}" y="${bestY.toFixed(
+        1
+      )}" fill="#cc7d1a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" paint-order="stroke" stroke="#0b0e13" stroke-width="3.5" stroke-linejoin="round">HYSTERESIS / X-GRACE BAND</text>`
     );
   }
 

@@ -8,8 +8,10 @@ a supply-referenced electrical-to-logic receiver, a bidirectional module for
 open-drain and tri-state connections, a deterministic synchronization
 coordinator over digital and analog engine traits, a trace recorder that
 writes a time-aligned VCD, SPICE rawfile and run-metadata sidecar, and a
-TOML/JSON partition manifest parser with an electrical-rule validator. Binding
-a manifest to engines and the simulator adapters are planned.
+TOML/JSON partition manifest parser with an electrical-rule validator. A binder
+(`cosim_bridge::boundary`) turns an accepted manifest into the connect modules
+of a working boundary, checked against the digital ports and analog nodes of a
+run. The simulator adapters are planned.
 
 The workspace also holds `cosim-bridge-wasm`, an unpublished WASI runner that
 drives an in-crate test plant for the browser workbench in [`site/`](site/).

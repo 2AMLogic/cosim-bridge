@@ -911,6 +911,81 @@ fn ascii_and_binary_rawfiles_read_back_to_the_same_values() {
 }
 
 #[test]
+fn the_traces_read_back_to_what_their_files_write() {
+    let text = |bits: &[Logic]| {
+        bits.iter()
+            .map(|bit| match bit {
+                Logic::Zero => '0',
+                Logic::One => '1',
+                Logic::X => 'x',
+                Logic::Z => 'z',
+            })
+            .collect::<String>()
+    };
+    for (timescale, speculative) in [
+        (Timescale::Femtosecond, false),
+        (Timescale::Picosecond, true),
+    ] {
+        let run = simulate(speculative);
+        let bundle = bundle(
+            &run,
+            &format!("read-back-{timescale:?}-{speculative}"),
+            timescale,
+            RawEncoding::Binary,
+        );
+        let vcd = read_vcd(&bundle.vcd);
+        let raw = read_raw(&bundle.raw);
+        assert_eq!(to_fs(&vcd, &[vcd.end])[0], vcd.end * timescale.unit_fs());
+
+        // Digital: the declared values, then the changes, each at the tick
+        // the VCD file writes it at, in the file's order.
+        let index_of = |name: &str| {
+            vcd.signals
+                .iter()
+                .position(|(known, _)| known == name)
+                .unwrap()
+        };
+        let file: Vec<(u64, usize, String)> = vcd
+            .initial
+            .iter()
+            .map(|(name, value)| (0, index_of(name), value.clone()))
+            .chain(
+                vcd.changes
+                    .iter()
+                    .map(|(at, name, value)| (*at, index_of(name), value.clone())),
+            )
+            .collect();
+        let trace: Vec<(u64, usize, String)> = run
+            .digital
+            .values()
+            .map(|(tick_fs, index, value)| (timescale.timestamp(tick_fs), index, text(value)))
+            .collect();
+        assert_eq!(
+            trace.len(),
+            run.digital.signal_count() + run.digital.change_count()
+        );
+        assert_eq!(trace, file);
+
+        // Analog: the rawfile's points, one per tick, without `time`.
+        let points: Vec<(u64, &[f64])> = run.analog.points().collect();
+        assert_eq!(points.len(), run.analog.point_count());
+        assert_eq!(points.len(), raw.points.len());
+        let width = run.analog.variable_count() - 1;
+        for ((_, values), point) in points.iter().copied().zip(&raw.points) {
+            assert_eq!(values.len(), width);
+            assert_eq!(values, &point[1..]);
+        }
+        let ticks: Vec<u64> = points.iter().map(|(tick_fs, _)| *tick_fs).collect();
+        assert_eq!(ticks, raw.ticks());
+        assert!(
+            ticks.windows(2).all(|pair| pair[0] < pair[1]),
+            "one point per tick, in time order"
+        );
+        assert_eq!(ticks.last(), Some(&STOP_FS));
+    }
+}
+
+#[test]
 fn a_rolled_back_interval_leaves_no_sample_in_either_file() {
     let conservative = simulate(false);
     let speculative = simulate(true);

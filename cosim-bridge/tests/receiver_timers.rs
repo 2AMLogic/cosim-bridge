@@ -5,6 +5,13 @@
 //! transition the coordinator delivered late, or not at all, shows in the
 //! shared trace of what each side did and when.
 //!
+//! The receiver is sampled once at each landing and the coordinator shows the
+//! digital side the level it reads afterwards, as one batch and before the
+//! design settles. What the receiver does within one tick is therefore its
+//! own order, which section 4.6 of the co-simulation contract fixes: the
+//! sample of a landing is its crossing record, and a timer due at the same
+//! tick fires only if that sample still supports it.
+//!
 //! The run starts from the node's first corner as its operating point: the
 //! receiver takes it through `E2lReceiver::initialize`, so a node outside
 //! the band is reported at tick zero whatever `t_glitch` is.
@@ -58,7 +65,6 @@ struct Pin {
     receiver: E2lReceiver,
     waveform: Vec<(u64, f64)>,
     time_fs: u64,
-    unshown: Vec<Vec<Logic>>,
     trace: Trace,
     advances: Vec<(u64, u64)>,
     applied: Vec<(u64, Vec<Logic>)>,
@@ -72,7 +78,6 @@ impl Pin {
             receiver: E2lReceiver::new(params).unwrap(),
             waveform: waveform.to_vec(),
             time_fs: 0,
-            unshown: Vec::new(),
             trace: trace.clone(),
             advances: Vec::new(),
             applied: Vec::new(),
@@ -89,8 +94,8 @@ impl Pin {
             .unwrap()
     }
 
-    /// Sample the node at `at_fs`. A timer due there expires inside the
-    /// receiver before the sample applies.
+    /// Sample the node at `at_fs`. A timer due there is resolved inside the
+    /// receiver against this sample, in the receiver's own order.
     fn observe(&mut self, at_fs: u64) {
         let v_in = self.voltage_at(at_fs);
         self.receiver
@@ -101,10 +106,7 @@ impl Pin {
                     v_dd: V_DD,
                     v_ss: V_SS,
                 },
-                |at_fs, level| {
-                    self.events.push((at_fs, level));
-                    self.unshown.push(vec![level]);
-                },
+                |at_fs, level| self.events.push((at_fs, level)),
             )
             .unwrap();
     }
@@ -144,16 +146,12 @@ impl AnalogEngine for Pin {
         self.observe(reached_fs);
         AnalogStep {
             reached_fs,
-            crossing: None,
+            crossings: Vec::new(),
         }
     }
 
     fn next_wakeup_fs(&self) -> Option<u64> {
         self.receiver.next_wakeup_fs()
-    }
-
-    fn take_level_change(&mut self) -> Option<Vec<Logic>> {
-        (!self.unshown.is_empty()).then(|| self.unshown.remove(0))
     }
 
     fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
@@ -262,7 +260,6 @@ fn a_glitch_expiry_drives_the_analog_side_before_the_next_advance() {
             final_fs: 100,
             commits: 3,
             crossings: 0,
-            max_deltas: 2,
             initial_solves: 1
         }
     );
@@ -318,45 +315,92 @@ fn a_sample_that_replaces_the_candidate_moves_the_deadline() {
 }
 
 #[test]
-fn a_sample_at_the_deadline_shows_both_changes_in_the_receiver_s_order() {
-    let run = simulate(
-        receiver(5, Some(0)),
-        &[(0, BAND), (10, HIGH), (15, BAND)],
-        100,
-    );
-    assert_eq!(run.events, [(15, Logic::One), (15, Logic::X)]);
-    assert_eq!(run.advances, [(0, 100), (10, 15), (15, 100)]);
+fn only_the_final_level_of_a_tick_reaches_the_digital_side() {
+    // Contract 4.6 queues the final changed value of each input as one
+    // batch. The high sample at 10 arms a candidate for One with deadline
+    // 15, and the node is back inside the band at 15. With no grace window
+    // the candidate is dropped at its deadline and nothing changes; with a
+    // zero grace window the output asks for x, which the digital side
+    // already has. In both cases the One the receiver was about to emit
+    // never reaches the digital side: it is shown no level at tick 15.
+    for grace in [None, Some(0)] {
+        let run = simulate(
+            receiver(5, grace),
+            &[(0, BAND), (10, HIGH), (15, BAND)],
+            100,
+        );
+        assert_eq!(run.events, Vec::new(), "grace {grace:?}");
+        assert_eq!(run.advances, [(0, 100), (10, 15), (15, 100)]);
+        assert_eq!(run.driven, [(0, levels(Logic::X))], "grace {grace:?}");
+        assert_eq!(run.applied, [(0, levels(Logic::X))]);
+        assert_eq!(
+            run.trace,
+            [
+                "drive 0 [X]",
+                "level 0 [X]",
+                "advance 0->10",
+                "advance 10->15",
+                "advance 15->100",
+            ]
+        );
+        assert_eq!(
+            run.summary,
+            RunSummary {
+                final_fs: 100,
+                commits: 3,
+                crossings: 0,
+                initial_solves: 1
+            }
+        );
+    }
+
+    // A candidate the node still supports at its deadline is delivered
+    // there, once, as the batch of that tick.
+    let run = simulate(receiver(5, None), &[(0, BAND), (10, HIGH)], 100);
+    assert_eq!(run.events, [(15, Logic::One)]);
     assert_eq!(
-        run.trace,
-        [
-            "drive 0 [X]",
-            "level 0 [X]",
-            "advance 0->10",
-            "advance 10->15",
-            "level 15 [One]",
-            "drive 15 [One]",
-            "level 15 [X]",
-            "drive 15 [X]",
-            "advance 15->100",
-        ]
+        run.driven,
+        [(0, levels(Logic::X)), (15, levels(Logic::One))]
     );
+}
+
+#[test]
+fn a_pulse_of_exactly_t_glitch_is_swallowed_at_the_receiver_s_deadline() {
+    // Contract 4.6: crossing records before timers due at the same tick,
+    // and a crossing invalidates a timer whose condition no longer holds.
+    // The coordinator lands on the deadline and the receiver is sampled
+    // there. The node left the high region after exactly t_glitch, so the
+    // sample at the deadline no longer supports the candidate for One: it
+    // is dropped, and the digital side, which drives Zero from tick zero,
+    // is shown nothing.
+    let run = simulate(receiver(5, None), &[(0, LOW), (10, HIGH), (15, LOW)], 100);
+    assert_eq!(run.events, Vec::new());
+    assert_eq!(run.driven, [(0, levels(Logic::Zero))]);
+    assert_eq!(
+        run.applied,
+        [(0, levels(Logic::X)), (0, levels(Logic::Zero))]
+    );
+    assert_eq!(run.advances, [(0, 100), (10, 15), (15, 100)]);
+    assert_eq!(run.summary.initial_solves, 2);
+
+    // One tick longer and the sample at the deadline still supports the
+    // candidate: One is delivered at 15, and Zero again five ticks after
+    // the node went low.
+    let run = simulate(receiver(5, None), &[(0, LOW), (10, HIGH), (16, LOW)], 100);
+    assert_eq!(run.events, [(15, Logic::One), (21, Logic::Zero)]);
     assert_eq!(
         run.driven,
         [
-            (0, levels(Logic::X)),
+            (0, levels(Logic::Zero)),
             (15, levels(Logic::One)),
-            (15, levels(Logic::X))
+            (21, levels(Logic::Zero))
         ]
     );
+    // The node's corner at 16 is reached on the way to the stop tick; the
+    // low sample there arms the candidate for Zero that fires at 21.
     assert_eq!(
-        run.summary,
-        RunSummary {
-            final_fs: 100,
-            commits: 3,
-            crossings: 0,
-            max_deltas: 3,
-            initial_solves: 1
-        }
+        run.advances,
+        [(0, 100), (10, 15), (15, 100), (16, 21), (21, 100)]
     );
 }
 
@@ -391,7 +435,6 @@ fn a_node_outside_the_band_at_the_operating_point_is_reported_at_tick_zero() {
             final_fs: 100,
             commits: 1,
             crossings: 0,
-            max_deltas: 0,
             initial_solves: 2
         }
     );

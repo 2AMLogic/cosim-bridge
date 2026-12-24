@@ -317,10 +317,13 @@ impl AnalogEngine for Pin {
         }
         AnalogStep {
             reached_fs,
-            crossing: crossing.map(|tick_fs| Crossing {
-                tick_fs,
-                comparator: 0,
-            }),
+            crossings: crossing
+                .map(|tick_fs| Crossing {
+                    tick_fs,
+                    comparator: 0,
+                })
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -1043,11 +1046,10 @@ fn a_same_tick_output_pulse_survives_a_single_run_until() {
     assert_eq!(vcd.values("pulse"), ["1", "0"]);
 }
 
-/// Reports the crossing's solution when its level change is delivered, or
-/// when an explicit breakpoint requests a sample at the current tick.
+/// Reports the crossing's solution with the step that lands on it, and
+/// again when an explicit breakpoint requests a sample at the current tick.
 struct SampledComparator {
     now_fs: u64,
-    pending_change: Option<u64>,
     sample: Option<u64>,
 }
 
@@ -1057,7 +1059,6 @@ impl SampledComparator {
     fn new() -> Self {
         Self {
             now_fs: 0,
-            pending_change: None,
             sample: Some(0),
         }
     }
@@ -1069,20 +1070,14 @@ impl AnalogEngine for SampledComparator {
     fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
         assert_eq!((from_fs, until_fs), (0, Self::CROSSING_FS));
         self.now_fs = until_fs;
-        self.pending_change = Some(until_fs);
+        self.sample = Some(until_fs);
         AnalogStep {
             reached_fs: until_fs,
-            crossing: Some(Crossing {
+            crossings: vec![Crossing {
                 tick_fs: until_fs,
                 comparator: 0,
-            }),
+            }],
         }
-    }
-
-    fn take_level_change(&mut self) -> Option<Vec<Logic>> {
-        let tick = self.pending_change.take()?;
-        self.sample = Some(tick);
-        Some(self.comparator_levels())
     }
 
     fn comparator_levels(&self) -> Vec<Logic> {

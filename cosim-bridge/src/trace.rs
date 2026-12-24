@@ -8,8 +8,9 @@
 //!   value changes and writes them as a four-state VCD file after IEEE Std
 //!   1364-2005 clause 18, with `$timescale 1fs` or `1ps`. Changes keep the
 //!   order they were recorded in, so several changes of one signal on one
-//!   tick, such as a receiver's timer expiry followed by a sample at that
-//!   tick, stay in sequence under one timestamp.
+//!   tick, such as a pulse a design drives inside one settle, stay in
+//!   sequence under one timestamp. A boundary input changes at most once per
+//!   tick: the coordinator delivers its final level as one batch.
 //! - **Analog.** [`AnalogTrace`] holds named node voltages and branch
 //!   currents sampled at ticks and writes them as one real transient plot in
 //!   the SPICE3 rawfile layout that the Nutmeg post-processor and its
@@ -963,8 +964,9 @@ pub trait AnalogProbe {
 /// engine's internal signals after them.
 ///
 /// Ordered probe events retain their engine timestamps. The final output
-/// snapshot is recorded at the tick the engine was run to. [`Self::finish`]
-/// returns the first recording fault.
+/// snapshot is recorded at the tick the engine was run to, and after each
+/// input batch, so an output the batch changes appears at the same tick and
+/// after the input. [`Self::finish`] returns the first recording fault.
 #[derive(Debug)]
 pub struct RecordingDigital<D> {
     inner: D,
@@ -1021,7 +1023,9 @@ impl<D: DigitalEngine + DigitalProbe> RecordingDigital<D> {
     }
 
     /// Record the internal events the engine has to report and then the
-    /// boundary outputs it drives at `at_fs`.
+    /// boundary outputs it drives at `at_fs`. A change that repeats the
+    /// signal's value records nothing, so an output captured twice on one
+    /// tick, after the batch and after the settle, appears once.
     fn capture(&mut self, at_fs: u64) {
         let Self {
             inner,
@@ -1196,12 +1200,6 @@ impl<A: AnalogEngine + AnalogProbe> AnalogEngine for RecordingAnalog<A> {
 
     fn next_wakeup_fs(&self) -> Option<u64> {
         self.inner.next_wakeup_fs()
-    }
-
-    fn take_level_change(&mut self) -> Option<Vec<Logic>> {
-        let change = self.inner.take_level_change();
-        self.capture();
-        change
     }
 
     fn checkpoint(&self) -> Option<Self::Checkpoint> {

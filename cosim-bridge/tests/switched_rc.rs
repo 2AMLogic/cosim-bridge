@@ -156,26 +156,27 @@ impl AnalogEngine for RcPlant {
         } else {
             self.voltage < threshold && threshold < self.source
         };
-        let crossing = if crosses {
+        let mut crossings = Vec::new();
+        if crosses {
             let ratio = (self.voltage - self.source) / (threshold - self.source);
             let tick_fs = commit_tick(from_fs as f64 + self.tau_fs * ratio.ln()).unwrap();
-            (tick_fs <= until_fs).then_some(Crossing {
-                tick_fs,
-                comparator: 0,
-            })
-        } else {
-            None
-        };
-        let reached_fs = crossing.map_or(until_fs, |c| c.tick_fs);
+            if tick_fs <= until_fs {
+                crossings.push(Crossing {
+                    tick_fs,
+                    comparator: 0,
+                });
+            }
+        }
+        let reached_fs = crossings.first().map_or(until_fs, |c| c.tick_fs);
         let decay = (-((reached_fs - from_fs) as f64) / self.tau_fs).exp();
         self.voltage = self.source + (self.voltage - self.source) * decay;
         self.samples.push((reached_fs, self.voltage));
-        if crossing.is_some() {
+        if !crossings.is_empty() {
             self.above = !self.above;
         }
         AnalogStep {
             reached_fs,
-            crossing,
+            crossings,
         }
     }
 

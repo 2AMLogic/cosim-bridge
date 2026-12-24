@@ -153,7 +153,8 @@ pub struct CoordinatorStats {
     pub final_fs: u64,
     pub commits: usize,
     pub crossings: usize,
-    pub max_deltas: u32,
+    /// Digital precision the coordinator ran on, in femtoseconds.
+    pub precision_fs: u64,
     pub initial_solves: u32,
 }
 
@@ -519,7 +520,13 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
         RecordingDigital::new(built.digital, &out_refs, &in_refs).map_err(|e| e.to_string())?;
     let mut rec_analog = RecordingAnalog::new(built.analog).map_err(|e| e.to_string())?;
 
-    let mut coordinator = Coordinator::new(Options::default());
+    // The plant's stimulus is laid out in femtoseconds, so the coordinator
+    // runs the digital side on the finest grid.
+    let precision_fs = Options::default().precision_fs;
+    let mut coordinator = Coordinator::new(Options {
+        precision_fs,
+        ..Options::default()
+    });
     let run_summary =
         match coordinator.run_to(&mut rec_digital, &mut rec_analog, manifest.stop_time_fs) {
             Ok(s) => s,
@@ -619,7 +626,7 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
                 final_fs: run_summary.final_fs,
                 commits: run_summary.commits,
                 crossings: run_summary.crossings,
-                max_deltas: run_summary.max_deltas,
+                precision_fs: precision_fs.get(),
                 initial_solves: run_summary.initial_solves,
             },
             trace_summary: TraceSummaryStats {

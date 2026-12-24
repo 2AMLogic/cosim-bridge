@@ -211,7 +211,7 @@
       <div class="kpi-card">
         <span class="kpi-label">Coordinator Horizon</span>
         <span id="kpi-horizon" class="kpi-value">--</span>
-        <span id="kpi-commits" class="kpi-sub">-- commits / -- max deltas</span>
+        <span id="kpi-commits" class="kpi-sub">-- commits / P = -- fs</span>
       </div>
       <div class="kpi-card">
         <span class="kpi-label">Crossings &amp; Breakpoints</span>
@@ -336,7 +336,7 @@
         <div class="panel-body">
           <ul class="scope-list">
             <li><strong>cosim_bridge::connect::{l2e, e2l, bidir}</strong>: Four-state (<code class="mono">0</code>/<code class="mono">1</code>/<code class="mono">X</code>/<code class="mono">Z</code>) <code class="mono">L2eDriver</code> with continuous linear Thevenin voltage/conductance ramps, <code class="mono">XPolicy</code>, and breakpoint requests; supply-referenced <code class="mono">E2lReceiver</code> with dual-threshold hysteresis, IEEE 1364 inertial <code class="mono">t_glitch</code> filter, and <code class="mono">t_x_grace</code> unknown-level window; <code class="mono">Bidir</code> open-drain and tri-state pin keeping outgoing <code class="mono">intent</code> and incoming <code class="mono">output</code> non-echoing.</li>
-            <li><strong>cosim_bridge::scheduler</strong>: Deterministic 1-femtosecond <code class="mono">Coordinator</code> over <code class="mono">DigitalEngine</code> and <code class="mono">AnalogEngine</code> traits with conservative lockstep, speculative <code class="mono">checkpoint</code>/<code class="mono">restore</code> rollback on comparator crossings, receiver timer wakeups, and bounded delta-cycle convergence.</li>
+            <li><strong>cosim_bridge::scheduler</strong>: Deterministic 1-femtosecond <code class="mono">Coordinator</code> over <code class="mono">DigitalEngine</code> and <code class="mono">AnalogEngine</code> traits with conservative lockstep, speculative <code class="mono">checkpoint</code>/<code class="mono">restore</code> rollback on comparator crossings, receiver timer wakeups, and one input batch and one digital settle per tick on the design's precision grid.</li>
             <li><strong>cosim_bridge::manifest</strong>: Declarative TOML and JSON partition-boundary manifest parser with exact decimal femtosecond scaling and single-pass electrical-rule validation (<code class="mono">cosim-bridge/manifest-diagnostics/1</code>).</li>
             <li><strong>cosim_bridge::trace</strong>: Clock-free <code class="mono">RecordingDigital</code> and <code class="mono">RecordingAnalog</code> recorders producing byte-deterministic IEEE 1364 4-state <code class="mono">trace.vcd</code>, SPICE3 ASCII/binary <code class="mono">trace.raw</code>, and SHA-256-stamped <code class="mono">summary.json</code> bundles with automatic speculative rollback pruning.</li>
           </ul>

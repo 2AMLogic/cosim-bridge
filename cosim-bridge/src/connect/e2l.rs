@@ -7,9 +7,10 @@
 //! the two is inside the band, where the output retains its level. A
 //! supply-relative threshold resolves to `v_ss + alpha * (v_dd - v_ss)` on
 //! every sample, so a moving supply can carry a steady input across a
-//! threshold. The inertial filter follows the gate and switch delay rules of
-//! IEEE Std 1364-2005; the conversion discipline is the Accellera Verilog-AMS
-//! connect-module one.
+//! threshold. The inertial filter is that of the gate and switch delays of
+//! IEEE Std 1364-2005, where a change that stays supported for `t_glitch` is
+//! accepted and a shorter one is swallowed; the conversion discipline is the
+//! Accellera Verilog-AMS connect-module one.
 //!
 //! The output starts at X. Every change away from X is a candidate that must
 //! stay supported for `t_glitch` before it is accepted. The change to X when a
@@ -20,9 +21,16 @@
 //! [`E2lReceiver::next_wakeup_fs`] reports the armed timer so the scheduler can
 //! run the receiver without another sample.
 //!
-//! A timer due at or before a sample's tick expires before that sample is
-//! applied, whether or not the scheduler called [`E2lReceiver::advance_to`]
-//! first, so a candidate still pending at its own deadline is accepted.
+//! A sample at the tick of a timer's deadline is the crossing record of that
+//! landing, and section 4.6 of the co-simulation contract orders crossing
+//! records before the timers due at the same tick: the timer fires only if
+//! the sample still meets its condition, and a sample that has ended it
+//! drops the timer. A pulse of exactly `t_glitch`, sampled where it ends, is
+//! therefore swallowed as a shorter one already was. A timer whose deadline
+//! passed without a sample expires at the next sample as it did, since
+//! nothing shows whether its condition held at the deadline, and
+//! [`E2lReceiver::advance_to`] fires a due timer on its own at a tick where
+//! no sample is taken.
 //!
 //! The receiver never predicts a crossing from sample values, so a solver may
 //! probe coarsely and then submit a refined crossing tick: any tick at or after
@@ -118,6 +126,18 @@ impl std::error::Error for Error {}
 struct Pending {
     target: Logic,
     deadline: u64,
+}
+
+impl Pending {
+    /// Whether a sample in `level` still meets the timer's condition at its
+    /// deadline: a glitch candidate needs its own region, a grace window the
+    /// band.
+    fn held_by(self, level: Option<Logic>) -> bool {
+        match self.target {
+            Logic::X => level.is_none(),
+            target => level == Some(target),
+        }
+    }
 }
 
 /// A single pin receiver whose output starts at X at tick zero.
@@ -245,14 +265,18 @@ impl E2lReceiver {
         Ok(())
     }
 
-    /// Apply a sample in tick order. A timer due at or before `at_fs` expires
-    /// first and is emitted before any change the sample causes. A sample at or
-    /// above `v_ih` supports One, at or below `v_il` Zero; either keeps a
-    /// candidate for the same level and arms or replaces one for the other.
-    /// A sample inside the band drops any candidate and starts, keeps or ends
-    /// the grace window. A zero duration takes effect at the sample's tick.
-    /// Same-tick samples apply in call order. Errors change nothing and emit
-    /// nothing.
+    /// Apply a sample in tick order. A timer due at or before `at_fs` is
+    /// emitted before any change the sample causes, unless the sample at its
+    /// own deadline has ended its condition: a candidate whose region the
+    /// sample confirms, or a grace window the sample extends, takes effect
+    /// there, and one the sample has left is dropped, as section 4.6 of the
+    /// co-simulation contract orders crossings before timers due at the same
+    /// tick. A sample at or above `v_ih` supports One, at or below `v_il`
+    /// Zero; either keeps a candidate for the same level and arms or replaces
+    /// one for the other. A sample inside the band drops any candidate and
+    /// starts, keeps or ends the grace window. A zero duration takes effect
+    /// at the sample's tick. Same-tick samples apply in call order. Errors
+    /// change nothing and emit nothing.
     pub fn sample(
         &mut self,
         at_fs: u64,
@@ -267,7 +291,9 @@ impl E2lReceiver {
         }
         let (v_il, v_ih) = self.thresholds(sample)?;
         let level = region(sample.v_in, v_il, v_ih);
-        let fired = self.due(at_fs);
+        let fired = self
+            .due(at_fs)
+            .filter(|pending| pending.deadline < at_fs || pending.held_by(level));
         let (output, pending) = match fired {
             Some(fired) => (fired.target, None),
             None => (self.output, self.pending),
@@ -778,21 +804,57 @@ mod tests {
     }
 
     #[test]
-    fn a_pulse_of_exactly_t_glitch_is_propagated_and_the_timer_wins_at_its_deadline() {
+    fn a_pulse_of_exactly_t_glitch_is_swallowed_when_the_sample_wins_at_its_deadline() {
+        // Contract 4.6: crossing records before timers due at the same tick,
+        // and a crossing invalidates a timer whose condition no longer holds.
+        // The low sample at 0 is confirmed by the one at 6, a tick past its
+        // deadline. The high sample at 6 arms a candidate for One with
+        // deadline 11, and the sample at 11, the deadline itself, no longer
+        // supports it, whether the node went on to the low region or only
+        // into the band, so the candidate is dropped and the output stays
+        // where it was.
         let params = Parameters {
             t_glitch: 5,
             ..parameters()
         };
-        let expected = [(5, Logic::Zero), (10, Logic::One), (15, Logic::Zero)];
-
-        let mut sampled = E2lReceiver::new(params).unwrap();
-        let mut events = run(
-            &mut sampled,
-            &[(0, sample(0.0)), (5, sample(3.0)), (10, sample(0.0))],
+        let mut low = E2lReceiver::new(params).unwrap();
+        let events = run(
+            &mut low,
+            &[(0, sample(0.0)), (6, sample(3.0)), (11, sample(0.0))],
         );
-        sampled.advance_to(15, sink(&mut events)).unwrap();
-        assert_eq!(events, expected);
+        assert_eq!(events, [(5, Logic::Zero)]);
+        assert_eq!((low.output(), low.next_wakeup_fs()), (Logic::Zero, None));
 
+        let mut band = E2lReceiver::new(params).unwrap();
+        let events = run(
+            &mut band,
+            &[(0, sample(0.0)), (6, sample(3.0)), (11, sample(1.0))],
+        );
+        assert_eq!(events, [(5, Logic::Zero)]);
+        assert_eq!((band.output(), band.next_wakeup_fs()), (Logic::Zero, None));
+
+        // A sample at the deadline that still supports the candidate accepts
+        // it there.
+        let mut held = E2lReceiver::new(params).unwrap();
+        let events = run(
+            &mut held,
+            &[(0, sample(0.0)), (6, sample(3.0)), (11, sample(3.0))],
+        );
+        assert_eq!(events, [(5, Logic::Zero), (11, Logic::One)]);
+        assert_eq!(held.next_wakeup_fs(), None);
+
+        // Nothing sampled at the deadline: the timer takes effect at the
+        // next sample as it always did, since nothing shows whether its
+        // condition held there.
+        let mut late = E2lReceiver::new(params).unwrap();
+        let events = run(
+            &mut late,
+            &[(0, sample(0.0)), (6, sample(3.0)), (12, sample(0.0))],
+        );
+        assert_eq!(events, [(5, Logic::Zero), (11, Logic::One)]);
+
+        // Where the scheduler fires the timer on its own at the deadline,
+        // with no sample there, it is accepted before the sample that follows.
         let mut advanced = E2lReceiver::new(params).unwrap();
         let mut events = Vec::new();
         advanced.sample(0, sample(0.0), sink(&mut events)).unwrap();
@@ -801,15 +863,42 @@ mod tests {
         advanced.advance_to(10, sink(&mut events)).unwrap();
         advanced.sample(10, sample(0.0), sink(&mut events)).unwrap();
         advanced.advance_to(15, sink(&mut events)).unwrap();
-        assert_eq!(events, expected);
+        assert_eq!(
+            events,
+            [(5, Logic::Zero), (10, Logic::One), (15, Logic::Zero)]
+        );
 
+        // A change shorter than t_glitch is swallowed, whatever follows.
         let mut reverted = E2lReceiver::new(params).unwrap();
         let events = run(
             &mut reverted,
-            &[(0, sample(0.0)), (5, sample(3.0)), (9, sample(0.0))],
+            &[(0, sample(0.0)), (6, sample(3.0)), (9, sample(0.0))],
         );
         assert_eq!(events, [(5, Logic::Zero)]);
         assert_eq!(reverted.next_wakeup_fs(), None);
+    }
+
+    #[test]
+    fn a_grace_window_ended_by_the_sample_at_its_deadline_does_not_emit_x() {
+        // The same order for a grace window: the band sample at 5 opens a
+        // window with deadline 15, and the high sample at 15 has ended it.
+        let mut receiver = E2lReceiver::new(Parameters {
+            t_glitch: 5,
+            t_x_grace: Some(10),
+            ..parameters()
+        })
+        .unwrap();
+        let mut events = Vec::new();
+        receiver.sample(0, sample(3.0), sink(&mut events)).unwrap();
+        receiver.advance_to(5, sink(&mut events)).unwrap();
+        receiver.sample(5, sample(1.0), sink(&mut events)).unwrap();
+        assert_eq!(receiver.next_wakeup_fs(), Some(15));
+        receiver.sample(15, sample(3.0), sink(&mut events)).unwrap();
+        assert_eq!(events, [(5, Logic::One)]);
+        assert_eq!(
+            (receiver.output(), receiver.next_wakeup_fs()),
+            (Logic::One, None)
+        );
     }
 
     #[test]

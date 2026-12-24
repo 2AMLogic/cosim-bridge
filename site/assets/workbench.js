@@ -1001,7 +1001,7 @@ function renderKpis(resp) {
     .join(" \u00B7 ");
 
   dom.kpiHorizon.textContent = fmtTimePsFromFs(coord.final_fs);
-  dom.kpiCommits.textContent = `${coord.commits} commits / ${coord.max_deltas} max \u0394`;
+  dom.kpiCommits.textContent = `${coord.commits} commits / P = ${coord.precision_fs} fs`;
 
   dom.kpiCrossings.textContent = `${coord.crossings} crossings`;
   dom.kpiBreakpoints.textContent = `${ts.breakpoint_count} L2E/Bidir breakpoints`;

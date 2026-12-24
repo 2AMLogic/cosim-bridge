@@ -14,6 +14,7 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 - **PR #36**: feat: add partition-boundary manifest parser and validator
 - **Issue #34** (closed): Add declarative partition-boundary manifest parser and electrical-rule validator
+- **Issue #3** (closed): Add declarative partition-boundary manifest validator and synchronized VCD + SPICE .raw trace recorder
 
 ### 2026-12-22
 

@@ -30,16 +30,29 @@
 //!   `r_off`, `c_load`, `t_rise`, `t_fall`, and `x_policy`, which defaults to
 //!   `mid_rail`). An `e2l` profile holds the fields of [`e2l::Parameters`]:
 //!   `v_il` and `v_ih`, each a number (a fixed voltage) or a `{ fixed = .. }`
-//!   or `{ supply_relative = .. }` table, plus `t_glitch` and the optional
-//!   `t_x_grace`. A `bidir` profile adds a `mode` of `open_drain` or
+//!   or `{ supply_relative = .. }` table, plus `t_glitch`, the optional
+//!   `t_x_grace` and the optional `delay`, zero when absent. A `bidir` profile adds a `mode` of `open_drain` or
 //!   `tri_state` and nests a `driver` and a `receiver` table.
 //! - `bindings`: an array of `{ digital_port, bits, direction, profile,
 //!   analog_node` or `analog_nodes, supply_domain, power_on }` tables.
 //!   `direction` is `l2e`, `e2l` or `bidir` and must agree with the profile's
-//!   kind. `power_on` is optional, allowed only where the design reads the
-//!   port (`e2l` and `bidir`), and is one of the strings `"0"`, `"1"` or
-//!   `"x"`, which every bit of the binding takes; bits that differ need a
-//!   binding each. An absent `power_on` means `x`.
+//!   kind. An `e2l` binding may add `reference_node` or `reference_nodes`.
+//!   `power_on` is optional, allowed only where the design reads the port
+//!   (`e2l` and `bidir`), and is one of the strings `"0"`, `"1"` or `"x"`,
+//!   which every bit of the binding takes; bits that differ need a binding
+//!   each. An absent `power_on` means `x`.
+//!
+//! # Differences of two nodes
+//!
+//! An `e2l` receiver watches the voltage of its analog node. With a reference
+//! node it watches the difference, `V(analog_node) - V(reference_node)`, as
+//! section 5.1 of the co-simulation contract allows, and its thresholds apply
+//! to that difference; a supply-relative one resolves as it does for a single
+//! node. `reference_nodes` lists one reference per analog node, in the same
+//! order, and bits may share a reference. A reference must differ from the
+//! node it is paired with. Only `e2l` bindings take one: an `l2e` binding
+//! watches nothing, and the receiver of a `bidir` pin watches the pin's own
+//! node, so both are [`Code::InvalidValue`].
 //!
 //! # The contract's fields
 //!
@@ -58,7 +71,7 @@
 //! | ports: digital port and bit slice | `bindings[].digital_port`, `bits` |
 //! | ports: direction | `bindings[].direction` |
 //! | ports: analog node | `bindings[].analog_node` or `analog_nodes` |
-//! | ports: analog node pair | not supported yet; a binding names one node per bit |
+//! | ports: analog node pair | `bindings[].analog_node` and `reference_node`, or their plurals; `e2l` only |
 //! | ports: driver or receiver parameters | `bindings[].profile`, naming one of `profiles` |
 //! | ports: declared power-on value | `bindings[].power_on` |
 //! | limits: initialisation solve limit | `max_initial_solves` |
@@ -85,10 +98,10 @@
 //!
 //! # The precision grid
 //!
-//! `stop_time` and every receiver duration (`t_glitch` and `t_x_grace`, of an
-//! `e2l` profile or the receiver of a `bidir` one) are whole multiples of the
-//! precision: [`Code::StopTimeOffGrid`] and [`Code::DurationOffGrid`]. Driver
-//! ramp times need not be (contract section 3). A precision that is itself
+//! `stop_time` and every receiver duration (`t_glitch`, `t_x_grace` and
+//! `delay`, of an `e2l` profile or the receiver of a `bidir` one) are whole
+//! multiples of the precision: [`Code::StopTimeOffGrid`] and
+//! [`Code::DurationOffGrid`]. Driver ramp times need not be (contract section 3). A precision that is itself
 //! rejected skips the grid rules.
 //!
 //! # Electrical rules
@@ -99,13 +112,15 @@
 //!   An accepted manifest's profiles therefore all construct. A negative
 //!   resistance or time has its own code; any other out-of-range value is
 //!   [`Code::InvalidParameter`].
-//! - `v_il` must be below `v_ih`. Two fixed or two supply-relative thresholds
+//! - `v_il` must not be above `v_ih`; equal thresholds make a comparator (see
+//!   [`crate::connect::e2l`]), with or without a `t_x_grace`, which it
+//!   ignores. Two fixed or two supply-relative thresholds
 //!   are compared as written. A mixed pair depends on the supply, so it is
 //!   resolved for each binding against its supply domain at the nominal
 //!   voltage with `v_ss` taken as 0 V, using the receiver's own resolution.
-//!   Equality is rejected.
 //! - A binding's bit-slice width must equal the number of analog nodes bound
 //!   to it. A binding without `bits` is one bit wide; `bits = "7:0"` is eight.
+//!   A list of reference nodes has the length of the list of analog nodes.
 //!   Analog nodes are listed from the slice's first index to its last.
 //! - Two `l2e` bindings must not drive one analog node. Bidirectional pins are
 //!   built for shared nodes and receivers only observe, so they never
@@ -175,7 +190,7 @@ const DRIVER_FIELDS: &[&str] = &[
     "t_fall",
     "x_policy",
 ];
-const RECEIVER_FIELDS: &[&str] = &["v_il", "v_ih", "t_glitch", "t_x_grace"];
+const RECEIVER_FIELDS: &[&str] = &["v_il", "v_ih", "t_glitch", "t_x_grace", "delay"];
 const BIDIR_FIELDS: &[&str] = &["kind", "mode", "driver", "receiver"];
 const BINDING_FIELDS: &[&str] = &[
     "digital_port",
@@ -184,6 +199,8 @@ const BINDING_FIELDS: &[&str] = &[
     "profile",
     "analog_node",
     "analog_nodes",
+    "reference_node",
+    "reference_nodes",
     "supply_domain",
     "power_on",
 ];
@@ -241,7 +258,7 @@ pub enum Code {
     TimeNotRepresentable,
     /// A connect-module parameter is outside its documented range.
     InvalidParameter,
-    /// `v_il` is not below `v_ih`.
+    /// `v_il` is above `v_ih`.
     ThresholdsUnordered,
     /// A binding names a supply domain that is not declared.
     UnknownSupplyDomain,
@@ -518,6 +535,8 @@ pub struct E2lProfile {
     pub t_glitch_fs: u64,
     /// The unknown-level grace window in femtoseconds; `None` never emits X.
     pub t_x_grace_fs: Option<u64>,
+    /// The added delay of every emitted change in femtoseconds.
+    pub delay_fs: u64,
 }
 
 impl E2lProfile {
@@ -528,6 +547,7 @@ impl E2lProfile {
             v_ih: self.v_ih,
             t_glitch: self.t_glitch_fs,
             t_x_grace: self.t_x_grace_fs,
+            delay: self.delay_fs,
         }
     }
 }
@@ -611,6 +631,9 @@ pub struct Binding {
     pub profile: String,
     /// The analog nodes, one per bit from the slice's first index to its last.
     pub analog_nodes: Vec<String>,
+    /// The reference node of each analog node, in the same order, of an `e2l`
+    /// binding that watches differences; empty when it watches single nodes.
+    pub reference_nodes: Vec<String>,
     /// The name of the supply domain.
     pub supply_domain: String,
     /// The level every digital input bit of the binding holds while the
@@ -1420,14 +1443,14 @@ impl Builder {
             }
         }
         let unordered = match (v_il, v_ih) {
-            (Some(Threshold::Fixed(low)), Some(Threshold::Fixed(high))) if low >= high => {
-                Some(format!("`v_il` ({low} V) must be below `v_ih` ({high} V)"))
+            (Some(Threshold::Fixed(low)), Some(Threshold::Fixed(high))) if low > high => {
+                Some(format!("`v_il` ({low} V) must not be above `v_ih` ({high} V)"))
             }
             (Some(Threshold::SupplyRelative(low)), Some(Threshold::SupplyRelative(high)))
-                if low >= high =>
+                if low > high =>
             {
                 Some(format!(
-                    "`v_il` ({low} of the supply span) must be below `v_ih` ({high} of the supply span)"
+                    "`v_il` ({low} of the supply span) must not be above `v_ih` ({high} of the supply span)"
                 ))
             }
             _ => None,
@@ -1456,21 +1479,29 @@ impl Builder {
             None => Some(None),
             Some(value) => self.time(value, &child(path, "t_x_grace")).map(Some),
         };
+        let delay_fs = match table.get("delay") {
+            None => Some(0),
+            Some(value) => self.time(value, &child(path, "delay")),
+        };
         self.check_receiver(v_il, v_ih, path);
         for (key, time_fs) in [
             ("t_glitch", t_glitch_fs),
             ("t_x_grace", t_x_grace_fs.flatten()),
+            ("delay", delay_fs),
         ] {
             self.on_grid(time_fs, &child(path, key), Code::DurationOffGrid);
         }
         let thresholds = v_il.zip(v_ih);
-        let profile = match (thresholds, t_glitch_fs, t_x_grace_fs) {
-            (Some((v_il, v_ih)), Some(t_glitch_fs), Some(t_x_grace_fs)) => Some(E2lProfile {
-                v_il,
-                v_ih,
-                t_glitch_fs,
-                t_x_grace_fs,
-            }),
+        let profile = match (thresholds, t_glitch_fs, t_x_grace_fs, delay_fs) {
+            (Some((v_il, v_ih)), Some(t_glitch_fs), Some(t_x_grace_fs), Some(delay_fs)) => {
+                Some(E2lProfile {
+                    v_il,
+                    v_ih,
+                    t_glitch_fs,
+                    t_x_grace_fs,
+                    delay_fs,
+                })
+            }
             _ => None,
         };
         if let Some(Err(error @ e2l::Error::InvalidParameter(name))) = profile
@@ -1723,6 +1754,7 @@ impl Builder {
             }
         };
         self.unknown_fields(table, path, BINDING_FIELDS);
+        let references = self.references(table, path, direction, nodes.as_deref());
 
         // The width rule needs how many nodes are bound, malformed ones
         // included, and a `bits` that is absent or valid.
@@ -1800,6 +1832,7 @@ impl Builder {
                 v_ih,
                 t_glitch: 0,
                 t_x_grace: None,
+                delay: 0,
             })
             .and_then(|receiver| receiver.thresholds(sample));
             if resolved == Err(e2l::Error::InvalidThresholds) {
@@ -1807,7 +1840,7 @@ impl Builder {
                     Code::ThresholdsUnordered,
                     &child(path, "profile"),
                     format!(
-                        "`v_il` is not below `v_ih` when resolved against supply domain `{domain}` at its nominal voltage {v_dd} V with `v_ss` taken as 0 V"
+                        "`v_il` is above `v_ih` when resolved against supply domain `{domain}` at its nominal voltage {v_dd} V with `v_ss` taken as 0 V"
                     ),
                 );
             }
@@ -1823,6 +1856,7 @@ impl Builder {
             supply_domain,
             analog_nodes,
             power_on,
+            references,
         ) {
             (
                 Some(digital_port),
@@ -1831,12 +1865,14 @@ impl Builder {
                 Some(supply_domain),
                 Some(analog_nodes),
                 Some(power_on),
+                Some(reference_nodes),
             ) => Some(Binding {
                 digital_port: digital_port.clone(),
                 bits,
                 direction,
                 profile,
                 analog_nodes,
+                reference_nodes,
                 supply_domain,
                 power_on,
             }),
@@ -1851,6 +1887,80 @@ impl Builder {
             listed,
             binding,
         })
+    }
+
+    /// The reference nodes of a binding, empty when it names none, or `None`
+    /// when what it names is not usable. `nodes` are its analog nodes.
+    fn references(
+        &mut self,
+        table: &Table,
+        path: &str,
+        direction: Option<Direction>,
+        nodes: Option<&[Option<String>]>,
+    ) -> Option<Vec<String>> {
+        let (names, listed, names_path) =
+            match (table.get("reference_node"), table.get("reference_nodes")) {
+                (None, None) => return Some(Vec::new()),
+                (Some(single), None) => {
+                    let names_path = child(path, "reference_node");
+                    let name = self.string(single, &names_path);
+                    (vec![name], false, names_path)
+                }
+                (None, Some(list)) => {
+                    let names_path = child(path, "reference_nodes");
+                    (self.strings(list, &names_path)?, true, names_path)
+                }
+                (Some(_), Some(_)) => {
+                    self.push(
+                        Code::InvalidValue,
+                        path,
+                        "`reference_node` and `reference_nodes` are mutually exclusive",
+                    );
+                    return None;
+                }
+            };
+        let mut usable = true;
+        if let Some(direction) = direction.filter(|direction| *direction != Direction::E2l) {
+            self.push(
+                Code::InvalidValue,
+                &names_path,
+                format!(
+                    "only an `e2l` binding takes a reference node, but this one is `{direction}`"
+                ),
+            );
+            usable = false;
+        }
+        if let Some(nodes) = nodes {
+            if nodes.len() != names.len() {
+                self.push(
+                    Code::WidthMismatch,
+                    &names_path,
+                    format!(
+                        "{} reference nodes are named for {} analog nodes",
+                        names.len(),
+                        nodes.len()
+                    ),
+                );
+                usable = false;
+            }
+            for (index, (node, name)) in nodes.iter().zip(&names).enumerate() {
+                if node.is_some() && node == name {
+                    let name_path = if listed {
+                        index_path(&names_path, index)
+                    } else {
+                        names_path.clone()
+                    };
+                    self.push(
+                        Code::InvalidValue,
+                        &name_path,
+                        "a reference node must differ from the node it is the reference of",
+                    );
+                    usable = false;
+                }
+            }
+        }
+        let names = names.into_iter().collect::<Option<Vec<String>>>();
+        names.filter(|_| usable)
     }
 
     fn bits(&mut self, value: &Node, path: &str) -> Option<BitSlice> {
@@ -2385,6 +2495,7 @@ mod tests {
             v_ih: Threshold::Fixed(0.7),
             t_glitch_fs: 0,
             t_x_grace_fs: None,
+            delay_fs: 0,
         }
     }
 

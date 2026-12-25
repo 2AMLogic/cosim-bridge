@@ -194,6 +194,7 @@ impl RcOscillator {
             v_ih: Threshold::Fixed(V_IH),
             t_glitch: DELAY_FS,
             t_x_grace: None,
+            delay: 0,
         })
         .unwrap();
         Self {

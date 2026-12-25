@@ -47,6 +47,7 @@ fn receiver(t_glitch: u64, t_x_grace: Option<u64>) -> e2l::Parameters {
         v_ih: Threshold::SupplyRelative(0.75),
         t_glitch,
         t_x_grace,
+        delay: 0,
     }
 }
 

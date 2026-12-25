@@ -1,7 +1,7 @@
 //! Binding a validated manifest to its connect modules: one test per
 //! acceptance criterion of the binder.
 
-use cosim_bridge::boundary::{Boundary, Error, Port, PortDirection, Signal, Supply};
+use cosim_bridge::boundary::{Boundary, Error, Port, PortDirection, Signal, Supply, Thresholds};
 use cosim_bridge::connect::e2l::{self, Threshold};
 use cosim_bridge::connect::l2e;
 use cosim_bridge::connect::Logic;
@@ -13,6 +13,10 @@ use cosim_bridge::trace::{DigitalProbe, RecordingDigital, Timescale};
 use std::f64::consts::LN_2;
 
 const NS: u64 = 1_000_000;
+
+fn thresholds(v_il: f64, v_ih: f64) -> Thresholds {
+    Thresholds { v_il, v_ih }
+}
 const FS_PER_SECOND: f64 = 1.0e15;
 
 /// A bus, a comparator and an open-drain line across two supply domains.
@@ -352,6 +356,7 @@ fn a_bus_a_comparator_and_an_open_drain_pin_run_through_the_coordinator() {
         port: port.to_owned(),
         bit,
         node,
+        reference: None,
         supply_domain: if port == "dut.sda" { 1 } else { 0 },
         name: name.to_owned(),
     };
@@ -1127,8 +1132,14 @@ fn a_supply_relative_threshold_follows_the_supply_the_plant_solved() {
     let at = |v_dd: f64| Supply { v_dd, v_ss: 0.0 };
     // At the nominal 1.2 V the thresholds are 0.3 V and 0.6 V; at 1.5 V the
     // fixed one stays and the supply-relative one moves to 0.75 V.
-    assert_eq!(boundary.thresholds(0, at(1.2)).unwrap(), (0.3, 1.2 * 0.5));
-    assert_eq!(boundary.thresholds(0, at(1.5)).unwrap(), (0.3, 0.75));
+    assert_eq!(
+        boundary.thresholds(0, at(1.2)).unwrap(),
+        thresholds(0.3, 1.2 * 0.5)
+    );
+    assert_eq!(
+        boundary.thresholds(0, at(1.5)).unwrap(),
+        thresholds(0.3, 0.75)
+    );
     assert_eq!(
         boundary
             .thresholds(
@@ -1139,7 +1150,7 @@ fn a_supply_relative_threshold_follows_the_supply_the_plant_solved() {
                 }
             )
             .unwrap(),
-        (0.3, 1.0)
+        thresholds(0.3, 1.0)
     );
     assert_eq!(boundary.thresholds(1, at(1.2)), Err(Error::UnknownInput(1)));
 
@@ -1202,7 +1213,7 @@ fn a_mixed_threshold_pair_is_ordered_against_the_actual_supply() {
                 v_ss: 0.0
             }
         ),
-        Ok((0.6, 0.7))
+        Ok(thresholds(0.6, 0.7))
     );
     assert_eq!(
         boundary.thresholds(
@@ -1701,6 +1712,7 @@ fn power_on_values_follow_the_input_vector() {
             v_ih: Threshold::Fixed(0.8),
             t_glitch_fs: 0,
             t_x_grace_fs: None,
+            delay_fs: 0,
         }),
     );
     let ports = [port("dut.dac", PortDirection::Input, 8)];

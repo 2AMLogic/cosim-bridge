@@ -2,10 +2,10 @@
 //! workbench (`https://cosim.2amlogic.com/`).
 //!
 //! Reads a JSON [`SimRequest`] from standard input, validates the partition
-//! manifest with [`cosim_bridge::manifest::Manifest`], binds valid manifests
-//! to the in-crate mixed-signal test plant (`L2E`, `E2L`, `Bidir`), advances
-//! [`cosim_bridge::scheduler::Coordinator`] in conservative lockstep or
-//! speculative checkpoint-rollback mode behind
+//! manifest with [`cosim_bridge::manifest::Manifest`], binds accepted ones
+//! with [`cosim_bridge::boundary::Boundary`] to the in-crate mixed-signal
+//! test plant, advances [`cosim_bridge::scheduler::Coordinator`] in
+//! conservative lockstep or speculative checkpoint-rollback mode behind
 //! [`cosim_bridge::trace::{RecordingDigital, RecordingAnalog}`], and emits a
 //! deterministic JSON [`SimResponse`] containing time-aligned 4-state VCD
 //! lanes, analog waveforms, ERC diagnostics, and downloadable `trace.vcd` and
@@ -24,7 +24,9 @@ use cosim_bridge::scheduler::{Coordinator, Options};
 use cosim_bridge::trace::{
     DigitalTrace, RawEncoding, RecordingAnalog, RecordingDigital, Timescale,
 };
-use plant::{build_plant, LaneMeta, NodeWaveform, PlantOverrides, Scenario};
+use plant::{
+    build_plant, BuildError, LaneMeta, NodeWaveform, PlantOverrides, Scenario, PRECISION_FS,
+};
 use serde::{Deserialize, Serialize};
 
 fn main() -> ExitCode {
@@ -247,14 +249,23 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
     };
 
     let scenario = Scenario::parse(&req.scenario);
-    let built = match build_plant(&manifest, scenario, req.speculative, req.plant) {
+    let built = match build_plant(&manifest, scenario, req.speculative, req.plant, limits) {
         Ok(b) => b,
-        Err(msg) => {
+        Err(BuildError::Unsupported(message)) => {
             return Ok(SimResponse {
                 status: "runtime_fault",
                 manifest_format: fmt_norm,
                 erc_report: clean_erc,
-                runtime_error: Some(msg),
+                runtime_error: Some(message),
+                simulation: None,
+            });
+        }
+        Err(BuildError::Unbound(report)) => {
+            return Ok(SimResponse {
+                status: "erc_failed",
+                manifest_format: fmt_norm,
+                erc_report: ErcOutcome::Failed(report),
+                runtime_error: None,
                 simulation: None,
             });
         }
@@ -262,18 +273,20 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
 
     let out_refs: Vec<&str> = built.out_names.iter().map(String::as_str).collect();
     let in_refs: Vec<&str> = built.in_names.iter().map(String::as_str).collect();
+    let power_on = built.analog.power_on_inputs().to_vec();
 
     let mut rec_digital =
         RecordingDigital::new(built.digital, &out_refs, &in_refs).map_err(|e| e.to_string())?;
     let mut rec_analog = RecordingAnalog::new(built.analog).map_err(|e| e.to_string())?;
 
     // The plant's stimulus is laid out in femtoseconds, so the coordinator
-    // runs the digital side on the finest grid.
-    let precision_fs = Options::default().precision_fs;
+    // runs the digital side on that grid; the limit on initial-state solves
+    // and the power-on values are the manifest's own.
     let mut coordinator = Coordinator::new(Options {
-        precision_fs,
-        ..Options::default()
-    });
+        precision_fs: PRECISION_FS,
+        max_initial_solves: manifest.max_initial_solves,
+    })
+    .with_power_on(&power_on);
     let run_summary =
         match coordinator.run_to(&mut rec_digital, &mut rec_analog, manifest.stop_time_fs) {
             Ok(s) => s,
@@ -345,7 +358,7 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
                 final_fs: run_summary.final_fs,
                 commits: run_summary.commits,
                 crossings: run_summary.crossings,
-                precision_fs: precision_fs.get(),
+                precision_fs: PRECISION_FS.get(),
                 initial_solves: run_summary.initial_solves,
             },
             trace_summary: TraceSummaryStats {
@@ -870,6 +883,223 @@ supply_domain = "io"
         for (fs_node, ps_node) in fs_sim.analog_nodes.iter().zip(&ps_sim.analog_nodes) {
             assert_eq!(fs_node.ticks_fs, ps_node.ticks_fs);
             assert_eq!(fs_node.v_node, ps_node.v_node);
+        }
+    }
+
+    fn lane<'a>(sim: &'a SimulationPayload, name: &str) -> &'a DigitalLane {
+        sim.digital_lanes.iter().find(|l| l.name == name).unwrap()
+    }
+
+    #[test]
+    fn binder_rejections_reach_the_workbench_as_diagnostics() {
+        let receiver = "digital_port = \"dut.u_rx.sense\"\ndirection = \"e2l\"\nprofile = \"schmitt_rx\"\nanalog_node = \"rc_node\"";
+        for (replacement, code, path) in [
+            (
+                "digital_port = \"dut.u_clk.drv\"\ndirection = \"l2e\"\nprofile = \"cmos_drv\"\nanalog_node = \"rc_node2\"",
+                Code::DuplicateBit,
+                "bindings[1].digital_port",
+            ),
+            (
+                "digital_port = \"dut.u_clk.drv\"\ndirection = \"e2l\"\nprofile = \"schmitt_rx\"\nanalog_node = \"rc_node\"",
+                Code::PortDirection,
+                "bindings[1].direction",
+            ),
+            (
+                "digital_port = \"dut u_rx sense\"\ndirection = \"e2l\"\nprofile = \"schmitt_rx\"\nanalog_node = \"rc_node\"",
+                Code::UnrecordableName,
+                "bindings[1].digital_port",
+            ),
+        ] {
+            assert!(PRESET_CMOS_RC_TOML.contains(receiver));
+            let toml = PRESET_CMOS_RC_TOML.replace(receiver, replacement);
+            let response = run_request(&req("cmos_rc", &toml, true)).unwrap();
+            assert_eq!(response.status, "erc_failed", "{code}");
+            assert!(response.runtime_error.is_none(), "{code}");
+            assert!(response.simulation.is_none(), "{code}");
+            let json = serde_json::to_value(&response).unwrap();
+            assert_eq!(json["erc_report"]["schema"], REPORT_SCHEMA);
+            assert_eq!(json["erc_report"]["total"], 1, "{code}");
+            assert_eq!(json["erc_report"]["diagnostics"][0]["code"], code.as_str());
+            assert_eq!(json["erc_report"]["diagnostics"][0]["path"], path);
+        }
+    }
+
+    #[test]
+    fn the_plants_own_signal_names_yield_to_the_boundarys() {
+        let sense = r#"
+[profiles.sense]
+kind = "e2l"
+v_il = { supply_relative = 0.30 }
+v_ih = { supply_relative = 0.70 }
+t_glitch = 30
+t_x_grace = 450
+
+[[bindings]]
+digital_port = "periph_bus"
+direction = "e2l"
+profile = "sense"
+analog_node = "sda"
+supply_domain = "io"
+"#;
+        let cmos: [(&str, &str); 3] = [
+            ("dut.u_clk.drv", "l2e_out"),
+            ("rx_edges", "e2l_in"),
+            ("rx_edges_2", "internal"),
+        ];
+        let ringing: [(&str, &str); 4] = [
+            ("dut.u_tx.drv", "l2e_out"),
+            ("xtalk_spike", "e2l_in"),
+            ("rx_edges", "internal"),
+            ("xtalk_spike_2", "internal"),
+        ];
+        let i2c: [(&str, &str); 5] = [
+            ("dut.u_i2c.sda.drv", "bidir_intent"),
+            ("dut.u_i2c.sda.obs", "bidir_obs"),
+            ("periph_bus", "e2l_in"),
+            ("rx_edges", "internal"),
+            ("periph_bus_2", "internal"),
+        ];
+        for (scenario, toml, expected) in [
+            (
+                "cmos_rc",
+                PRESET_CMOS_RC_TOML.replace("dut.u_rx.sense", "rx_edges"),
+                &cmos[..],
+            ),
+            (
+                "rail_ringing",
+                PRESET_RAIL_RINGING_TOML.replace("dut.u_rx.clean", "xtalk_spike"),
+                &ringing[..],
+            ),
+            (
+                "bidir_i2c",
+                format!("{PRESET_BIDIR_I2C_TOML}{sense}"),
+                &i2c[..],
+            ),
+        ] {
+            let response = run_request(&req(scenario, &toml, true)).unwrap();
+            assert_eq!(response.status, "ok", "{expected:?}");
+            let sim = response.simulation.unwrap();
+            let lanes: Vec<(&str, &str)> = sim
+                .digital_lanes
+                .iter()
+                .map(|lane| (lane.name.as_str(), lane.role))
+                .collect();
+            assert_eq!(lanes, expected);
+            assert!(sim
+                .digital_lanes
+                .iter()
+                .all(|lane| !lane.transitions.is_empty()));
+        }
+    }
+
+    #[test]
+    fn run_settings_are_honoured_or_rejected_and_never_ignored() {
+        let plain = run_request(&req("cmos_rc", PRESET_CMOS_RC_TOML, true))
+            .unwrap()
+            .simulation
+            .unwrap();
+        let with = |line: &str| {
+            PRESET_CMOS_RC_TOML.replacen(
+                "stop_time = 6000",
+                &format!("{line}\nstop_time = 6000"),
+                1,
+            )
+        };
+
+        // The stimulus is laid out in femtoseconds, so a coarser grid is
+        // refused rather than dropped.
+        let coarse = run_request(&req("cmos_rc", &with("precision = 0.01"), true)).unwrap();
+        assert_eq!(coarse.status, "runtime_fault");
+        assert!(coarse.simulation.is_none());
+        let error = coarse.runtime_error.unwrap();
+        assert!(
+            error.contains("`precision`") && error.contains("not supported"),
+            "{error}"
+        );
+
+        // A declared 1 fs grid, a solve limit and a crossing-time bound are
+        // kept, and none moves a waveform: the search refines every crossing
+        // to 1 fs, which meets every bound a manifest can declare.
+        for line in [
+            "precision = 0.001",
+            "max_initial_solves = 1",
+            "crossing_time_bound = 0.5",
+        ] {
+            let sim = run_request(&req("cmos_rc", &with(line), true))
+                .unwrap()
+                .simulation
+                .expect(line);
+            assert_eq!(sim.artifacts.vcd, plain.artifacts.vcd, "{line}");
+            assert_eq!(sim.artifacts.raw_ascii, plain.artifacts.raw_ascii, "{line}");
+            assert_eq!(sim.coordinator.precision_fs, 1, "{line}");
+            assert_eq!(sim.coordinator.initial_solves, 1, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_power_on_value_is_what_the_design_first_settles_on() {
+        for (scenario, toml, port, lane_name) in [
+            (
+                "cmos_rc",
+                PRESET_CMOS_RC_TOML,
+                "dut.u_rx.sense",
+                "dut.u_rx.sense",
+            ),
+            (
+                "bidir_i2c",
+                PRESET_BIDIR_I2C_TOML,
+                "dut.u_i2c.sda",
+                "dut.u_i2c.sda.obs",
+            ),
+        ] {
+            let undeclared = run_request(&req(scenario, toml, true))
+                .unwrap()
+                .simulation
+                .unwrap();
+            let shown = |sim: &SimulationPayload| {
+                lane(sim, lane_name)
+                    .transitions
+                    .iter()
+                    .map(|t| (t.tick_fs, t.state.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(shown(&undeclared)[0], (0, "X".to_owned()), "{scenario}");
+            assert!(shown(&undeclared)[1].0 > 0, "{scenario}");
+
+            for (declared, state) in [("\"1\"", "1"), ("\"0\"", "0")] {
+                let what = format!("{scenario} with power_on = {declared}");
+                let binding = format!("digital_port = \"{port}\"");
+                assert!(toml.contains(&binding));
+                let toml = toml.replace(&binding, &format!("power_on = {declared}\n{binding}"));
+                let spec = run_request(&req(scenario, &toml, true)).unwrap();
+                let cons = run_request(&req(scenario, &toml, false)).unwrap();
+                assert_eq!(spec.status, "ok", "{what}");
+                let sim = spec.simulation.unwrap();
+                assert_eq!(
+                    sim.artifacts.vcd,
+                    cons.simulation.unwrap().artifacts.vcd,
+                    "{what}"
+                );
+
+                // The design settles tick zero on the declared value, then
+                // sees the receivers' own levels, x behind their glitch
+                // filters; from the receivers' first change on, the lane is
+                // the undeclared run's.
+                let mut expected = vec![
+                    (0, "X".to_owned()),
+                    (0, state.to_owned()),
+                    (0, "X".to_owned()),
+                ];
+                expected.extend(shown(&undeclared).into_iter().skip(1));
+                assert_eq!(shown(&sim), expected, "{what}");
+
+                // A power-on value changes what the digital side is shown,
+                // not the electrical solution.
+                assert_eq!(
+                    sim.artifacts.raw_ascii, undeclared.artifacts.raw_ascii,
+                    "{what}"
+                );
+            }
         }
     }
 }

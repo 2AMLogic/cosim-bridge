@@ -1,7 +1,9 @@
 //! Binding a validated manifest to its connect modules: one test per
 //! acceptance criterion of the binder.
 
-use cosim_bridge::boundary::{Boundary, Error, Port, PortDirection, Signal, Supply, Thresholds};
+use cosim_bridge::boundary::{
+    Boundary, Error, Input, Port, PortDirection, Signal, Supply, Thresholds,
+};
 use cosim_bridge::connect::e2l::{self, Threshold};
 use cosim_bridge::connect::l2e;
 use cosim_bridge::connect::Logic;
@@ -1718,4 +1720,193 @@ fn power_on_values_follow_the_input_vector() {
     let ports = [port("dut.dac", PortDirection::Input, 8)];
     let boundary = bound(&manifest, &ports, &MIXED_NODES).unwrap();
     assert_eq!(boundary.power_on_inputs(), [Logic::Zero; 8]);
+}
+
+#[test]
+fn an_input_reports_its_level_its_timer_and_its_grace_window() {
+    let text = MIXED_TOML.replace("t_glitch = 0", "t_glitch = 0\nt_x_grace = 3");
+    let mut boundary = bound(&accepted(&text), &mixed_ports(), &MIXED_NODES).unwrap();
+    let supplies = [
+        Supply {
+            v_dd: V_CORE,
+            v_ss: 0.0,
+        },
+        Supply {
+            v_dd: V_IO,
+            v_ss: 0.0,
+        },
+    ];
+    let state = |boundary: &Boundary| {
+        (
+            boundary.input(0).unwrap(),
+            boundary.input(1).unwrap(),
+            boundary.next_wakeup_fs(),
+        )
+    };
+    // The comparator has no grace window and the pin's receiver one of 3 ns;
+    // both start at x with nothing armed.
+    let comparator = Input {
+        level: Logic::X,
+        next_wakeup_fs: None,
+        t_x_grace_fs: None,
+    };
+    let pin = Input {
+        level: Logic::X,
+        next_wakeup_fs: None,
+        t_x_grace_fs: Some(3 * NS),
+    };
+    assert_eq!(state(&boundary), (comparator, pin, None));
+    assert_eq!(boundary.input(2), Err(Error::UnknownInput(2)));
+
+    // A high sample on the comparator arms its glitch timer for 1 ns; the
+    // pin's receiver has no glitch filter and is One at once.
+    let mut nodes = [0.0; MIXED_NODES.len()];
+    nodes[COMP] = 1.0;
+    nodes[SDA] = 3.3;
+    boundary.sample(0, &nodes, &supplies).unwrap();
+    let one = Input {
+        level: Logic::One,
+        next_wakeup_fs: None,
+        t_x_grace_fs: None,
+    };
+    assert_eq!(
+        state(&boundary),
+        (
+            Input {
+                next_wakeup_fs: Some(NS),
+                ..comparator
+            },
+            Input {
+                level: Logic::One,
+                ..pin
+            },
+            Some(NS)
+        )
+    );
+    // The glitch timer makes the comparator One, and a sample inside the band
+    // then starts the pin's grace window, timed from the sample.
+    boundary.advance_to(NS).unwrap();
+    assert_eq!(boundary.input(0).unwrap(), one);
+    nodes[SDA] = 1.65;
+    boundary.sample(NS, &nodes, &supplies).unwrap();
+    assert_eq!(
+        state(&boundary),
+        (
+            one,
+            Input {
+                level: Logic::One,
+                next_wakeup_fs: Some(4 * NS),
+                t_x_grace_fs: Some(3 * NS),
+            },
+            Some(4 * NS)
+        )
+    );
+    // Its expiry makes the pin x, and nothing is left to wait for.
+    boundary.advance_to(4 * NS).unwrap();
+    assert_eq!(state(&boundary), (one, pin, None));
+}
+
+#[test]
+fn the_stamps_of_one_node_are_read_without_collecting_the_others() {
+    let manifest = accepted(
+        r#"
+timescale = "1ps"
+stop_time = 100
+
+[[supply_domains]]
+name = "core"
+nominal_voltage = 1.0
+vdd_net = "VDD"
+vss_net = "VSS"
+
+[profiles.drv]
+kind = "l2e"
+v_low = 0.0
+v_high = 1.0
+r_out_low = 100.0
+r_out_high = 200.0
+r_off = 1.0e9
+c_load = 1.0e-12
+t_rise = 10
+t_fall = 10
+
+[profiles.rx]
+kind = "e2l"
+v_il = 0.3
+v_ih = 0.7
+t_glitch = 5
+
+[[bindings]]
+digital_port = "dut.a"
+direction = "l2e"
+profile = "drv"
+analog_node = "a"
+supply_domain = "core"
+
+[[bindings]]
+digital_port = "dut.b"
+direction = "l2e"
+profile = "drv"
+analog_node = "b"
+supply_domain = "core"
+
+[[bindings]]
+digital_port = "dut.c"
+direction = "e2l"
+profile = "rx"
+analog_node = "b"
+supply_domain = "core"
+"#,
+    );
+    let ports = [
+        port("dut.a", PortDirection::Output, 1),
+        port("dut.b", PortDirection::Output, 1),
+        port("dut.c", PortDirection::Input, 1),
+    ];
+    let mut boundary = bound(&manifest, &ports, &["a", "b"]).unwrap();
+    let driven = boundary
+        .apply_outputs(1_000, &[Logic::One, Logic::Zero])
+        .unwrap();
+    assert_eq!(driven.breakpoints, [1_000, 11_000]);
+    let on = |node: usize, at_fs: u64| {
+        let mut stamps = Vec::new();
+        boundary
+            .stamps_on(node, at_fs, |stamp| stamps.push(stamp))
+            .unwrap();
+        stamps
+    };
+    // Through the ramp and after it, a node gives the stamps `stamps_at`
+    // lists under it and nothing of the other node: its own driver's, in
+    // output-vector order.
+    for at_fs in [1_000, 6_000, 11_000, 1_000_000] {
+        let all = boundary.stamps_at(at_fs).unwrap();
+        assert_eq!(on(0, at_fs), all.on(0));
+        assert_eq!(on(1, at_fs), all.on(1));
+    }
+    assert_eq!(
+        on(0, 1_000_000)[0],
+        l2e::Stamp {
+            voltage: 1.0,
+            conductance: 0.005,
+            c_load: 1.0e-12
+        }
+    );
+    assert_eq!(
+        on(1, 1_000_000)[0],
+        l2e::Stamp {
+            voltage: 0.0,
+            conductance: 0.01,
+            c_load: 1.0e-12
+        }
+    );
+    // A node beyond the list has none.
+    assert!(on(2, 1_000_000).is_empty());
+    // A tick before the last input is out of order, as `stamps_at` reports
+    // it, and the callback is not run.
+    let mut seen = 0;
+    assert_eq!(
+        boundary.stamps_on(0, 999, |_| seen += 1),
+        Err(Error::Driver(l2e::Error::OutOfOrder))
+    );
+    assert_eq!(seen, 0);
 }

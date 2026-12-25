@@ -193,6 +193,20 @@ impl Thresholds {
     }
 }
 
+/// The state of one input of the input vector, as an engine that locates a
+/// crossing of that input between two solution points reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Input {
+    /// The logic the input's receiver holds now.
+    pub level: Logic,
+    /// The tick at which the receiver's timer changes the level without a
+    /// sample, or `None` when only a sample can change it.
+    pub next_wakeup_fs: Option<u64>,
+    /// The grace window of the receiver: an input that stays inside the band
+    /// this long makes the level `x`. `None` when the receiver never shows `x`.
+    pub t_x_grace_fs: Option<u64>,
+}
+
 /// The drivers' stamps at one tick, by analog node. A node with several
 /// drivers, such as a bus two open-drain pins share, keeps one stamp per
 /// driver, in output-vector order.
@@ -287,7 +301,10 @@ impl std::error::Error for Error {}
 /// stamps of [`Self::apply_outputs`] and [`Self::stamps_at`] into its
 /// solution, gives the solved node voltages back to [`Self::sample`], and
 /// shows [`Self::levels`] as its comparator levels and
-/// [`Self::next_wakeup_fs`] as its wakeup.
+/// [`Self::next_wakeup_fs`] as its wakeup. One that solves its nodes apart
+/// reads the stamps of a single node with [`Self::stamps_on`], and one that
+/// locates the crossings of its comparators reads [`Self::thresholds`] and
+/// [`Self::input`] for each.
 #[derive(Debug)]
 pub struct Boundary {
     modules: Vec<Module>,
@@ -297,6 +314,8 @@ pub struct Boundary {
     inputs: Vec<Bit>,
     /// `(v_il, v_ih)` of each input, as its profile gives them.
     thresholds: Vec<(Threshold, Threshold)>,
+    /// The grace window of each input, as its profile gives it.
+    grace: Vec<Option<u64>>,
     /// The declared power-on value of each input.
     power_on: Vec<Logic>,
     output_signals: Vec<Signal>,
@@ -358,12 +377,16 @@ fn construct(profile: &Profile) -> Result<Module, String> {
     }
 }
 
-/// The threshold pair a receiver profile describes, `None` for a driver.
-fn receiver_thresholds(profile: &Profile) -> Option<(Threshold, Threshold)> {
+/// The thresholds and the grace window a receiver profile describes, `None`
+/// for a driver.
+fn receiver(profile: &Profile) -> Option<((Threshold, Threshold), Option<u64>)> {
     match profile {
         Profile::L2e(_) => None,
-        Profile::E2l(profile) => Some((profile.v_il, profile.v_ih)),
-        Profile::Bidir(profile) => Some((profile.receiver.v_il, profile.receiver.v_ih)),
+        Profile::E2l(profile) => Some(((profile.v_il, profile.v_ih), profile.t_x_grace_fs)),
+        Profile::Bidir(profile) => Some((
+            (profile.receiver.v_il, profile.receiver.v_ih),
+            profile.receiver.t_x_grace_fs,
+        )),
     }
 }
 
@@ -387,6 +410,7 @@ impl Boundary {
             outputs: Vec::new(),
             inputs: Vec::new(),
             thresholds: Vec::new(),
+            grace: Vec::new(),
             power_on: Vec::new(),
             output_signals: Vec::new(),
             input_signals: Vec::new(),
@@ -510,6 +534,23 @@ impl Boundary {
         self.stamps(at_fs)
     }
 
+    /// The stamps the drivers on `node` hold at `at_fs`, in the order
+    /// [`Stamps::on`] lists them, each given to `each` as it is computed. An
+    /// engine that asks for one node at a time, such as one that integrates
+    /// its nodes apart, reads this in place of [`Self::stamps_at`], which
+    /// collects the stamps of every node.
+    pub fn stamps_on(
+        &self,
+        node: usize,
+        at_fs: u64,
+        mut each: impl FnMut(Stamp),
+    ) -> Result<(), Error> {
+        for bit in self.outputs.iter().filter(|bit| bit.node == node) {
+            each(self.stamp_of(bit, at_fs)?);
+        }
+        Ok(())
+    }
+
     /// Take the solved point at tick zero as every receiver's operating
     /// point, as [`E2lReceiver::initialize`] and
     /// [`Bidir::initialize_receiver`] apply it, and return the input vector:
@@ -621,6 +662,28 @@ impl Boundary {
             .min()
     }
 
+    /// The state of input `input` of the input vector: the level it holds,
+    /// the tick its receiver's timer alone changes it at, and the grace
+    /// window after which a dwell inside the band makes it `x`. An engine
+    /// that watches one comparator at a time, to locate its crossings, reads
+    /// this in place of [`Self::levels`] and [`Self::next_wakeup_fs`], which
+    /// give the whole vector.
+    pub fn input(&self, input: usize) -> Result<Input, Error> {
+        let Some(bit) = self.inputs.get(input) else {
+            return Err(Error::UnknownInput(input));
+        };
+        let (level, next_wakeup_fs) = match &self.modules[bit.module] {
+            Module::E2l(receiver) => (receiver.output(), receiver.next_wakeup_fs()),
+            Module::Bidir(pin) => (pin.output(), pin.next_wakeup_fs()),
+            Module::L2e(_) => unreachable!("an input is never a driver"),
+        };
+        Ok(Input {
+            level,
+            next_wakeup_fs,
+            t_x_grace_fs: self.grace[input],
+        })
+    }
+
     /// The thresholds of input `input` resolved against `supply`, as its
     /// receiver resolves them on a sample: what an engine needs to locate a
     /// crossing between two solution points, with the side that owns equality.
@@ -673,14 +736,18 @@ impl Boundary {
     fn stamps(&self, at_fs: u64) -> Result<Stamps, Error> {
         let mut nodes = vec![Vec::new(); self.node_count];
         for bit in &self.outputs {
-            let stamp = match &self.modules[bit.module] {
-                Module::L2e(driver) => driver.stamp_at(at_fs).map_err(Error::Driver),
-                Module::Bidir(pin) => pin.stamp_at(at_fs).map_err(Error::from),
-                Module::E2l(_) => unreachable!("an output is never a receiver"),
-            }?;
-            nodes[bit.node].push(stamp);
+            nodes[bit.node].push(self.stamp_of(bit, at_fs)?);
         }
         Ok(Stamps { nodes })
+    }
+
+    /// The stamp of the driver behind output-vector index `bit` at `at_fs`.
+    fn stamp_of(&self, bit: &Bit, at_fs: u64) -> Result<Stamp, Error> {
+        match &self.modules[bit.module] {
+            Module::L2e(driver) => driver.stamp_at(at_fs).map_err(Error::Driver),
+            Module::Bidir(pin) => pin.stamp_at(at_fs).map_err(Error::from),
+            Module::E2l(_) => unreachable!("an output is never a receiver"),
+        }
     }
 }
 
@@ -847,7 +914,7 @@ impl<'a> Binder<'a> {
         if !direction_ok || !self.claim(index, &path, binding, port, &bits) {
             return;
         }
-        let thresholds = receiver_thresholds(profile);
+        let receiver = receiver(profile);
         for ((bit, node), reference) in bits.into_iter().zip(nodes).zip(references) {
             let label = label(&binding.digital_port, bit);
             let (output, input) = match binding.direction {
@@ -877,7 +944,7 @@ impl<'a> Binder<'a> {
                     name,
                 });
             }
-            if let (Some(name), Some(thresholds)) = (input, thresholds) {
+            if let (Some(name), Some((thresholds, grace))) = (input, receiver) {
                 boundary.inputs.push(Bit {
                     module,
                     node,
@@ -893,6 +960,7 @@ impl<'a> Binder<'a> {
                     name,
                 });
                 boundary.thresholds.push(thresholds);
+                boundary.grace.push(grace);
                 boundary.power_on.push(binding.power_on);
             }
         }

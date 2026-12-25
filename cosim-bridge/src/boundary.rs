@@ -21,7 +21,8 @@
 //! output vector holds the `l2e` and `bidir` bindings in document order and
 //! the input vector the `e2l` and `bidir` ones; a `bidir` bit is in both.
 //! [`Boundary::outputs`] and [`Boundary::inputs`] give the port, the bit, the
-//! node and the trace name of every index.
+//! node and the trace name of every index, and
+//! [`Boundary::power_on_inputs`] the power-on value of every input.
 //!
 //! # What a binding may claim
 //!
@@ -296,6 +297,8 @@ pub struct Boundary {
     inputs: Vec<Bit>,
     /// `(v_il, v_ih)` of each input, as its profile gives them.
     thresholds: Vec<(Threshold, Threshold)>,
+    /// The declared power-on value of each input.
+    power_on: Vec<Logic>,
     output_signals: Vec<Signal>,
     input_signals: Vec<Signal>,
     node_count: usize,
@@ -384,6 +387,7 @@ impl Boundary {
             outputs: Vec::new(),
             inputs: Vec::new(),
             thresholds: Vec::new(),
+            power_on: Vec::new(),
             output_signals: Vec::new(),
             input_signals: Vec::new(),
             node_count: nodes.len(),
@@ -411,6 +415,14 @@ impl Boundary {
     /// order.
     pub fn inputs(&self) -> &[Signal] {
         &self.input_signals
+    }
+
+    /// The declared power-on value of each index of the input vector, `x`
+    /// where the binding declares none, as
+    /// [`Coordinator::with_power_on`](crate::scheduler::Coordinator::with_power_on)
+    /// takes them.
+    pub fn power_on_inputs(&self) -> &[Logic] {
+        &self.power_on
     }
 
     /// The trace names of the output bits, in vector order, as
@@ -881,6 +893,7 @@ impl<'a> Binder<'a> {
                     name,
                 });
                 boundary.thresholds.push(thresholds);
+                boundary.power_on.push(binding.power_on);
             }
         }
     }

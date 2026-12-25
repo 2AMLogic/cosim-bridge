@@ -81,7 +81,9 @@
 //!   both engines to one consistent state at tick zero, in the order
 //!   [section 4.5 of the co-simulation
 //!   contract](https://github.com/2AMLogic/capsaicin/blob/7cce265/docs/specs/mixed-signal-cosim.md#45-initialisation-d8)
-//!   fixes: the digital side settles tick zero, every driver takes the
+//!   fixes: the digital side settles tick zero with each input at its
+//!   power-on value ([`Coordinator::with_power_on`]) or `x`, every driver
+//!   takes the
 //!   settled value of its port as a static stamp, the analog engine solves
 //!   the initial state and the receivers report their regions, and the last
 //!   three steps repeat while a driver's value changes, or until
@@ -163,7 +165,10 @@ pub trait DigitalEngine {
     /// final level for that tick. The engine applies the whole batch before
     /// any design event at `at_fs`, so a clock edge there samples the new
     /// levels. At initialisation the engine may already be at `at_fs`; the
-    /// settle that follows then runs only the work the batch triggers.
+    /// settle that follows then runs only the work the batch triggers. When a
+    /// power-on value is declared ([`Coordinator::with_power_on`]), one batch
+    /// for tick zero arrives before the first [`Self::run_until`], so that
+    /// the design's first settle sees it.
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]);
 
     /// The logic level driven onto each boundary output at the engine's
@@ -437,6 +442,8 @@ pub struct Coordinator {
     outputs: Vec<Logic>,
     /// Input vector the digital side was last shown.
     levels: Vec<Logic>,
+    /// Declared power-on value of each input; empty when none was given.
+    power_on: Vec<Logic>,
     /// Delivery tick of an input change the analog side has shown and the
     /// digital side has not seen yet.
     pending_fs: Option<u64>,
@@ -452,8 +459,22 @@ impl Coordinator {
             pending_breakpoints: BTreeSet::new(),
             outputs: Vec::new(),
             levels: Vec::new(),
+            power_on: Vec::new(),
             pending_fs: None,
         }
+    }
+
+    /// Declare the power-on value of each input, in the order of the input
+    /// vector, `x` for an input without one;
+    /// [`Boundary::power_on_inputs`](crate::boundary::Boundary::power_on_inputs)
+    /// gives that vector for a manifest. Initialisation delivers it before
+    /// the design first settles tick zero, and the receivers' regions are
+    /// then compared with it. A vector that is all `x` delivers nothing
+    /// there, as if none were given. It has no effect once the run has been
+    /// initialised.
+    pub fn with_power_on(mut self, inputs: &[Logic]) -> Self {
+        self.power_on = inputs.to_vec();
+        self
     }
 
     /// The tick both engines were last left at.
@@ -568,7 +589,8 @@ impl Coordinator {
     /// the number of initial-state solves it took, in the order
     /// [section 4.5 of the co-simulation
     /// contract](https://github.com/2AMLogic/capsaicin/blob/7cce265/docs/specs/mixed-signal-cosim.md#45-initialisation-d8)
-    /// fixes: the digital side settles tick zero on its own; every driver
+    /// fixes: the digital side settles tick zero on its own, its inputs at
+    /// their power-on values; every driver
     /// takes the settled value of its port as a static stamp; the analog
     /// engine solves the initial state; the receivers' regions are compared
     /// with the inputs the digital side already sees and any change settles
@@ -581,6 +603,10 @@ impl Coordinator {
         analog: &mut A,
     ) -> Result<u32, Error> {
         let limit = self.options.max_initial_solves.get();
+        if self.power_on.iter().any(|&level| level != Logic::X) {
+            self.levels.clone_from(&self.power_on);
+            digital.drive_inputs(0, &self.levels);
+        }
         self.run_digital(digital, analog, 0);
         let mut solves = 0;
         loop {

@@ -2,10 +2,10 @@
 //! acceptance criterion of the binder.
 
 use cosim_bridge::boundary::{Boundary, Error, Port, PortDirection, Signal, Supply, Thresholds};
-use cosim_bridge::connect::e2l;
+use cosim_bridge::connect::e2l::{self, Threshold};
 use cosim_bridge::connect::l2e;
 use cosim_bridge::connect::Logic;
-use cosim_bridge::manifest::{Code, Limits, Manifest, Report};
+use cosim_bridge::manifest::{Code, Direction, E2lProfile, Limits, Manifest, Profile, Report};
 use cosim_bridge::scheduler::{
     AnalogEngine, AnalogStep, Coordinator, DigitalEngine, Options, RunSummary,
 };
@@ -1688,4 +1688,34 @@ fn a_receiver_timer_runs_through_the_boundary() {
         Err(Error::Receiver(e2l::Error::OutOfOrder))
     );
     assert_eq!(boundary.levels(), [Logic::Zero]);
+}
+
+#[test]
+fn power_on_values_follow_the_input_vector() {
+    let text = MIXED_TOML.replace(
+        "digital_port = \"dut.sda\"",
+        "power_on = \"1\"\ndigital_port = \"dut.sda\"",
+    );
+    let boundary = bound(&accepted(&text), &mixed_ports(), &MIXED_NODES).unwrap();
+    assert_eq!(boundary.power_on_inputs(), [Logic::X, Logic::One]);
+
+    // One value covers every bit of a slice.
+    let mut manifest = accepted(MIXED_TOML);
+    manifest.bindings.retain(|b| b.digital_port == "dut.dac");
+    manifest.bindings[0].direction = Direction::E2l;
+    manifest.bindings[0].profile = "cmp".to_owned();
+    manifest.bindings[0].power_on = Logic::Zero;
+    manifest.profiles.insert(
+        "cmp".to_owned(),
+        Profile::E2l(E2lProfile {
+            v_il: Threshold::Fixed(0.4),
+            v_ih: Threshold::Fixed(0.8),
+            t_glitch_fs: 0,
+            t_x_grace_fs: None,
+            delay_fs: 0,
+        }),
+    );
+    let ports = [port("dut.dac", PortDirection::Input, 8)];
+    let boundary = bound(&manifest, &ports, &MIXED_NODES).unwrap();
+    assert_eq!(boundary.power_on_inputs(), [Logic::Zero; 8]);
 }

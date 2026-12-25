@@ -7,10 +7,12 @@
 //! divider exponentially, with the time constant `C / g`. Each test derives
 //! what it expects from the circuit.
 
+use cosim_bridge::boundary::{Boundary, Port, PortDirection};
 use cosim_bridge::connect::bidir::{Bidir, Mode};
 use cosim_bridge::connect::e2l::{self, E2lReceiver, Sample, Threshold};
 use cosim_bridge::connect::l2e::{self, L2eDriver, Stamp, XPolicy};
 use cosim_bridge::connect::Logic;
+use cosim_bridge::manifest::{Limits, Manifest};
 use cosim_bridge::scheduler::{
     AnalogEngine, AnalogStep, Coordinator, DigitalEngine, Error, Options, RunSummary,
 };
@@ -972,5 +974,222 @@ fn both_bundles_open_at_the_solved_point_and_count_the_solves() {
         let json = fs::read_to_string(dir.join(SUMMARY_FILE)).unwrap();
         assert!(json.contains("\"schema_version\": 2"), "{json}");
         assert!(json.contains("\"initial_solve_count\": 1"), "{json}");
+    }
+}
+
+/// A design whose tick-zero logic depends on its input: an `initial` block
+/// that keeps the level its first settle reads. A seeded `0` or `1` drives
+/// that level; an unseeded design drives low until its input is known and
+/// high from then on.
+#[derive(Debug)]
+struct Seeded {
+    input: Logic,
+    seed: Option<Logic>,
+    driven: Vec<(u64, Vec<Logic>)>,
+}
+
+impl DigitalEngine for Seeded {
+    fn next_event_fs(&self) -> Option<u64> {
+        None
+    }
+
+    fn run_until(&mut self, _: u64, _: impl FnMut(u64)) {
+        self.seed.get_or_insert(self.input);
+    }
+
+    fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
+        self.driven.push((at_fs, inputs.to_vec()));
+        self.input = inputs[0];
+    }
+
+    fn outputs(&self) -> Vec<Logic> {
+        vec![match self.seed {
+            Some(seed @ (Logic::Zero | Logic::One)) => seed,
+            _ if self.input == Logic::X => Logic::Zero,
+            _ => Logic::One,
+        }]
+    }
+}
+
+/// A driver on `pin` read back by a receiver, so the bridge is a loop.
+fn looped_manifest(power_on: Option<&str>, limits: &str) -> Manifest {
+    let power_on = power_on.map_or(String::new(), |level| format!("power_on = \"{level}\""));
+    let text = format!(
+        r#"
+timescale = "1ps"
+stop_time = 10
+{limits}
+
+[[supply_domains]]
+name = "core"
+nominal_voltage = 1.8
+vdd_net = "VDD"
+vss_net = "VSS"
+
+[profiles.tx]
+kind = "l2e"
+v_low = 0.0
+v_high = 1.8
+r_out_low = 1000.0
+r_out_high = 1000.0
+r_off = 1.0e9
+c_load = 1.0e-12
+t_rise = 0
+t_fall = 0
+
+[profiles.rx]
+kind = "e2l"
+v_il = 0.6
+v_ih = 1.2
+t_glitch = 0
+
+[[bindings]]
+digital_port = "drive"
+direction = "l2e"
+profile = "tx"
+analog_node = "pin"
+supply_domain = "core"
+
+[[bindings]]
+digital_port = "sense"
+direction = "e2l"
+profile = "rx"
+analog_node = "pin"
+supply_domain = "core"
+{power_on}
+"#
+    );
+    Manifest::from_toml(&text, Limits::default()).expect("the manifest should be accepted")
+}
+
+fn power_on_of(manifest: &Manifest) -> Vec<Logic> {
+    let port = |name: &str, direction| Port {
+        name: name.to_owned(),
+        direction,
+        width: 1,
+    };
+    let ports = [
+        port("drive", PortDirection::Output),
+        port("sense", PortDirection::Input),
+    ];
+    Boundary::bind(manifest, &ports, &["pin"], Limits::default())
+        .expect("the manifest should bind")
+        .power_on_inputs()
+        .to_vec()
+}
+
+#[test]
+fn the_power_on_value_reaches_the_first_settle_of_tick_zero() {
+    use Logic::{One, Zero, X};
+    // The declared value, then what the first settle keeps, the batches the
+    // design is shown, the number of solves and the settled output.
+    let cases = [
+        (Some("0"), Zero, vec![Zero], 1, Zero),
+        (Some("1"), One, vec![One], 1, One),
+        // Unseeded, the first solve rests low, the design answers by driving
+        // high, and the pin is solved again.
+        (None, X, vec![Zero, One], 2, One),
+        (Some("x"), X, vec![Zero, One], 2, One),
+    ];
+    for (declared, seed, batches, solves, output) in cases {
+        let manifest = looped_manifest(declared, "");
+        let mut digital = Seeded {
+            input: X,
+            seed: None,
+            driven: Vec::new(),
+        };
+        let mut pin = RcDriver::new(
+            driver(1000.0, 1000.0, XPolicy::MidRail),
+            vec![],
+            comparator(0.6, 1.2),
+            true,
+        );
+        let summary = Coordinator::new(manifest.options())
+            .with_power_on(&power_on_of(&manifest))
+            .run_to(&mut digital, &mut pin, manifest.stop_time_fs)
+            .unwrap();
+        let batches: Vec<_> = batches.into_iter().map(|level| (0, vec![level])).collect();
+        assert_eq!(digital.seed, Some(seed), "{declared:?}");
+        assert_eq!(digital.driven, batches, "{declared:?}");
+        assert_eq!(summary.initial_solves, solves, "{declared:?}");
+        assert_eq!(digital.outputs(), [output], "{declared:?}");
+    }
+}
+
+#[test]
+fn the_tick_zero_limit_error_reports_the_manifest_number() {
+    // An inverter around the loop has no consistent state.
+    let manifest = looped_manifest(Some("0"), "max_initial_solves = 3");
+    let mut digital = Gate::new(inverter);
+    let mut pin = RcDriver::new(
+        driver(1000.0, 1000.0, XPolicy::MidRail),
+        vec![],
+        comparator(0.6, 1.2),
+        true,
+    );
+    let error = Coordinator::new(manifest.options())
+        .with_power_on(&power_on_of(&manifest))
+        .run_to(&mut digital, &mut pin, manifest.stop_time_fs)
+        .unwrap_err();
+    assert_eq!(error, Error::InitialisationLimit { limit: 3 });
+    assert_eq!(pin.solved.len(), 3);
+}
+
+/// An analog side whose one comparator reads low until its timer expires at
+/// `at_fs` and high from then on.
+struct Timer {
+    at_fs: u64,
+    now_fs: u64,
+}
+
+impl AnalogEngine for Timer {
+    type Checkpoint = ();
+
+    fn advance(&mut self, _: u64, until_fs: u64) -> AnalogStep {
+        self.now_fs = until_fs;
+        AnalogStep {
+            reached_fs: until_fs,
+            crossings: Vec::new(),
+        }
+    }
+
+    fn add_breakpoint(&mut self, _: u64) {}
+
+    fn apply_outputs(&mut self, _: u64, _: &[Logic]) {}
+
+    fn comparator_levels(&self) -> Vec<Logic> {
+        vec![if self.now_fs < self.at_fs {
+            Logic::Zero
+        } else {
+            Logic::One
+        }]
+    }
+
+    fn next_wakeup_fs(&self) -> Option<u64> {
+        (self.now_fs < self.at_fs).then_some(self.at_fs)
+    }
+
+    fn restore(&mut self, _: ()) {
+        unreachable!("the timer never offers a checkpoint");
+    }
+}
+
+#[test]
+fn a_run_delivers_on_the_precision_grid_of_its_manifest() {
+    for (precision, delivered_fs) in [("", 1_400), ("precision = 1", 2_000)] {
+        let manifest = looped_manifest(None, precision);
+        let mut digital = Gate::new(scheduled).holding(Logic::Zero);
+        let mut timer = Timer {
+            at_fs: 1_400,
+            now_fs: 0,
+        };
+        Coordinator::new(manifest.options())
+            .run_to(&mut digital, &mut timer, manifest.stop_time_fs)
+            .unwrap();
+        assert_eq!(
+            digital.driven,
+            [(0, vec![Logic::Zero]), (delivered_fs, vec![Logic::One])],
+            "{precision}"
+        );
     }
 }

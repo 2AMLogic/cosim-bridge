@@ -8,8 +8,8 @@
 //! speculative checkpoint-rollback mode behind
 //! [`cosim_bridge::trace::{RecordingDigital, RecordingAnalog}`], and emits a
 //! deterministic JSON [`SimResponse`] containing time-aligned 4-state VCD
-//! lanes, analog waveforms, ERC diagnostics, and downloadable `trace.vcd`,
-//! `trace.raw`, and `summary.json` bundle artifacts.
+//! lanes, analog waveforms, ERC diagnostics, and downloadable `trace.vcd` and
+//! `trace.raw` artifacts.
 
 #![forbid(unsafe_code)]
 
@@ -22,7 +22,7 @@ use cosim_bridge::connect::Logic;
 use cosim_bridge::manifest::{Limits, Manifest, Report, REPORT_SCHEMA};
 use cosim_bridge::scheduler::{Coordinator, Options};
 use cosim_bridge::trace::{
-    sha256, DigitalTrace, RawEncoding, RecordingAnalog, RecordingDigital, Summary, Timescale,
+    DigitalTrace, RawEncoding, RecordingAnalog, RecordingDigital, Timescale,
 };
 use plant::{build_plant, LaneMeta, NodeWaveform, PlantOverrides, Scenario};
 use serde::{Deserialize, Serialize};
@@ -96,7 +96,6 @@ pub enum ErcOutcome {
 pub struct SimResponse {
     pub status: &'static str,
     pub manifest_format: String,
-    pub manifest_sha256: String,
     pub erc_report: ErcOutcome,
     pub runtime_error: Option<String>,
     pub simulation: Option<SimulationPayload>,
@@ -104,7 +103,6 @@ pub struct SimResponse {
 
 #[derive(Debug, Serialize)]
 pub struct SimulationPayload {
-    pub timescale_fs: u64,
     pub stop_time_fs: u64,
     pub speculative: bool,
     pub supply_domains: Vec<DomainSummary>,
@@ -139,12 +137,8 @@ pub struct TraceSummaryStats {
     pub step_count: u64,
     pub breakpoint_count: u64,
     pub rollback_count: u64,
-    pub initial_solve_count: u64,
     pub vcd_timescale: &'static str,
     pub signal_count: u64,
-    pub change_count: u64,
-    pub raw_encoding: &'static str,
-    pub variable_count: u64,
     pub point_count: u64,
 }
 
@@ -166,11 +160,6 @@ pub struct DigitalLane {
 pub struct BundleArtifacts {
     pub vcd: String,
     pub raw_ascii: String,
-    pub summary_json: String,
-}
-
-fn hex_sha256(bytes: &[u8]) -> String {
-    sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn build_digital_lanes(
@@ -224,7 +213,6 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
         }
     };
 
-    let manifest_sha256 = hex_sha256(req.manifest_text.as_bytes());
     let limits = Limits::default();
     let parsed = if is_json {
         Manifest::from_json(&req.manifest_text, limits)
@@ -238,7 +226,6 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
             return Ok(SimResponse {
                 status: "erc_failed",
                 manifest_format: fmt_norm,
-                manifest_sha256,
                 erc_report: ErcOutcome::Failed(report),
                 runtime_error: None,
                 simulation: None,
@@ -266,7 +253,6 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
             return Ok(SimResponse {
                 status: "runtime_fault",
                 manifest_format: fmt_norm,
-                manifest_sha256,
                 erc_report: clean_erc,
                 runtime_error: Some(msg),
                 simulation: None,
@@ -295,7 +281,6 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
                 return Ok(SimResponse {
                     status: "runtime_fault",
                     manifest_format: fmt_norm,
-                    manifest_sha256,
                     erc_report: clean_erc,
                     runtime_error: Some(err.to_string()),
                     simulation: None,
@@ -310,7 +295,6 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
         return Ok(SimResponse {
             status: "runtime_fault",
             manifest_format: fmt_norm,
-            manifest_sha256,
             erc_report: clean_erc,
             runtime_error: Some(fault.to_owned()),
             simulation: None,
@@ -334,22 +318,6 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
         .map_err(|e| e.to_string())?;
     let raw_ascii = String::from_utf8(raw_ascii_bytes).map_err(|e| e.to_string())?;
 
-    let summary = Summary {
-        manifest_sha256: sha256(req.manifest_text.as_bytes()),
-        final_fs,
-        step_count: analog_trace.step_count(),
-        breakpoint_count: analog_trace.breakpoint_count(),
-        rollback_count: analog_trace.rollback_count(),
-        initial_solve_count: analog_trace.initial_solve_count(),
-        timescale: vcd_timescale,
-        signal_count: digital_trace.signal_count() as u64,
-        change_count: digital_trace.change_count() as u64,
-        raw_encoding: RawEncoding::Ascii,
-        variable_count: analog_trace.variable_count() as u64,
-        point_count: analog_trace.point_count() as u64,
-    };
-    let summary_json = summary.to_json();
-
     let digital_lanes = build_digital_lanes(&digital_trace, &built.lane_metas, vcd_timescale)?;
     let analog_nodes = analog_plant.build_node_waveforms(&analog_trace);
 
@@ -367,11 +335,9 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
     Ok(SimResponse {
         status: "ok",
         manifest_format: fmt_norm,
-        manifest_sha256,
         erc_report: clean_erc,
         runtime_error: None,
         simulation: Some(SimulationPayload {
-            timescale_fs: manifest.timescale_fs,
             stop_time_fs: manifest.stop_time_fs,
             speculative: req.speculative,
             supply_domains,
@@ -383,24 +349,19 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
                 initial_solves: run_summary.initial_solves,
             },
             trace_summary: TraceSummaryStats {
-                final_fs: summary.final_fs,
-                step_count: summary.step_count,
-                breakpoint_count: summary.breakpoint_count,
-                rollback_count: summary.rollback_count,
-                initial_solve_count: summary.initial_solve_count,
+                final_fs,
+                step_count: analog_trace.step_count(),
+                breakpoint_count: analog_trace.breakpoint_count(),
+                rollback_count: analog_trace.rollback_count(),
                 vcd_timescale: vcd_timescale.as_str(),
-                signal_count: summary.signal_count,
-                change_count: summary.change_count,
-                raw_encoding: summary.raw_encoding.as_str(),
-                variable_count: summary.variable_count,
-                point_count: summary.point_count,
+                signal_count: digital_trace.signal_count() as u64,
+                point_count: analog_trace.point_count() as u64,
             },
             digital_lanes,
             analog_nodes,
             artifacts: BundleArtifacts {
                 vcd: vcd_text,
                 raw_ascii,
-                summary_json,
             },
         }),
     })

@@ -148,6 +148,7 @@ fn comparator(v_il: f64, v_ih: f64) -> e2l::Parameters {
         v_ih: Threshold::Fixed(v_ih),
         t_glitch: 0,
         t_x_grace: None,
+        delay: 0,
     }
 }
 
@@ -774,6 +775,7 @@ fn bus_pin(mode: Mode) -> Bidir {
             v_ih: Threshold::SupplyRelative(0.75),
             t_glitch: T_GLITCH_FS,
             t_x_grace: None,
+            delay: 0,
         },
     )
     .unwrap()

@@ -1,6 +1,7 @@
 //! Electrical-to-logic receiver with dual-threshold hysteresis, an inertial
-//! glitch filter and an optional unknown-level grace window. All times are
-//! integer femtoseconds and all voltages are volts.
+//! glitch filter, an optional unknown-level grace window and an optional
+//! output delay. All times are integer femtoseconds and all voltages are
+//! volts.
 //!
 //! Each sample carries the input voltage and both supply rails. A sample at or
 //! above `v_ih` is high, at or below `v_il` is low, and one strictly between
@@ -12,14 +13,36 @@
 //! accepted and a shorter one is swallowed; the conversion discipline is the
 //! Accellera Verilog-AMS connect-module one.
 //!
+//! # Comparator
+//!
+//! Equal thresholds, `v_il == v_ih == V`, make a comparator, as section 5.1
+//! of the co-simulation contract defines it: a sample at or below `V` is low
+//! and one strictly above it is high, so equality belongs to the low side.
+//! With a band, each threshold belongs to its own region. A comparator has no
+//! band, so a grace time has no meaning there and is ignored rather than
+//! rejected: a fixed and a supply-relative threshold can coincide at one
+//! supply and part at another, where the same window applies again.
+//!
+//! The receiver watches whatever voltage a sample carries. For a difference
+//! of two nodes the caller gives the difference as [`Sample::v_in`], as
+//! [`crate::boundary::Boundary`] does for a binding with a reference node.
+//!
+//! # Output delay
+//!
+//! [`Parameters::delay`] shifts every emitted change later by a fixed time. It
+//! is applied after the grace window and the glitch filter, which keep
+//! following the undelayed level, and it cancels nothing: changes closer
+//! together than the delay are all in flight at once and arrive in order.
+//!
 //! The output starts at X. Every change away from X is a candidate that must
 //! stay supported for `t_glitch` before it is accepted. The change to X when a
 //! grace window closes is immediate, the window being its own filter. At most
-//! one timer is ever armed: a sample outside the band owns the glitch timer, a
-//! sample inside the band owns the grace timer, and each sample either keeps
-//! the timer it still supports or re-arms exactly one of them.
-//! [`E2lReceiver::next_wakeup_fs`] reports the armed timer so the scheduler can
-//! run the receiver without another sample.
+//! one filter timer is ever armed: a sample outside the band owns the glitch
+//! timer, a sample inside the band owns the grace timer, and each sample either
+//! keeps the timer it still supports or re-arms exactly one of them.
+//! [`E2lReceiver::next_wakeup_fs`] reports the earlier of that timer and the
+//! next delayed change so the scheduler can run the receiver without another
+//! sample.
 //!
 //! A sample at the tick of a timer's deadline is the crossing record of that
 //! landing, and section 4.6 of the co-simulation contract orders crossing
@@ -43,6 +66,7 @@
 //! [`E2lReceiver::sample`] would hold a known region behind `t_glitch`.
 
 use super::Logic;
+use std::collections::VecDeque;
 use std::fmt;
 
 /// Where a threshold sits.
@@ -60,7 +84,8 @@ pub enum Threshold {
 pub struct Parameters {
     /// Low threshold. Both must be finite and a supply fraction must lie in
     /// `[0, 1]`. Two fixed or two supply-relative thresholds must satisfy
-    /// `v_il < v_ih`; a mixed pair is ordered against each sample's supply.
+    /// `v_il <= v_ih`; a mixed pair is ordered against each sample's supply.
+    /// Equal thresholds make a comparator.
     pub v_il: Threshold,
     /// High threshold.
     pub v_ih: Threshold,
@@ -70,6 +95,8 @@ pub struct Parameters {
     /// Grace window in femtoseconds. The output becomes X once an input has
     /// stayed inside the band this long. `None` never emits X.
     pub t_x_grace: Option<u64>,
+    /// Added delay of every emitted change in femtoseconds; zero adds none.
+    pub delay: u64,
 }
 
 /// One electrical sample in volts.
@@ -97,7 +124,7 @@ pub enum Error {
     /// The sample's supply rails are not finite or do not satisfy `v_dd > v_ss`.
     InvalidSupply,
     /// The thresholds resolved from the sample's supply are not finite or do
-    /// not satisfy `v_il < v_ih`.
+    /// not satisfy `v_il <= v_ih`.
     InvalidThresholds,
 }
 
@@ -110,7 +137,7 @@ impl fmt::Display for Error {
             Self::InvalidInput => f.write_str("input voltage must be finite"),
             Self::InvalidSupply => f.write_str("supply rails must be finite with v_dd above v_ss"),
             Self::InvalidThresholds => {
-                f.write_str("resolved thresholds must be finite with v_il below v_ih")
+                f.write_str("resolved thresholds must be finite with v_il at or below v_ih")
             }
         }
     }
@@ -118,9 +145,9 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// The output an armed timer will produce, and the tick it takes effect.
+/// The level an armed filter timer will accept, and the tick it does.
 /// A glitch candidate or a grace window opened by a sample always has a
-/// target other than the output; only the grace window that
+/// target other than the accepted level; only the grace window that
 /// [`E2lReceiver::initialize`] opens at tick zero shares its target.
 #[derive(Clone, Copy, Debug)]
 struct Pending {
@@ -144,8 +171,13 @@ impl Pending {
 #[derive(Debug)]
 pub struct E2lReceiver {
     params: Parameters,
+    /// The level shown, `accepted` as it was `delay` ago.
     output: Logic,
+    /// The level the filters have accepted.
+    accepted: Logic,
     pending: Option<Pending>,
+    /// Accepted changes not yet shown, with the tick each is due, in order.
+    in_flight: VecDeque<(u64, Logic)>,
     last_fs: u64,
 }
 
@@ -174,8 +206,8 @@ impl E2lReceiver {
         params.v_il.validate("v_il")?;
         params.v_ih.validate("v_ih")?;
         let unordered = match (params.v_il, params.v_ih) {
-            (Threshold::Fixed(a), Threshold::Fixed(b)) => a >= b,
-            (Threshold::SupplyRelative(a), Threshold::SupplyRelative(b)) => a >= b,
+            (Threshold::Fixed(a), Threshold::Fixed(b)) => a > b,
+            (Threshold::SupplyRelative(a), Threshold::SupplyRelative(b)) => a > b,
             _ => false,
         };
         if unordered {
@@ -184,7 +216,9 @@ impl E2lReceiver {
         Ok(Self {
             params,
             output: Logic::X,
+            accepted: Logic::X,
             pending: None,
+            in_flight: VecDeque::new(),
             last_fs: 0,
         })
     }
@@ -194,10 +228,12 @@ impl E2lReceiver {
         self.output
     }
 
-    /// The tick at which the armed timer takes effect, or `None` when only
-    /// another sample can.
+    /// The earliest tick at which the armed filter timer expires or a delayed
+    /// change is shown, or `None` when only another sample can do anything.
     pub fn next_wakeup_fs(&self) -> Option<u64> {
-        self.pending.map(|pending| pending.deadline)
+        let timer = self.pending.map(|pending| pending.deadline);
+        let arrival = self.in_flight.front().map(|&(at_fs, _)| at_fs);
+        timer.into_iter().chain(arrival).min()
     }
 
     /// Resolve `(v_il, v_ih)` against the sample's supply rails.
@@ -207,9 +243,10 @@ impl E2lReceiver {
 
     /// Take `sample` as the receiver's operating point at tick zero, for a
     /// run that starts from its initial state. The region rule applies at
-    /// once, as section 4.5 of the co-simulation contract orders: a sample at
-    /// or above `v_ih` is One and one at or below `v_il` is Zero, whatever
-    /// `t_glitch` is, with no timer armed. Inside the band the output is X,
+    /// once, as section 4.5 of the co-simulation contract orders: a sample in
+    /// the high region is One and one in the low region is Zero, whatever
+    /// `t_glitch` and `delay` are, with no timer armed and nothing in flight.
+    /// Inside the band the output is X,
     /// the previous value, and a configured grace window is timed from tick
     /// zero: its expiry finds the output already X and emits nothing.
     ///
@@ -227,22 +264,19 @@ impl E2lReceiver {
         }
         let (v_il, v_ih) = self.thresholds(sample)?;
         let level = region(sample.v_in, v_il, v_ih);
-        self.last_fs = 0;
+        let pending = match (level, self.params.t_x_grace) {
+            (None, Some(grace)) if grace > 0 => Some(self.arm(Logic::X, 0, grace)?),
+            _ => None,
+        };
         self.output = level.unwrap_or(Logic::X);
-        self.pending = None;
-        if level.is_none() {
-            if let Some(grace) = self.params.t_x_grace {
-                self.pending = (grace > 0).then_some(Pending {
-                    target: Logic::X,
-                    deadline: grace,
-                });
-            }
-        }
+        self.accepted = self.output;
+        self.pending = pending;
+        self.in_flight.clear();
         Ok(())
     }
 
-    /// Run the receiver to `at_fs`, emitting each timer expiry with the exact
-    /// tick it took effect. Ticks at or after the last accepted one are in
+    /// Run the receiver to `at_fs`, emitting each change that takes effect by
+    /// then with its exact tick. Ticks at or after the last accepted one are in
     /// order. Errors change nothing and emit nothing.
     pub fn advance_to(
         &mut self,
@@ -263,12 +297,14 @@ impl E2lReceiver {
     /// sample confirms, or a grace window the sample extends, takes effect
     /// there, and one the sample has left is dropped, as section 4.6 of the
     /// co-simulation contract orders crossings before timers due at the same
-    /// tick. A sample at or above `v_ih` supports One, at or below `v_il`
+    /// tick. A sample in the high region supports One, one in the low region
     /// Zero; either keeps a candidate for the same level and arms or replaces
     /// one for the other. A sample inside the band drops any candidate and
     /// starts, keeps or ends the grace window. A zero duration takes effect
-    /// at the sample's tick. Same-tick samples apply in call order. Errors
-    /// change nothing and emit nothing.
+    /// at the sample's tick. Same-tick samples apply in call order. With a
+    /// `delay`, "takes effect" means accepted by the filters, and the change is
+    /// shown and emitted `delay` later. Errors change nothing and emit
+    /// nothing.
     pub fn sample(
         &mut self,
         at_fs: u64,
@@ -286,16 +322,15 @@ impl E2lReceiver {
         let fired = self
             .due(at_fs)
             .filter(|pending| pending.deadline < at_fs || pending.held_by(level));
-        let (output, pending) = match fired {
+        let (accepted, pending) = match fired {
             Some(fired) => (fired.target, None),
-            None => (self.output, self.pending),
+            None => (self.accepted, self.pending),
         };
-        let pending = self.plan(output, pending, at_fs, level)?;
+        let pending = self.plan(accepted, pending, at_fs, level)?;
         self.last_fs = at_fs;
         if let Some(fired) = fired {
-            self.show(fired.deadline, fired.target, &mut emit);
+            self.accept(fired);
         }
-        self.output = output;
         self.pending = pending;
         self.fire_due(at_fs, &mut emit);
         Ok(())
@@ -303,27 +338,24 @@ impl E2lReceiver {
 
     fn plan(
         &self,
-        output: Logic,
+        accepted: Logic,
         pending: Option<Pending>,
         at_fs: u64,
         level: Option<Logic>,
     ) -> Result<Option<Pending>, Error> {
-        let (target, delay) = match level {
+        let (target, duration) = match level {
             Some(level) => (level, Some(self.params.t_glitch)),
             None => (Logic::X, self.params.t_x_grace),
         };
-        if output == target {
+        if accepted == target {
             // The sample contradicts any candidate for the other level. Only
-            // the grace window opened at tick zero has the output's own
-            // target, and it keeps its deadline.
+            // the grace window opened at tick zero has the accepted level's
+            // own target, and it keeps its deadline.
             return Ok(pending.filter(|pending| pending.target == target));
         }
-        Ok(match (pending, delay) {
+        Ok(match (pending, duration) {
             (Some(pending), _) if pending.target == target => Some(pending),
-            (_, Some(delay)) => Some(Pending {
-                target,
-                deadline: at_fs.checked_add(delay).ok_or(Error::TimeOverflow)?,
-            }),
+            (_, Some(duration)) => Some(self.arm(target, at_fs, duration)?),
             (_, None) => None,
         })
     }
@@ -332,20 +364,41 @@ impl E2lReceiver {
         self.pending.filter(|pending| pending.deadline <= at_fs)
     }
 
-    /// Report `target` taking effect at `deadline` with the exact tick, unless
-    /// the output already holds it: the grace window opened at tick zero
-    /// closes on an output that is X.
-    fn show(&self, deadline: u64, target: Logic, emit: &mut impl FnMut(u64, Logic)) {
-        if self.output != target {
-            emit(deadline, target);
+    /// A filter timer of `duration` from `at_fs`. The delayed arrival of the
+    /// change must be representable too, so that expiry cannot overflow.
+    fn arm(&self, target: Logic, at_fs: u64, duration: u64) -> Result<Pending, Error> {
+        let deadline = at_fs.checked_add(duration).ok_or(Error::TimeOverflow)?;
+        deadline
+            .checked_add(self.params.delay)
+            .ok_or(Error::TimeOverflow)?;
+        Ok(Pending { target, deadline })
+    }
+
+    /// Accept an expired timer's level and send the change on its way, unless
+    /// the level is already accepted: the grace window opened at tick zero
+    /// closes on an X.
+    fn accept(&mut self, expired: Pending) {
+        if self.accepted != expired.target {
+            self.accepted = expired.target;
+            self.in_flight
+                .push_back((expired.deadline + self.params.delay, expired.target));
         }
     }
 
+    /// Accept the filter timer if it is due, then show every change that has
+    /// arrived by `at_fs`, the contract's order at one tick.
     fn fire_due(&mut self, at_fs: u64, emit: &mut impl FnMut(u64, Logic)) {
         if let Some(pending) = self.due(at_fs) {
-            self.show(pending.deadline, pending.target, emit);
             self.pending = None;
-            self.output = pending.target;
+            self.accept(pending);
+        }
+        while let Some(&(arrival, level)) = self.in_flight.front() {
+            if arrival > at_fs {
+                break;
+            }
+            self.in_flight.pop_front();
+            self.output = level;
+            emit(arrival, level);
         }
     }
 }
@@ -365,19 +418,20 @@ pub fn resolve_thresholds(
     }
     let v_il = v_il.resolve(v_dd, v_ss);
     let v_ih = v_ih.resolve(v_dd, v_ss);
-    if !v_il.is_finite() || !v_ih.is_finite() || v_il >= v_ih {
+    if !v_il.is_finite() || !v_ih.is_finite() || v_il > v_ih {
         return Err(Error::InvalidThresholds);
     }
     Ok((v_il, v_ih))
 }
 
-/// The region of a voltage: One at or above `v_ih`, Zero at or below `v_il`,
-/// and `None` inside the band.
+/// The region of a voltage: Zero at or below `v_il`, otherwise One at or above
+/// `v_ih`, and `None` inside the band. The order gives equality to the low side
+/// of a comparator, whose two thresholds are one.
 fn region(v_in: f64, v_il: f64, v_ih: f64) -> Option<Logic> {
-    if v_in >= v_ih {
-        Some(Logic::One)
-    } else if v_in <= v_il {
+    if v_in <= v_il {
         Some(Logic::Zero)
+    } else if v_in >= v_ih {
+        Some(Logic::One)
     } else {
         None
     }
@@ -393,6 +447,7 @@ mod tests {
             v_ih: Threshold::SupplyRelative(0.75),
             t_glitch: 0,
             t_x_grace: None,
+            delay: 0,
         }
     }
 
@@ -469,6 +524,7 @@ mod tests {
             E2lReceiver::new(Parameters {
                 t_glitch: 5,
                 t_x_grace: Some(10),
+                delay: 0,
                 ..parameters()
             })
             .unwrap()
@@ -495,6 +551,7 @@ mod tests {
         // A zero window has closed at tick zero already.
         let mut at_once = E2lReceiver::new(Parameters {
             t_x_grace: Some(0),
+            delay: 0,
             ..parameters()
         })
         .unwrap();
@@ -528,6 +585,7 @@ mod tests {
         let mut receiver = E2lReceiver::new(Parameters {
             t_glitch: 5,
             t_x_grace: Some(10),
+            delay: 0,
             ..parameters()
         })
         .unwrap();
@@ -695,6 +753,7 @@ mod tests {
     fn sustained_band_dwell_emits_x_only_when_the_grace_window_closes() {
         let mut receiver = E2lReceiver::new(Parameters {
             t_x_grace: Some(10),
+            delay: 0,
             ..parameters()
         })
         .unwrap();
@@ -720,6 +779,7 @@ mod tests {
     fn leaving_the_band_aborts_the_grace_window_and_reentry_restarts_it() {
         let mut receiver = E2lReceiver::new(Parameters {
             t_x_grace: Some(10),
+            delay: 0,
             ..parameters()
         })
         .unwrap();
@@ -767,6 +827,7 @@ mod tests {
     fn a_zero_grace_window_emits_x_on_entering_the_band() {
         let mut receiver = E2lReceiver::new(Parameters {
             t_x_grace: Some(0),
+            delay: 0,
             ..parameters()
         })
         .unwrap();
@@ -898,6 +959,7 @@ mod tests {
         let mut receiver = E2lReceiver::new(Parameters {
             t_glitch: 5,
             t_x_grace: Some(10),
+            delay: 0,
             ..parameters()
         })
         .unwrap();
@@ -919,6 +981,7 @@ mod tests {
         let mut receiver = E2lReceiver::new(Parameters {
             t_glitch: 5,
             t_x_grace: Some(10),
+            delay: 0,
             ..parameters()
         })
         .unwrap();
@@ -948,6 +1011,7 @@ mod tests {
         let mut receiver = E2lReceiver::new(Parameters {
             t_glitch: 5,
             t_x_grace: Some(10),
+            delay: 0,
             ..parameters()
         })
         .unwrap();
@@ -980,6 +1044,126 @@ mod tests {
         assert_eq!(events, [(5, Logic::Zero)]);
     }
 
+    fn comparator(t_x_grace: Option<u64>) -> Parameters {
+        Parameters {
+            v_il: Threshold::Fixed(0.5),
+            v_ih: Threshold::Fixed(0.5),
+            t_glitch: 0,
+            t_x_grace,
+            delay: 0,
+        }
+    }
+
+    #[test]
+    fn a_comparator_gives_equality_to_the_low_side() {
+        // Equal thresholds, contract 5.1: 0 for q <= V and 1 for q > V. A
+        // grace window, even a zero one, has no band to time.
+        for t_x_grace in [None, Some(0), Some(10)] {
+            let mut receiver = E2lReceiver::new(comparator(t_x_grace)).unwrap();
+            receiver.initialize(sample(0.5)).unwrap();
+            assert_eq!(
+                (receiver.output(), receiver.next_wakeup_fs()),
+                (Logic::Zero, None)
+            );
+            let events = run(
+                &mut receiver,
+                &[(1, sample(0.5_f64.next_up())), (2, sample(0.5))],
+            );
+            assert_eq!(events, [(1, Logic::One), (2, Logic::Zero)]);
+            assert_eq!(receiver.next_wakeup_fs(), None);
+
+            let mut sampled = E2lReceiver::new(comparator(t_x_grace)).unwrap();
+            assert_eq!(run(&mut sampled, &[(0, sample(0.5))]), [(0, Logic::Zero)]);
+        }
+    }
+
+    fn delayed(t_glitch: u64, delay: u64) -> E2lReceiver {
+        E2lReceiver::new(Parameters {
+            t_glitch,
+            delay,
+            ..parameters()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_delayed_change_is_emitted_at_its_deadline_and_not_before() {
+        // The filter accepts at 10 + 3 and the delay shows it at 13 + 100,
+        // whether a sample or an advance reaches that tick.
+        for by_sample in [false, true] {
+            let mut receiver = delayed(3, 100);
+            receiver.initialize(sample(-2.0)).unwrap();
+            let mut events = Vec::new();
+            receiver.sample(10, sample(3.0), sink(&mut events)).unwrap();
+            assert_eq!(receiver.next_wakeup_fs(), Some(13));
+            receiver.advance_to(13, sink(&mut events)).unwrap();
+            assert_eq!(receiver.next_wakeup_fs(), Some(113));
+            receiver.advance_to(112, sink(&mut events)).unwrap();
+            assert_eq!(receiver.output(), Logic::Zero);
+            assert!(events.is_empty());
+            if by_sample {
+                receiver
+                    .sample(113, sample(3.0), sink(&mut events))
+                    .unwrap();
+            } else {
+                receiver.advance_to(113, sink(&mut events)).unwrap();
+            }
+            assert_eq!(events, [(113, Logic::One)]);
+            assert_eq!(
+                (receiver.output(), receiver.next_wakeup_fs()),
+                (Logic::One, None)
+            );
+        }
+    }
+
+    #[test]
+    fn changes_closer_together_than_the_delay_arrive_in_order() {
+        let mut receiver = delayed(0, 100);
+        receiver.initialize(sample(-2.0)).unwrap();
+        let steps = [(10, sample(3.0)), (11, sample(-2.0)), (12, sample(3.0))];
+        assert!(run(&mut receiver, &steps).is_empty());
+        assert_eq!(receiver.next_wakeup_fs(), Some(110));
+        let mut events = Vec::new();
+        receiver.advance_to(111, sink(&mut events)).unwrap();
+        assert_eq!(events, [(110, Logic::One), (111, Logic::Zero)]);
+        assert_eq!(receiver.next_wakeup_fs(), Some(112));
+        receiver.advance_to(500, sink(&mut events)).unwrap();
+        assert_eq!(events[2..], [(112, Logic::One)]);
+    }
+
+    #[test]
+    fn the_filters_follow_the_undelayed_level_beside_a_change_in_flight() {
+        // A candidate armed while a change is in flight is timed and dropped
+        // on its own: the pulse at 20 is shorter than the filter.
+        let mut receiver = delayed(5, 100);
+        receiver.initialize(sample(-2.0)).unwrap();
+        let steps = [(0, sample(3.0)), (20, sample(-2.0)), (22, sample(3.0))];
+        assert!(run(&mut receiver, &steps).is_empty());
+        assert_eq!(receiver.next_wakeup_fs(), Some(105));
+        let mut events = Vec::new();
+        receiver.advance_to(200, sink(&mut events)).unwrap();
+        assert_eq!(events, [(105, Logic::One)]);
+    }
+
+    #[test]
+    fn a_delay_past_the_last_tick_is_an_overflow_that_changes_nothing() {
+        let mut receiver = delayed(0, 100);
+        let mut events = Vec::new();
+        assert_eq!(
+            receiver.sample(u64::MAX - 99, sample(3.0), sink(&mut events)),
+            Err(Error::TimeOverflow)
+        );
+        assert_eq!(
+            (receiver.output(), receiver.next_wakeup_fs()),
+            (Logic::X, None)
+        );
+        receiver
+            .sample(u64::MAX - 100, sample(3.0), sink(&mut events))
+            .unwrap();
+        receiver.advance_to(u64::MAX, sink(&mut events)).unwrap();
+        assert_eq!(events, [(u64::MAX, Logic::One)]);
+    }
+
     #[test]
     fn rejects_invalid_parameters_before_sampling() {
         let p = parameters();
@@ -1006,7 +1190,6 @@ mod tests {
             reject("v_ih", Parameters { v_ih, ..p });
         }
         for (v_il, v_ih) in [
-            (Threshold::Fixed(1.0), Threshold::Fixed(1.0)),
             (Threshold::Fixed(2.0), Threshold::Fixed(1.0)),
             (
                 Threshold::SupplyRelative(0.75),
@@ -1014,7 +1197,7 @@ mod tests {
             ),
             (
                 Threshold::SupplyRelative(0.5),
-                Threshold::SupplyRelative(0.5),
+                Threshold::SupplyRelative(0.4),
             ),
         ] {
             reject("v_ih", Parameters { v_il, v_ih, ..p });
@@ -1038,6 +1221,7 @@ mod tests {
         let mut receiver = E2lReceiver::new(Parameters {
             t_glitch: 5,
             t_x_grace: Some(10),
+            delay: 0,
             ..parameters()
         })
         .unwrap();
@@ -1123,10 +1307,8 @@ mod tests {
             receiver.sample(0, at(1.5), sink(&mut events)),
             Err(Error::InvalidThresholds)
         );
-        assert_eq!(
-            receiver.sample(0, at(2.0), sink(&mut events)),
-            Err(Error::InvalidThresholds)
-        );
+        // At a supply of 2 V the two coincide: a comparator at 1 V.
+        assert_eq!(receiver.thresholds(at(2.0)).unwrap(), (1.0, 1.0));
         receiver.sample(0, at(4.0), sink(&mut events)).unwrap();
         assert_eq!(events, [(0, Logic::One)]);
         assert_eq!(
@@ -1151,6 +1333,7 @@ mod tests {
         let params = Parameters {
             t_glitch: 5,
             t_x_grace: Some(10),
+            delay: 0,
             ..parameters()
         };
         let mut receiver = E2lReceiver::new(params).unwrap();
@@ -1232,7 +1415,7 @@ mod tests {
         );
         assert_eq!(
             Error::InvalidThresholds.to_string(),
-            "resolved thresholds must be finite with v_il below v_ih"
+            "resolved thresholds must be finite with v_il at or below v_ih"
         );
     }
 }

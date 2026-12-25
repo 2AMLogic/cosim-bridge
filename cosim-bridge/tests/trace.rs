@@ -199,6 +199,7 @@ impl Pin {
             v_ih: Threshold::Fixed(V_IH),
             t_glitch: 0,
             t_x_grace: None,
+            delay: 0,
         })
         .unwrap();
         let mut pin = Self {

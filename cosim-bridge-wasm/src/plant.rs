@@ -15,7 +15,7 @@ use cosim_bridge::connect::bidir::{Bidir, Mode};
 use cosim_bridge::connect::e2l::{E2lReceiver, Sample};
 use cosim_bridge::connect::l2e::{L2eDriver, Stamp, XPolicy};
 use cosim_bridge::connect::Logic;
-use cosim_bridge::manifest::{Direction, Manifest, Profile};
+use cosim_bridge::manifest::{Direction, E2lProfile, Manifest, Profile};
 use cosim_bridge::scheduler::{AnalogEngine, AnalogStep, Crossing, DigitalEngine};
 use cosim_bridge::trace::{AnalogProbe, AnalogTrace, DigitalProbe, Quantity};
 use serde::{Deserialize, Serialize};
@@ -913,6 +913,47 @@ pub struct BuiltPlant {
     pub lane_metas: Vec<LaneMeta>,
 }
 
+/// Reject what the library's manifest takes and this plant does not model:
+/// its watches are single nodes with a band between the thresholds, and they
+/// follow each receiver's output without a delay.
+fn check_supported(manifest: &Manifest, domains: &BTreeMap<&str, f64>) -> Result<(), String> {
+    const HINT: &str = "is not supported by the browser workbench; use the cosim-bridge library";
+    for (index, binding) in manifest.bindings.iter().enumerate() {
+        if !binding.reference_nodes.is_empty() {
+            return Err(format!("bindings[{index}]: a reference node {HINT}"));
+        }
+        let receiver: Option<&E2lProfile> = match manifest.profiles.get(&binding.profile) {
+            Some(Profile::E2l(profile)) => Some(profile),
+            Some(Profile::Bidir(profile)) => Some(&profile.receiver),
+            _ => None,
+        };
+        let Some(receiver) = receiver else {
+            continue;
+        };
+        if receiver.delay_fs != 0 {
+            return Err(format!("bindings[{index}]: a receiver `delay` {HINT}"));
+        }
+        let Some(&v_dd) = domains.get(binding.supply_domain.as_str()) else {
+            continue;
+        };
+        let (v_il, v_ih) = E2lReceiver::new(receiver.parameters())
+            .and_then(|receiver| {
+                receiver.thresholds(Sample {
+                    v_in: 0.0,
+                    v_dd,
+                    v_ss: 0.0,
+                })
+            })
+            .map_err(|error| error.to_string())?;
+        if v_il == v_ih {
+            return Err(format!(
+                "bindings[{index}]: a comparator (equal thresholds) {HINT}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn sanitize_graphic_name(raw: &str, used: &mut BTreeSet<String>) -> String {
     let mut cleaned: String = raw
         .chars()
@@ -981,6 +1022,8 @@ pub fn build_plant(
         .iter()
         .map(|d| (d.name.as_str(), d.nominal_voltage))
         .collect();
+
+    check_supported(manifest, &domains)?;
 
     // Detect port names used by multiple bindings or directions so VCD signal
     // names receive `.drv` / `.obs` suffixes cleanly when needed.

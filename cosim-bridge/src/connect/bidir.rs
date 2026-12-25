@@ -247,6 +247,7 @@ mod tests {
                 v_ih: Threshold::SupplyRelative(0.75),
                 t_glitch: 0,
                 t_x_grace: None,
+                delay: 0,
             },
         )
     }
@@ -614,13 +615,36 @@ mod tests {
                 Mode::OpenDrain,
                 driver,
                 e2l::Parameters {
-                    v_ih: Threshold::SupplyRelative(0.25),
+                    v_ih: Threshold::SupplyRelative(0.2),
                     ..receiver
                 }
             )
             .unwrap_err(),
             Error::Receiver(e2l::Error::InvalidParameter("v_ih"))
         );
+    }
+
+    #[test]
+    fn a_pin_receiver_takes_equal_thresholds_and_a_delay() {
+        let (driver, receiver) = parameters();
+        let comparator = e2l::Parameters {
+            v_il: Threshold::Fixed(1.0),
+            v_ih: Threshold::Fixed(1.0),
+            delay: 10,
+            ..receiver
+        };
+        let mut pin = Bidir::new(Mode::OpenDrain, driver, comparator).unwrap();
+        pin.initialize_receiver(sample(1.0)).unwrap();
+        assert_eq!(pin.output(), Logic::Zero);
+        let mut events = Vec::new();
+        pin.sample(5, sample(1.0_f64.next_up()), sink(&mut events))
+            .unwrap();
+        assert_eq!(
+            (pin.output(), pin.next_wakeup_fs()),
+            (Logic::Zero, Some(15))
+        );
+        pin.advance_to(15, sink(&mut events)).unwrap();
+        assert_eq!(events, [(15, Logic::One)]);
     }
 
     #[test]

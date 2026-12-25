@@ -31,7 +31,7 @@
 //! - Every index of `bits` is below the port's width. A binding without `bits`
 //!   names the only bit of a one-bit port; on a wider port it names none, so
 //!   it is [`Code::BitsRequired`].
-//! - Every analog node is one the caller listed.
+//! - Every analog node and reference node is one the caller listed.
 //! - Every digital bit is claimed by one binding. Two receivers on one input
 //!   bit would disagree, and one output bit has one pin, so a second claim is
 //!   [`Code::DuplicateBit`] either way.
@@ -49,6 +49,13 @@
 //! spaces, as the recorder requires, and no two may agree; a port the
 //! manifest allows, such as `dut pad`, is [`Code::UnrecordableName`] rather
 //! than a panic when recording starts.
+//!
+//! # Differences
+//!
+//! The input of an `e2l` binding with a reference node watches the voltage of
+//! its node less that of its reference, both taken from the node vector of the
+//! same sample. [`Signal::reference`] names the reference, so an engine knows
+//! which difference to locate a crossing of.
 //!
 //! # Supplies
 //!
@@ -146,11 +153,43 @@ pub struct Signal {
     /// The analog node the bit attaches to, as an index into the node list
     /// given to [`Boundary::bind`].
     pub node: usize,
+    /// The node the input's voltage is taken against, as an index into the
+    /// same list; `None` when it watches `node` alone, and for every output.
+    pub reference: Option<usize>,
     /// The supply domain of the binding, as an index into the manifest's
     /// supply domains.
     pub supply_domain: usize,
     /// The name the trace recorder gives the bit.
     pub name: String,
+}
+
+/// The thresholds of one input, resolved against a supply, in volts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Thresholds {
+    /// The low threshold. The input is low at or below it.
+    pub v_il: f64,
+    /// The high threshold, equal to `v_il` for a comparator.
+    pub v_ih: f64,
+}
+
+impl Thresholds {
+    /// Whether the two thresholds are one.
+    pub fn is_comparator(&self) -> bool {
+        self.v_il == self.v_ih
+    }
+
+    /// The level of an input exactly at `v_ih`: with a band the high region
+    /// owns it and it is One, while a comparator gives equality to the low
+    /// side and it is Zero, so an upward crossing has happened only where the
+    /// watched voltage is strictly above the threshold. An input exactly at
+    /// `v_il` is Zero either way.
+    pub fn at_v_ih(&self) -> Logic {
+        if self.is_comparator() {
+            Logic::Zero
+        } else {
+            Logic::One
+        }
+    }
 }
 
 /// The drivers' stamps at one tick, by analog node. A node with several
@@ -274,6 +313,7 @@ enum Module {
 struct Bit {
     module: usize,
     node: usize,
+    reference: Option<usize>,
     domain: usize,
 }
 
@@ -571,12 +611,14 @@ impl Boundary {
 
     /// The thresholds of input `input` resolved against `supply`, as its
     /// receiver resolves them on a sample: what an engine needs to locate a
-    /// crossing between two solution points.
-    pub fn thresholds(&self, input: usize, supply: Supply) -> Result<(f64, f64), Error> {
+    /// crossing between two solution points, with the side that owns equality.
+    pub fn thresholds(&self, input: usize, supply: Supply) -> Result<Thresholds, Error> {
         let Some(&(v_il, v_ih)) = self.thresholds.get(input) else {
             return Err(Error::UnknownInput(input));
         };
-        resolve_thresholds(v_il, v_ih, supply.v_dd, supply.v_ss).map_err(Error::Receiver)
+        resolve_thresholds(v_il, v_ih, supply.v_dd, supply.v_ss)
+            .map(|(v_il, v_ih)| Thresholds { v_il, v_ih })
+            .map_err(Error::Receiver)
     }
 
     fn check_width(&self, found: usize) -> Result<(), Error> {
@@ -609,7 +651,7 @@ impl Boundary {
             .inputs
             .iter()
             .map(|bit| Sample {
-                v_in: nodes[bit.node],
+                v_in: nodes[bit.node] - bit.reference.map_or(0.0, |reference| nodes[reference]),
                 v_dd: supplies[bit.domain].v_dd,
                 v_ss: supplies[bit.domain].v_ss,
             })
@@ -748,6 +790,7 @@ impl<'a> Binder<'a> {
         });
         let bits = port.map(|port| self.bits(&path, binding, port));
         let nodes = self.nodes_of(&path, binding);
+        let references = self.references_of(&path, binding);
         let domain = manifest
             .supply_domains
             .iter()
@@ -759,13 +802,22 @@ impl<'a> Binder<'a> {
                 format!("no supply domain is named `{}`", binding.supply_domain),
             );
         }
-        let (Some(port), Some(Some(bits)), Some(nodes), Some(domain), Some(profile)) = (
+        let (
+            Some(port),
+            Some(Some(bits)),
+            Some(nodes),
+            Some(references),
+            Some(domain),
+            Some(profile),
+        ) = (
             port,
             bits,
             nodes,
+            references,
             domain,
             self.profile(&path, binding, manifest),
-        ) else {
+        )
+        else {
             return;
         };
         if nodes.len() != bits.len() {
@@ -784,7 +836,7 @@ impl<'a> Binder<'a> {
             return;
         }
         let thresholds = receiver_thresholds(profile);
-        for (bit, node) in bits.into_iter().zip(nodes) {
+        for ((bit, node), reference) in bits.into_iter().zip(nodes).zip(references) {
             let label = label(&binding.digital_port, bit);
             let (output, input) = match binding.direction {
                 Direction::L2e => (Some(label), None),
@@ -801,12 +853,14 @@ impl<'a> Binder<'a> {
                 boundary.outputs.push(Bit {
                     module,
                     node,
+                    reference: None,
                     domain,
                 });
                 boundary.output_signals.push(Signal {
                     port: binding.digital_port.clone(),
                     bit,
                     node,
+                    reference: None,
                     supply_domain: domain,
                     name,
                 });
@@ -815,12 +869,14 @@ impl<'a> Binder<'a> {
                 boundary.inputs.push(Bit {
                     module,
                     node,
+                    reference,
                     domain,
                 });
                 boundary.input_signals.push(Signal {
                     port: binding.digital_port.clone(),
                     bit,
                     node,
+                    reference,
                     supply_domain: domain,
                     name,
                 });
@@ -922,6 +978,62 @@ impl<'a> Binder<'a> {
             }
         }
         ok.then_some(nodes)
+    }
+
+    /// The reference of each node of the binding, `None` throughout when it
+    /// names none. A parsed manifest holds the rules checked here; one built
+    /// by hand may not.
+    fn references_of(&mut self, path: &str, binding: &Binding) -> Option<Vec<Option<usize>>> {
+        let names = &binding.reference_nodes;
+        if names.is_empty() {
+            return Some(vec![None; binding.analog_nodes.len()]);
+        }
+        let names_path = field(path, "reference_nodes");
+        if binding.direction != Direction::E2l {
+            self.push(
+                Code::InvalidValue,
+                &names_path,
+                "only an `e2l` binding takes a reference node",
+            );
+            return None;
+        }
+        if names.len() != binding.analog_nodes.len() {
+            self.push(
+                Code::WidthMismatch,
+                &names_path,
+                format!(
+                    "{} reference nodes are named for {} analog nodes",
+                    names.len(),
+                    binding.analog_nodes.len()
+                ),
+            );
+            return None;
+        }
+        let mut references = Vec::with_capacity(names.len());
+        let mut ok = true;
+        for (k, (name, node)) in names.iter().zip(&binding.analog_nodes).enumerate() {
+            let name_path = format!("{names_path}[{k}]");
+            match self.nodes.get(name.as_str()) {
+                _ if name == node => {
+                    self.push(
+                        Code::InvalidValue,
+                        &name_path,
+                        "a reference node must differ from the node it is the reference of",
+                    );
+                    ok = false;
+                }
+                Some(&reference) => references.push(Some(reference)),
+                None => {
+                    self.push(
+                        Code::UnknownNode,
+                        &name_path,
+                        format!("no analog node is named `{name}`"),
+                    );
+                    ok = false;
+                }
+            }
+        }
+        ok.then_some(references)
     }
 
     /// Claim every bit of the binding, or report the first one an earlier

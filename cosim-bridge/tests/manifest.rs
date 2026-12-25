@@ -493,18 +493,17 @@ fn unordered_fixed_thresholds_are_rejected() {
         "profiles.rx.v_ih"
     ));
 
-    let report = rejected_after(|v| {
+    accepted_after(|v| {
         v["profiles"]["rx"]["v_il"] = json!(0.8);
         v["profiles"]["rx"]["v_ih"] = json!(0.8);
     });
-    assert_eq!(codes(&report), [Code::ThresholdsUnordered]);
 }
 
 #[test]
 fn unordered_supply_relative_thresholds_are_rejected() {
     let report = rejected_after(|v| {
         v["profiles"]["rx"]["v_il"] = json!({ "supply_relative": 0.7 });
-        v["profiles"]["rx"]["v_ih"] = json!({ "supply_relative": 0.7 });
+        v["profiles"]["rx"]["v_ih"] = json!({ "supply_relative": 0.6 });
     });
     assert_eq!(codes(&report), [Code::ThresholdsUnordered]);
     assert!(is_reported(
@@ -532,16 +531,16 @@ fn a_mixed_threshold_pair_is_ordered_against_each_binding_supply() {
     let manifest = accepted_after(|v| with_aux(v, 4.0));
     assert_eq!(manifest.bindings[1].supply_domain, "aux");
 
-    let report = rejected_after(|v| with_aux(v, 2.0));
+    // At 2 V the two coincide, which makes a comparator.
+    accepted_after(|v| with_aux(v, 2.0));
+
+    let report = rejected_after(|v| with_aux(v, 1.0));
     assert_eq!(codes(&report), [Code::ThresholdsUnordered]);
     assert!(is_reported(
         &report,
         Code::ThresholdsUnordered,
         "bindings[1].profile"
     ));
-
-    let report = rejected_after(|v| with_aux(v, 1.0));
-    assert_eq!(codes(&report), [Code::ThresholdsUnordered]);
 
     let report = rejected_after(|v| {
         with_aux(v, 4.0);

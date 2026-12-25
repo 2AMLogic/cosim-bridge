@@ -37,6 +37,7 @@ fn receiver(t_glitch: u64, t_x_grace: Option<u64>) -> Parameters {
         v_ih: Threshold::Fixed(2.0),
         t_glitch,
         t_x_grace,
+        delay: 0,
     }
 }
 

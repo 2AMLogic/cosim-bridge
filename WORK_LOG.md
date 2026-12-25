@@ -12,6 +12,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #66**: feat: read precision, power-on values and run limits from the manifest (#56)
+- **Issue #56** (closed): Read precision, power-on values and run limits from the manifest, and check times against the grid
 - **PR #63**: Express a comparator: equal thresholds, reference nodes and receiver delay
 - **PR #65**: Remove cosim-bridge-wasm response members the workbench no longer reads
 - **Issue #55** (closed): Support the contract's comparator receiver: equal thresholds, a node-pair quantity and an output delay

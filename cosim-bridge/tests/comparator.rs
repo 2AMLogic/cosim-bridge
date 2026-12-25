@@ -306,6 +306,8 @@ impl AnalogEngine for Ramp {
                 })
                 .into_iter()
                 .collect(),
+            jumps: Vec::new(),
+            right_limit_pending: false,
         }
     }
 
@@ -578,6 +580,8 @@ impl AnalogEngine for Divider {
         AnalogStep {
             reached_fs: self.time_fs,
             crossings,
+            jumps: Vec::new(),
+            right_limit_pending: false,
         }
     }
 

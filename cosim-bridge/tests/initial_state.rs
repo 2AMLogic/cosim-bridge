@@ -274,6 +274,8 @@ impl AnalogEngine for RcDriver {
         AnalogStep {
             reached_fs: until_fs,
             crossings: Vec::new(),
+            jumps: Vec::new(),
+            right_limit_pending: false,
         }
     }
 
@@ -394,6 +396,8 @@ impl AnalogEngine for RcBus {
         AnalogStep {
             reached_fs: until_fs,
             crossings: Vec::new(),
+            jumps: Vec::new(),
+            right_limit_pending: false,
         }
     }
 
@@ -1150,6 +1154,8 @@ impl AnalogEngine for Timer {
         AnalogStep {
             reached_fs: until_fs,
             crossings: Vec::new(),
+            jumps: Vec::new(),
+            right_limit_pending: false,
         }
     }
 

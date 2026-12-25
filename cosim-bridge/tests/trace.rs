@@ -325,6 +325,8 @@ impl AnalogEngine for Pin {
                 })
                 .into_iter()
                 .collect(),
+            jumps: Vec::new(),
+            right_limit_pending: false,
         }
     }
 
@@ -1153,6 +1155,8 @@ impl AnalogEngine for SampledComparator {
                 tick_fs: until_fs,
                 comparator: 0,
             }],
+            jumps: Vec::new(),
+            right_limit_pending: false,
         }
     }
 

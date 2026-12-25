@@ -19,7 +19,7 @@ use std::io::{self, Read};
 use std::process::ExitCode;
 
 use cosim_bridge::connect::Logic;
-use cosim_bridge::manifest::{Limits, Manifest, Report, REPORT_SCHEMA};
+use cosim_bridge::manifest::{Limits, Manifest, Report};
 use cosim_bridge::scheduler::{Coordinator, Options};
 use cosim_bridge::trace::{
     DigitalTrace, RawEncoding, RecordingAnalog, RecordingDigital, Timescale,
@@ -79,26 +79,10 @@ pub struct SimRequest {
 }
 
 #[derive(Debug, Serialize)]
-pub struct EmptyErcReport {
-    pub schema: &'static str,
-    pub max_diagnostics: usize,
-    pub total: usize,
-    pub truncated: bool,
-    pub diagnostics: Vec<()>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-pub enum ErcOutcome {
-    Clean(EmptyErcReport),
-    Failed(Report),
-}
-
-#[derive(Debug, Serialize)]
 pub struct SimResponse {
     pub status: &'static str,
     pub manifest_format: String,
-    pub erc_report: ErcOutcome,
+    pub erc_report: Report,
     pub runtime_error: Option<String>,
     pub simulation: Option<SimulationPayload>,
 }
@@ -228,20 +212,19 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
             return Ok(SimResponse {
                 status: "erc_failed",
                 manifest_format: fmt_norm,
-                erc_report: ErcOutcome::Failed(report),
+                erc_report: report,
                 runtime_error: None,
                 simulation: None,
             });
         }
     };
 
-    let clean_erc = ErcOutcome::Clean(EmptyErcReport {
-        schema: REPORT_SCHEMA,
+    let clean_erc = Report {
         max_diagnostics: limits.max_diagnostics,
         total: 0,
         truncated: false,
         diagnostics: Vec::new(),
-    });
+    };
 
     let vcd_timescale = match req.vcd_timescale.trim() {
         "1ps" => Timescale::Picosecond,
@@ -264,7 +247,7 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
             return Ok(SimResponse {
                 status: "erc_failed",
                 manifest_format: fmt_norm,
-                erc_report: ErcOutcome::Failed(report),
+                erc_report: report,
                 runtime_error: None,
                 simulation: None,
             });
@@ -390,7 +373,7 @@ pub fn run_request_json(stdin_text: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cosim_bridge::manifest::Code;
+    use cosim_bridge::manifest::{Code, REPORT_SCHEMA};
 
     const PRESET_CMOS_RC_TOML: &str = r#"
 timescale = "1ps"
@@ -745,9 +728,7 @@ supply_domain = "io"
         assert_eq!(failed.status, "erc_failed");
         assert!(failed.simulation.is_none());
 
-        let ErcOutcome::Failed(report) = failed.erc_report else {
-            panic!("expected ERC failure report");
-        };
+        let report = failed.erc_report;
         assert_eq!(report.total, 3);
         let codes: Vec<Code> = report.diagnostics.iter().map(|d| d.code).collect();
         assert_eq!(
@@ -771,6 +752,11 @@ supply_domain = "io"
             );
         let ok_resp = run_request(&req("erc_mismatch", &repaired, true)).unwrap();
         assert_eq!(ok_resp.status, "ok");
+        let clean = ok_resp.erc_report;
+        assert_eq!(clean.max_diagnostics, report.max_diagnostics);
+        assert_eq!(clean.total, 0);
+        assert!(!clean.truncated);
+        assert!(clean.diagnostics.is_empty());
         let sim = ok_resp.simulation.unwrap();
         assert_eq!(sim.analog_nodes.len(), 3);
     }

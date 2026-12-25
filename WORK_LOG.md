@@ -10,6 +10,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-25
+
+- **PR #58**: Drop the unread bindings summary from the cosim-bridge-wasm response
+- **Issue #57** (closed): Remove the unread bindings summary from the cosim-bridge-wasm response
+
 ### 2026-12-24
 
 - **PR #50**: Bind a validated manifest to connect modules and engine ports

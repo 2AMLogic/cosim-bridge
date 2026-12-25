@@ -148,6 +148,8 @@ impl AnalogEngine for Pin {
         AnalogStep {
             reached_fs,
             crossings: Vec::new(),
+            jumps: Vec::new(),
+            right_limit_pending: false,
         }
     }
 

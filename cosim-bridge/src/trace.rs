@@ -55,6 +55,20 @@
 //! `restore`, so points from an abandoned interval reach neither file. The
 //! digital engine only ever runs at committed ticks and has nothing to drop.
 //!
+//! # Jumps
+//!
+//! A landing can take more than one call to [`AnalogEngine::advance`] at one
+//! tick: the completion of a pending right limit, or a jump the digital
+//! settle at the tick caused, which the engine reports before taking a step
+//! (contract 4.4). Such a phase call returns at the tick it started from and
+//! integrates nothing: [`RecordingAnalog`] records the samples it reports,
+//! as for any advance, but counts no step for it, so `step_count` stays the
+//! number of advances that moved time and equals the coordinator's commit
+//! count. The point at a jump tick is the incoming one, contract 4.4 keeps
+//! it: an engine reports the right-hand state through the jump report, not
+//! as a sample of that tick. The schema version stays 2, since an engine
+//! without jumps produces the sidecar it always did.
+//!
 //! # Determinism
 //!
 //! Nothing here reads a clock, the environment or a hash-ordered container.
@@ -72,7 +86,7 @@
 //! | `schema_version` | the integer [`SUMMARY_SCHEMA_VERSION`] |
 //! | `manifest_sha256` | 64 lower-case hexadecimal digits |
 //! | `final_fs` | last tick of the run |
-//! | `step_count` | analog advances that were kept |
+//! | `step_count` | analog advances that moved time and were kept |
 //! | `breakpoint_count` | distinct ticks registered as breakpoints |
 //! | `rollback_count` | checkpoint restores |
 //! | `initial_solve_count` | initial-state solves at tick zero |
@@ -867,7 +881,7 @@ pub struct Summary {
     pub manifest_sha256: [u8; 32],
     /// Last tick of the run.
     pub final_fs: u64,
-    /// Analog advances that were kept.
+    /// Analog advances that moved time and were kept.
     pub step_count: u64,
     /// Distinct ticks registered as breakpoints.
     pub breakpoint_count: u64,
@@ -999,6 +1013,9 @@ pub trait AnalogProbe {
     /// point that solve settled on at tick 0, which replaces it in the
     /// trace. An engine that is rewound need not take back what it
     /// reported: the recorder drops the points of the abandoned interval.
+    /// The point at the tick of a jump is the incoming one, as contract 4.4
+    /// keeps it: the right-hand state reaches the trace at the next point,
+    /// not as a second sample of that tick.
     fn drain_samples(&mut self, emit: impl FnMut(u64, &[f64]));
 }
 
@@ -1145,9 +1162,11 @@ impl<D: DigitalEngine + DigitalProbe> DigitalEngine for RecordingDigital<D> {
 }
 
 /// An [`AnalogEngine`] that records what its inner engine does: the solution
-/// points it reports through [`AnalogProbe`], one step per advance, the
-/// distinct breakpoint ticks, one initial-state solve per initialisation and
-/// one rollback per restore.
+/// points it reports through [`AnalogProbe`], one step per advance that
+/// moves time, the distinct breakpoint ticks, one initial-state solve per
+/// initialisation and one rollback per restore. A phase call, an advance
+/// that returns at the tick it started from, counts no step (the module
+/// documentation, "Jumps").
 ///
 /// Its checkpoint is the inner engine's paired with a [`Mark`] of the trace,
 /// so a restore returns the trace to where the checkpoint was taken. A
@@ -1216,7 +1235,9 @@ impl<A: AnalogEngine + AnalogProbe> AnalogEngine for RecordingAnalog<A> {
     fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
         let step = self.inner.advance(from_fs, until_fs);
         self.capture();
-        self.trace.step(step.reached_fs);
+        if step.reached_fs != from_fs {
+            self.trace.step(step.reached_fs);
+        }
         step
     }
 
@@ -1262,6 +1283,7 @@ impl<A: AnalogEngine + AnalogProbe> AnalogEngine for RecordingAnalog<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scheduler::{Coordinator, Crossing, Jump, Options, WatchSide};
 
     fn hex(digest: [u8; 32]) -> String {
         digest.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -1833,5 +1855,161 @@ mod tests {
             .map(|double| f64::from_le_bytes(*double))
             .collect();
         assert_eq!(point, [0.0, 2.0]);
+    }
+
+    /// A landing that takes a phase call: either a continuous crossing at 10
+    /// with the right limit pending and its completion, or a jump after the
+    /// settle at tick zero, on entering the first transient segment. The node
+    /// is 0 V on the left of the jump and 1 V on its right, and is sampled at
+    /// every tick the engine moves to.
+    #[derive(Debug)]
+    struct Jumping {
+        settle: bool,
+        jumped: bool,
+        level: Logic,
+        samples: Vec<(u64, f64)>,
+        calls: Vec<(u64, u64)>,
+    }
+
+    impl Jumping {
+        fn new(settle: bool) -> Self {
+            Self {
+                settle,
+                jumped: false,
+                level: Logic::X,
+                samples: vec![(0, 0.0)],
+                calls: Vec::new(),
+            }
+        }
+
+        fn jump(at_fs: u64) -> Jump {
+            Jump {
+                tick_fs: at_fs,
+                comparator: 0,
+                incoming: WatchSide {
+                    q: 0.0,
+                    threshold: 0.5,
+                },
+                outgoing: WatchSide {
+                    q: 1.0,
+                    threshold: 0.5,
+                },
+            }
+        }
+    }
+
+    impl AnalogEngine for Jumping {
+        type Checkpoint = ();
+
+        fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+            self.calls.push((from_fs, until_fs));
+            if !self.jumped && (self.settle || from_fs == until_fs) {
+                // The phase call: the jump, before any step and with no
+                // point of its own.
+                self.jumped = true;
+                self.level = Logic::One;
+                return AnalogStep {
+                    reached_fs: from_fs,
+                    crossings: Vec::new(),
+                    jumps: vec![Self::jump(from_fs)],
+                    right_limit_pending: false,
+                };
+            }
+            let (reached_fs, pending) = match (self.settle, self.jumped) {
+                (false, false) => (10, true),
+                _ => (until_fs, false),
+            };
+            self.samples
+                .push((reached_fs, f64::from(u8::from(self.jumped))));
+            AnalogStep {
+                reached_fs,
+                crossings: if pending {
+                    vec![Crossing {
+                        tick_fs: reached_fs,
+                        comparator: 0,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                jumps: Vec::new(),
+                right_limit_pending: pending,
+            }
+        }
+
+        fn add_breakpoint(&mut self, _: u64) {}
+
+        fn apply_outputs(&mut self, _: u64, _: &[Logic]) {}
+
+        fn comparator_levels(&self) -> Vec<Logic> {
+            vec![self.level]
+        }
+
+        fn restore(&mut self, _: ()) {
+            unreachable!("no checkpoint is offered");
+        }
+    }
+
+    impl AnalogProbe for Jumping {
+        fn variables(&self) -> Vec<(String, Quantity)> {
+            vec![("v(node)".to_owned(), Quantity::Voltage)]
+        }
+
+        fn drain_samples(&mut self, mut emit: impl FnMut(u64, &[f64])) {
+            for (at_fs, value) in self.samples.drain(..) {
+                emit(at_fs, &[value]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_phase_call_counts_no_step_and_adds_no_point_of_its_own() {
+        // Both kinds of phase call return at the tick they started from.
+        // The recorder counts a step for each advance that moved time and
+        // none for them, so `step_count` equals the commit count, and keeps
+        // the samples each call reports: the jump tick keeps its incoming
+        // point, 0 V, and the right-hand value first appears at the next
+        // point the engine moves to. A landing counts as a crossing; a jump
+        // after the settle, which commits no tick, does not.
+        for (settle, calls, driven, points, crossings) in [
+            (
+                false,
+                vec![(0, 20), (10, 10), (10, 20)],
+                vec![(0, vec![Logic::X]), (10, vec![Logic::One])],
+                vec![(0, 0.0), (10, 0.0), (20, 1.0)],
+                1,
+            ),
+            (
+                true,
+                vec![(0, 20), (0, 1), (1, 20)],
+                vec![(0, vec![Logic::X]), (1, vec![Logic::One])],
+                vec![(0, 0.0), (1, 1.0), (20, 1.0)],
+                0,
+            ),
+        ] {
+            let mut analog = RecordingAnalog::new(Jumping::new(settle)).unwrap();
+            let mut digital = scripted();
+            let summary = Coordinator::new(Options::default())
+                .run_to(&mut digital, &mut analog, 20)
+                .unwrap();
+            let (engine, trace) = analog.finish().unwrap();
+            assert_eq!(engine.calls, calls, "settle {settle}");
+            assert_eq!(digital.driven, driven, "settle {settle}");
+            assert_eq!(
+                (summary.commits, summary.crossings),
+                (2, crossings),
+                "settle {settle}"
+            );
+            assert_eq!(trace.step_count(), 2, "settle {settle}");
+            assert_eq!(trace.now_fs(), 20, "settle {settle}");
+            let kept: Vec<(u64, Vec<f64>)> = trace
+                .points()
+                .map(|(tick_fs, values)| (tick_fs, values.to_vec()))
+                .collect();
+            let expected: Vec<(u64, Vec<f64>)> = points
+                .iter()
+                .map(|&(tick_fs, value)| (tick_fs, vec![value]))
+                .collect();
+            assert_eq!(kept, expected, "settle {settle}");
+        }
     }
 }

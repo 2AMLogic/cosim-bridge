@@ -316,6 +316,8 @@ impl AnalogEngine for Plant {
         AnalogStep {
             reached_fs: until_fs,
             crossings: Vec::new(),
+            jumps: Vec::new(),
+            right_limit_pending: false,
         }
     }
 
@@ -659,6 +661,8 @@ impl AnalogEngine for RcFilter {
         AnalogStep {
             reached_fs: until_fs,
             crossings: Vec::new(),
+            jumps: Vec::new(),
+            right_limit_pending: false,
         }
     }
 

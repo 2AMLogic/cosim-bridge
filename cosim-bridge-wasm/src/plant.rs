@@ -798,9 +798,14 @@ impl AnalogEngine for PlantAnalog {
             }
         }
 
+        // The plant reports no jumps and never leaves a right limit pending:
+        // every node has a capacitor, so a driver step moves it continuously,
+        // and its sources have no breakpoints of their own.
         AnalogStep {
             reached_fs,
             crossings,
+            jumps: Vec::new(),
+            right_limit_pending: false,
         }
     }
 

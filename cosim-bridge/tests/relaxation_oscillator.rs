@@ -309,6 +309,8 @@ impl AnalogEngine for RcOscillator {
         AnalogStep {
             reached_fs,
             crossings,
+            jumps: Vec::new(),
+            right_limit_pending: false,
         }
     }
 

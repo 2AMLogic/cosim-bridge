@@ -1181,7 +1181,7 @@ function renderOscilloscope(resp) {
         OSCILLOSCOPE STANDBY :: ${resp.status === "erc_failed" ? "MANIFEST ELECTRICAL-RULE CHECK REJECTED BOUNDARY" : "BOUNDARY RUNTIME FAULT"}
       </text>
       <text x="48" y="92" fill="#c6cdd6" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">
-        cosim_bridge::manifest halted execution before Coordinator startup:
+        The manifest was rejected before Coordinator startup:
       </text>
       ${lines.join("")}
       <text x="48" y="${footerY}" fill="#3ee0e8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">
@@ -1189,7 +1189,7 @@ function renderOscilloscope(resp) {
       </text>
     `;
     dom.cursorReadout.textContent =
-      "Simulation gated by cosim_bridge::manifest electrical-rule validator.";
+      "Simulation gated by the manifest electrical-rule and boundary checks.";
     dom.cursorTime.textContent = "ERC HALTED";
     return;
   }

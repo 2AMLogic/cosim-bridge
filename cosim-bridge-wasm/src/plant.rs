@@ -1,21 +1,27 @@
 //! In-crate mixed-signal test plant implementing [`DigitalEngine`],
-//! [`DigitalProbe`], [`AnalogEngine`] and [`AnalogProbe`] over validated
-//! [`cosim_bridge::manifest::Manifest`] boundary bindings.
+//! [`DigitalProbe`], [`AnalogEngine`] and [`AnalogProbe`] for a validated
+//! [`cosim_bridge::manifest::Manifest`].
 //!
-//! Every electrical/logic pin is driven and observed by the real
-//! [`cosim_bridge::connect`] primitives (`L2eDriver`, `E2lReceiver`, `Bidir`),
-//! advanced in lockstep or speculative-rollback mode by
-//! [`cosim_bridge::scheduler::Coordinator`], and recorded by
-//! [`cosim_bridge::trace::{RecordingDigital, RecordingAnalog}`].
+//! [`cosim_bridge::boundary::Boundary`] binds the manifest: it holds the one
+//! `L2eDriver`, `E2lReceiver` or `Bidir` per bound bit and fixes the two
+//! vectors the engines exchange. The plant adds what the boundary leaves to
+//! the engines, the electrical node behind each analog node and the digital
+//! stimulus behind each output. [`cosim_bridge::scheduler::Coordinator`]
+//! advances the pair in lockstep or speculative-rollback mode, and
+//! [`cosim_bridge::trace::{RecordingDigital, RecordingAnalog}`] records it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::PI;
+use std::num::NonZeroU64;
 
-use cosim_bridge::connect::bidir::{Bidir, Mode};
+use cosim_bridge::boundary::{
+    Boundary, Error, Input, Port, PortDirection, Signal, Supply, Thresholds,
+};
+use cosim_bridge::connect::bidir::Mode;
 use cosim_bridge::connect::e2l::{E2lReceiver, Sample};
-use cosim_bridge::connect::l2e::{L2eDriver, Stamp, XPolicy};
+use cosim_bridge::connect::l2e::{Stamp, XPolicy};
 use cosim_bridge::connect::Logic;
-use cosim_bridge::manifest::{Direction, E2lProfile, Manifest, Profile};
+use cosim_bridge::manifest::{Binding, Direction, E2lProfile, Limits, Manifest, Profile, Report};
 use cosim_bridge::scheduler::{AnalogEngine, AnalogStep, Crossing, DigitalEngine};
 use cosim_bridge::trace::{AnalogProbe, AnalogTrace, DigitalProbe, Quantity};
 use serde::{Deserialize, Serialize};
@@ -27,6 +33,13 @@ const MAX_STOP_TIME_FS: u64 = 100_000_000_000;
 /// Minimum total capacitance on a simulated analog node (25 fF) when a
 /// profile sets `c_load = 0.0`, keeping RC time constants physically smooth.
 const MIN_NODE_CAP_F: f64 = 25.0e-15;
+/// The digital precision the plant runs on. Its preset stimulus is laid out
+/// in femtoseconds, so a manifest that declares another precision is rejected
+/// rather than run on a grid it was not written for.
+pub const PRECISION_FS: NonZeroU64 = match NonZeroU64::new(1) {
+    Some(precision) => precision,
+    None => unreachable!(),
+};
 
 /// Optional environment overrides for the synthetic analog plant.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -245,46 +258,6 @@ impl DigitalProbe for PlantDigital {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum OutRef {
-    L2e(usize),
-    Bidir(usize),
-}
-
-#[derive(Clone, Copy, Debug)]
-enum CompRef {
-    E2l(usize),
-    Bidir(usize),
-}
-
-#[derive(Debug)]
-struct L2eSlot {
-    port_name: String,
-    node_idx: usize,
-    driver: L2eDriver,
-}
-
-#[derive(Debug)]
-struct E2lSlot {
-    node_idx: usize,
-    v_dd: f64,
-    v_il: f64,
-    v_ih: f64,
-    has_x_grace: bool,
-    receiver: E2lReceiver,
-}
-
-#[derive(Debug)]
-struct BidirSlot {
-    port_name: String,
-    node_idx: usize,
-    v_dd: f64,
-    v_il: f64,
-    v_ih: f64,
-    has_x_grace: bool,
-    pin: Bidir,
-}
-
-#[derive(Clone, Copy, Debug)]
 struct RingingBurst {
     start_fs: u64,
     amp_v: f64,
@@ -348,8 +321,16 @@ pub struct PlantCheckpoint {
     v_caps: Vec<f64>,
 }
 
+/// What one input of the boundary watches, fixed for the run: the node its
+/// voltage is taken from and its thresholds at the plant's supplies.
+#[derive(Clone, Copy, Debug)]
+struct Watch {
+    node_idx: usize,
+    thresholds: Thresholds,
+}
+
 /// Continuous-time switched-RC / ringing / open-drain test plant implementing
-/// [`AnalogEngine`] and [`AnalogProbe`].
+/// [`AnalogEngine`] and [`AnalogProbe`] around a bound [`Boundary`].
 #[derive(Debug)]
 pub struct PlantAnalog {
     speculative: bool,
@@ -362,11 +343,13 @@ pub struct PlantAnalog {
     integ_step_fs: u64,
     time_fs: u64,
     nodes: Vec<ElectricalNode>,
-    l2es: Vec<L2eSlot>,
-    e2ls: Vec<E2lSlot>,
-    bidirs: Vec<BidirSlot>,
-    out_refs: Vec<OutRef>,
-    comp_refs: Vec<CompRef>,
+    /// One connect module per bound bit, and the two boundary vectors.
+    boundary: Boundary,
+    /// What each input of the input vector watches, in vector order.
+    watches: Vec<Watch>,
+    /// The rails of each supply domain, at its nominal voltage with `v_ss`
+    /// at 0 V, in the manifest's order.
+    supplies: Vec<Supply>,
     fresh_samples: Vec<(u64, Vec<f64>)>,
     breakpoints: BTreeSet<u64>,
     crossings_by_node: Vec<Vec<CrossingPoint>>,
@@ -376,6 +359,30 @@ pub struct PlantAnalog {
 impl PlantAnalog {
     pub fn runtime_fault(&self) -> Option<&str> {
         self.runtime_fault.as_deref()
+    }
+
+    /// The power-on value of each input, in input-vector order, as
+    /// [`Coordinator::with_power_on`](cosim_bridge::scheduler::Coordinator::with_power_on)
+    /// takes them.
+    pub fn power_on_inputs(&self) -> &[Logic] {
+        self.boundary.power_on_inputs()
+    }
+
+    /// The state of input `input` of the input vector, which the bound
+    /// boundary holds for every index of `watches`.
+    fn input(&self, input: usize) -> Input {
+        self.boundary
+            .input(input)
+            .expect("the boundary holds an input for every watch")
+    }
+
+    /// The stamps the boundary's drivers hold on `node_idx` at `at_fs`. A
+    /// driver rejects a tick before its last input; the plant asks only at
+    /// or after its own tick, which is never before a driver's last input.
+    fn stamps_on(&self, node_idx: usize, at_fs: u64, each: impl FnMut(Stamp)) {
+        self.boundary
+            .stamps_on(node_idx, at_fs, each)
+            .expect("a driver holds a stamp at every tick the plant asks for");
     }
 
     pub fn breakpoints_fs(&self) -> Vec<u64> {
@@ -422,20 +429,7 @@ impl PlantAnalog {
 
     fn node_total_cap(&self, node_idx: usize) -> f64 {
         let mut cap = self.nodes[node_idx].c_ext_f;
-        for slot in &self.l2es {
-            if slot.node_idx == node_idx {
-                if let Ok(st) = slot.driver.stamp_at(self.time_fs) {
-                    cap += st.c_load;
-                }
-            }
-        }
-        for slot in &self.bidirs {
-            if slot.node_idx == node_idx {
-                if let Ok(st) = slot.pin.stamp_at(self.time_fs) {
-                    cap += st.c_load;
-                }
-            }
-        }
+        self.stamps_on(node_idx, self.time_fs, |st| cap += st.c_load);
         cap.max(MIN_NODE_CAP_F)
     }
 
@@ -450,28 +444,13 @@ impl PlantAnalog {
         let mut i_cm = 0.0_f64;
         let mut c_total = node.c_ext_f;
 
-        let mut add_stamp = |st: Stamp| {
+        self.stamps_on(node_idx, at_fs, |st| {
             g_total += st.conductance;
             i_total += st.conductance * st.voltage;
             g_cm += st.conductance;
             i_cm += st.conductance * st.voltage;
             c_total += st.c_load;
-        };
-
-        for slot in &self.l2es {
-            if slot.node_idx == node_idx {
-                if let Ok(st) = slot.driver.stamp_at(at_fs) {
-                    add_stamp(st);
-                }
-            }
-        }
-        for slot in &self.bidirs {
-            if slot.node_idx == node_idx {
-                if let Ok(st) = slot.pin.stamp_at(at_fs) {
-                    add_stamp(st);
-                }
-            }
-        }
+        });
 
         if let Some(r_pull) = node.r_pull_ohm {
             let g_pull = r_pull.recip();
@@ -595,39 +574,27 @@ impl PlantAnalog {
         row
     }
 
-    fn comp_meta(&self, comp_idx: usize) -> (usize, f64, f64, Logic, bool, bool) {
-        match self.comp_refs[comp_idx] {
-            CompRef::E2l(i) => {
-                let s = &self.e2ls[i];
-                (
-                    s.node_idx,
-                    s.v_il,
-                    s.v_ih,
-                    s.receiver.output(),
-                    s.receiver.next_wakeup_fs().is_some(),
-                    s.has_x_grace,
-                )
-            }
-            CompRef::Bidir(i) => {
-                let s = &self.bidirs[i];
-                (
-                    s.node_idx,
-                    s.v_il,
-                    s.v_ih,
-                    s.pin.output(),
-                    s.pin.next_wakeup_fs().is_some(),
-                    s.has_x_grace,
-                )
-            }
-        }
+    /// What the crossing search reads of input `comp_idx`: the node it
+    /// watches, its thresholds, the level it holds, whether its receiver's
+    /// timer is armed, and whether a dwell inside its band ends in X.
+    fn comp_meta(&self, comp_idx: usize) -> (usize, Thresholds, Logic, bool, bool) {
+        let input = self.input(comp_idx);
+        let watch = &self.watches[comp_idx];
+        (
+            watch.node_idx,
+            watch.thresholds,
+            input.level,
+            input.next_wakeup_fs.is_some(),
+            input.t_x_grace_fs.is_some(),
+        )
     }
 
     /// Whether a transition from `start_region` at `from_fs` to `region` at
     /// `t` affects comparator `comp_idx` (changes output or arms/cancels a
     /// glitch or grace timer).
     fn comp_trips(&self, comp_idx: usize, start_region: Region, v_pin: f64) -> bool {
-        let (_, v_il, v_ih, output, timer_armed, has_x_grace) = self.comp_meta(comp_idx);
-        let region = region_of(v_pin, v_il, v_ih);
+        let (_, thresholds, output, timer_armed, has_x_grace) = self.comp_meta(comp_idx);
+        let region = region_of(v_pin, thresholds.v_il, thresholds.v_ih);
         if region == start_region {
             return false;
         }
@@ -638,43 +605,40 @@ impl PlantAnalog {
         }
     }
 
+    /// The fault for a boundary that refused `outputs` at `at_fs`: its error,
+    /// and the outputs driven to x at that tick, which under the fault
+    /// policy are the ones a driver refuses.
+    fn drive_fault(&self, at_fs: u64, outputs: &[Logic], err: Error) -> String {
+        let driven_x: Vec<String> = self
+            .boundary
+            .output_names()
+            .into_iter()
+            .zip(outputs)
+            .filter(|(_, &level)| level == Logic::X)
+            .map(|(name, _)| format!("`{name}`"))
+            .collect();
+        let with_x = if driven_x.is_empty() {
+            String::new()
+        } else {
+            format!(", with x driven to {}", driven_x.join(", "))
+        };
+        format!("boundary at {at_fs} fs: {err}{with_x}")
+    }
+
+    /// Sample every receiver of the boundary at `at_fs` on the node
+    /// voltages, the capacitor voltages with the nodes' disturbances added.
     fn observe_receivers_at(&mut self, at_fs: u64, v_caps: &[f64]) {
         // Each receiver is sampled once at this landing. The coordinator
         // reads the resulting levels as one batch, so no intermediate level
         // is queued here (contract 4.6).
-        for &cref in self.comp_refs.iter() {
-            match cref {
-                CompRef::E2l(i) => {
-                    let node_idx = self.e2ls[i].node_idx;
-                    let v_dd = self.e2ls[i].v_dd;
-                    let v_in = v_caps[node_idx] + self.node_disturbance_at(node_idx, at_fs);
-                    let sample = Sample {
-                        v_in,
-                        v_dd,
-                        v_ss: 0.0,
-                    };
-                    if let Err(err) = self.e2ls[i].receiver.sample(at_fs, sample, |_, _| {}) {
-                        self.runtime_fault.get_or_insert_with(|| {
-                            format!("E2L receiver fault at {at_fs} fs: {err}")
-                        });
-                    }
-                }
-                CompRef::Bidir(i) => {
-                    let node_idx = self.bidirs[i].node_idx;
-                    let v_dd = self.bidirs[i].v_dd;
-                    let v_in = v_caps[node_idx] + self.node_disturbance_at(node_idx, at_fs);
-                    let sample = Sample {
-                        v_in,
-                        v_dd,
-                        v_ss: 0.0,
-                    };
-                    if let Err(err) = self.bidirs[i].pin.sample(at_fs, sample, |_, _| {}) {
-                        self.runtime_fault.get_or_insert_with(|| {
-                            format!("Bidir receiver fault at {at_fs} fs: {err}")
-                        });
-                    }
-                }
-            }
+        let nodes: Vec<f64> = v_caps
+            .iter()
+            .enumerate()
+            .map(|(idx, &v_cap)| v_cap + self.node_disturbance_at(idx, at_fs))
+            .collect();
+        if let Err(err) = self.boundary.sample(at_fs, &nodes, &self.supplies) {
+            self.runtime_fault
+                .get_or_insert_with(|| format!("boundary at {at_fs} fs: {err}"));
         }
     }
 }
@@ -684,11 +648,11 @@ impl AnalogEngine for PlantAnalog {
 
     fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
         let base_caps: Vec<f64> = self.nodes.iter().map(|n| n.v_cap).collect();
-        let start_regions: Vec<Region> = (0..self.comp_refs.len())
+        let start_regions: Vec<Region> = (0..self.watches.len())
             .map(|c| {
-                let (node_idx, v_il, v_ih, _, _, _) = self.comp_meta(c);
+                let (node_idx, thresholds, _, _, _) = self.comp_meta(c);
                 let v0 = base_caps[node_idx] + self.node_disturbance_at(node_idx, from_fs);
-                region_of(v0, v_il, v_ih)
+                region_of(v0, thresholds.v_il, thresholds.v_ih)
             })
             .collect();
 
@@ -697,7 +661,7 @@ impl AnalogEngine for PlantAnalog {
         // first landing is the earliest refined tick in a bracket, and its
         // set holds every comparator that lands there (contract 4.4).
         let mut crossings: Vec<Crossing> = Vec::new();
-        if !self.comp_refs.is_empty() {
+        if !self.watches.is_empty() {
             let step = self.probe_step_fs;
             let mut prev_t = from_fs;
             let mut next_probe = ((from_fs / step) + 1).saturating_mul(step);
@@ -706,7 +670,7 @@ impl AnalogEngine for PlantAnalog {
                 if probe_t > prev_t {
                     let mut on_bracket: Vec<Crossing> = Vec::new();
                     for (comp_idx, &start_reg) in start_regions.iter().enumerate() {
-                        let (node_idx, _, _, _, _, _) = self.comp_meta(comp_idx);
+                        let (node_idx, _, _, _, _) = self.comp_meta(comp_idx);
                         let (_, v_probe) =
                             self.eval_pin_voltage(node_idx, from_fs, base_caps[node_idx], probe_t);
                         if self.comp_trips(comp_idx, start_reg, v_probe) {
@@ -788,7 +752,7 @@ impl AnalogEngine for PlantAnalog {
 
         if !passed {
             for c in &crossings {
-                let (node_idx, _, _, _, _, _) = self.comp_meta(c.comparator);
+                let (node_idx, _, _, _, _) = self.comp_meta(c.comparator);
                 let v_cross = final_caps[node_idx] + self.node_disturbance_at(node_idx, reached_fs);
                 self.crossings_by_node[node_idx].push(CrossingPoint {
                     tick_fs: reached_fs,
@@ -814,37 +778,11 @@ impl AnalogEngine for PlantAnalog {
     }
 
     fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
-        for (out_idx, &level) in outputs.iter().enumerate() {
-            match self.out_refs[out_idx] {
-                OutRef::L2e(i) => {
-                    let mut corners = Vec::new();
-                    if let Err(err) = self.l2es[i]
-                        .driver
-                        .drive(at_fs, level, |bp| corners.push(bp))
-                    {
-                        let port = &self.l2es[i].port_name;
-                        self.runtime_fault.get_or_insert_with(|| {
-                            format!("L2E driver `{port}` at {at_fs} fs: {err}")
-                        });
-                    }
-                    for bp in corners {
-                        self.breakpoints.insert(bp);
-                    }
-                }
-                OutRef::Bidir(i) => {
-                    let mut corners = Vec::new();
-                    if let Err(err) = self.bidirs[i]
-                        .pin
-                        .drive(at_fs, level, |bp| corners.push(bp))
-                    {
-                        let port = &self.bidirs[i].port_name;
-                        self.runtime_fault.get_or_insert_with(|| {
-                            format!("Bidir driver `{port}` at {at_fs} fs: {err}")
-                        });
-                    }
-                    for bp in corners {
-                        self.breakpoints.insert(bp);
-                    }
+        match self.boundary.apply_outputs(at_fs, outputs) {
+            Ok(driven) => self.breakpoints.extend(driven.breakpoints),
+            Err(err) => {
+                if self.runtime_fault.is_none() {
+                    self.runtime_fault = Some(self.drive_fault(at_fs, outputs, err));
                 }
             }
         }
@@ -854,27 +792,14 @@ impl AnalogEngine for PlantAnalog {
     }
 
     fn comparator_levels(&self) -> Vec<Logic> {
-        self.comp_refs
-            .iter()
-            .map(|&cref| match cref {
-                CompRef::E2l(i) => self.e2ls[i].receiver.output(),
-                CompRef::Bidir(i) => self.bidirs[i].pin.output(),
-            })
-            .collect()
+        self.boundary.levels()
     }
 
     fn next_wakeup_fs(&self) -> Option<u64> {
-        let mut earliest: Option<u64> = None;
-        for &cref in &self.comp_refs {
-            let wake = match cref {
-                CompRef::E2l(i) => self.e2ls[i].receiver.next_wakeup_fs(),
-                CompRef::Bidir(i) => self.bidirs[i].pin.next_wakeup_fs(),
-            };
-            if let Some(t) = wake.filter(|&t| t > self.time_fs) {
-                earliest = Some(earliest.map_or(t, |prev| prev.min(t)));
-            }
-        }
-        earliest
+        (0..self.watches.len())
+            .filter_map(|input| self.input(input).next_wakeup_fs)
+            .filter(|&t| t > self.time_fs)
+            .min()
     }
 
     fn checkpoint(&self) -> Option<Self::Checkpoint> {
@@ -919,10 +844,17 @@ pub struct BuiltPlant {
 }
 
 /// Reject what the library's manifest takes and this plant does not model:
-/// its watches are single nodes with a band between the thresholds, and they
-/// follow each receiver's output without a delay.
+/// a digital precision other than the one its stimulus is laid out on,
+/// watches of anything but a single node, a comparator without a band, and
+/// receivers whose output is delayed.
 fn check_supported(manifest: &Manifest, domains: &BTreeMap<&str, f64>) -> Result<(), String> {
     const HINT: &str = "is not supported by the browser workbench; use the cosim-bridge library";
+    if manifest.precision_fs != PRECISION_FS {
+        return Err(format!(
+            "manifest `precision` of {} fs {HINT}, as the preset stimulus is laid out in femtoseconds",
+            manifest.precision_fs.get()
+        ));
+    }
     for (index, binding) in manifest.bindings.iter().enumerate() {
         if !binding.reference_nodes.is_empty() {
             return Err(format!("bindings[{index}]: a reference node {HINT}"));
@@ -1001,25 +933,96 @@ fn sanitize_raw_node(raw: &str, used_lower: &mut BTreeSet<String>) -> String {
     }
 }
 
-/// Bind a validated [`Manifest`] to a [`PlantDigital`] and [`PlantAnalog`]
-/// pair configured for `scenario`.
+/// Why a manifest the library accepted does not run on the plant.
+#[derive(Debug)]
+pub enum BuildError {
+    /// The manifest declares something the plant does not model, in a
+    /// message for the workbench.
+    Unsupported(String),
+    /// The binder rejected the manifest against the ports and the nodes of
+    /// the plant, as a diagnostic report.
+    Unbound(Report),
+}
+
+/// The digital ports the plant exposes to the binder: one for each distinct
+/// `digital_port` of the manifest, in document order, as wide as the widest
+/// slice bound to it and of the direction of the first binding that names
+/// it, so that the binder reports a later binding giving it another
+/// direction.
+fn ports_of(manifest: &Manifest) -> Vec<Port> {
+    let mut ports: Vec<Port> = Vec::new();
+    for binding in &manifest.bindings {
+        let width = binding.bits.map_or(1, |slice| slice.msb.max(slice.lsb) + 1);
+        match ports
+            .iter_mut()
+            .find(|port| port.name == binding.digital_port)
+        {
+            Some(port) => port.width = port.width.max(width),
+            None => ports.push(Port {
+                name: binding.digital_port.clone(),
+                direction: match binding.direction {
+                    Direction::L2e => PortDirection::Output,
+                    Direction::E2l => PortDirection::Input,
+                    Direction::Bidir => PortDirection::Inout,
+                },
+                width,
+            }),
+        }
+    }
+    ports
+}
+
+/// Whether `binding` claims `bit` of `port`, as a [`Signal`] names it.
+fn claims(binding: &Binding, port: &str, bit: Option<u32>) -> bool {
+    if binding.digital_port != port {
+        return false;
+    }
+    match (bit, binding.bits) {
+        (None, None) => true,
+        (Some(bit), Some(slice)) => {
+            slice.msb.min(slice.lsb) <= bit && bit <= slice.msb.max(slice.lsb)
+        }
+        _ => false,
+    }
+}
+
+/// The profile of the binding that claims the bit `signal` carries, which a
+/// bound boundary has for every signal of its two vectors.
+fn profile_of<'m>(manifest: &'m Manifest, signal: &Signal) -> &'m Profile {
+    let binding = manifest
+        .bindings
+        .iter()
+        .find(|binding| claims(binding, &signal.port, signal.bit))
+        .expect("the binder claims every signal for a binding");
+    &manifest.profiles[&binding.profile]
+}
+
+/// Bind a validated [`Manifest`] with [`Boundary::bind`] and build the
+/// [`PlantDigital`] and the [`PlantAnalog`] around the boundary, configured
+/// for `scenario`.
 pub fn build_plant(
     manifest: &Manifest,
     scenario: Scenario,
     speculative: bool,
     overrides: PlantOverrides,
-) -> Result<BuiltPlant, String> {
+    limits: Limits,
+) -> Result<BuiltPlant, BuildError> {
+    let unsupported = |message: String| BuildError::Unsupported(message);
     if manifest.bindings.is_empty() {
-        return Err("manifest declares zero bindings; add at least one [[bindings]] entry".into());
+        return Err(unsupported(
+            "manifest declares zero bindings; add at least one [[bindings]] entry".into(),
+        ));
     }
     if manifest.stop_time_fs == 0 {
-        return Err("manifest `stop_time` must be greater than 0".into());
+        return Err(unsupported(
+            "manifest `stop_time` must be greater than 0".into(),
+        ));
     }
     if manifest.stop_time_fs > MAX_STOP_TIME_FS {
-        return Err(format!(
+        return Err(unsupported(format!(
             "manifest `stop_time` ({} fs) exceeds interactive browser cap ({MAX_STOP_TIME_FS} fs / 100 us)",
             manifest.stop_time_fs
-        ));
+        )));
     }
 
     let domains: BTreeMap<&str, f64> = manifest
@@ -1028,29 +1031,61 @@ pub fn build_plant(
         .map(|d| (d.name.as_str(), d.nominal_voltage))
         .collect();
 
-    check_supported(manifest, &domains)?;
+    check_supported(manifest, &domains).map_err(BuildError::Unsupported)?;
 
-    // Detect port names used by multiple bindings or directions so VCD signal
-    // names receive `.drv` / `.obs` suffixes cleanly when needed.
-    let mut port_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for b in &manifest.bindings {
-        *port_counts.entry(b.digital_port.as_str()).or_insert(0) += 1;
+    let supplies: Vec<Supply> = manifest
+        .supply_domains
+        .iter()
+        .map(|domain| Supply {
+            v_dd: domain.nominal_voltage,
+            v_ss: 0.0,
+        })
+        .collect();
+
+    let mut node_names: Vec<&str> = Vec::new();
+    let mut node_homes: Vec<(String, f64)> = Vec::new();
+    for binding in &manifest.bindings {
+        let v_dd = domains
+            .get(binding.supply_domain.as_str())
+            .copied()
+            .ok_or_else(|| {
+                unsupported(format!("unknown supply domain `{}`", binding.supply_domain))
+            })?;
+        for node_name in &binding.analog_nodes {
+            if node_names.contains(&node_name.as_str()) {
+                continue;
+            }
+            node_names.push(node_name.as_str());
+            node_homes.push((binding.supply_domain.clone(), v_dd));
+        }
     }
 
-    let mut nodes: Vec<ElectricalNode> = Vec::new();
-    let mut node_index_by_name: BTreeMap<String, usize> = BTreeMap::new();
+    let ports = ports_of(manifest);
+    let boundary =
+        Boundary::bind(manifest, &ports, &node_names, limits).map_err(BuildError::Unbound)?;
+
     let mut used_raw_names: BTreeSet<String> = BTreeSet::new();
-    let mut used_vcd_names: BTreeSet<String> = BTreeSet::new();
+    let mut nodes: Vec<ElectricalNode> = node_names
+        .iter()
+        .zip(node_homes)
+        .map(|(name, (supply_domain, v_dd))| ElectricalNode {
+            name: (*name).to_owned(),
+            safe_raw_name: sanitize_raw_node(name, &mut used_raw_names),
+            supply_domain,
+            v_dd,
+            v_il: None,
+            v_ih: None,
+            r_pull_ohm: None,
+            c_ext_f: overrides.c_bus_f.unwrap_or(0.0),
+            has_driver: false,
+            v_cap: 0.0,
+            ringing: Vec::new(),
+            spikes: Vec::new(),
+            periph: Vec::new(),
+        })
+        .collect();
 
-    let mut l2es: Vec<L2eSlot> = Vec::new();
-    let mut e2ls: Vec<E2lSlot> = Vec::new();
-    let mut bidirs: Vec<BidirSlot> = Vec::new();
-    let mut out_refs: Vec<OutRef> = Vec::new();
-    let mut comp_refs: Vec<CompRef> = Vec::new();
-
-    let mut out_names: Vec<String> = Vec::new();
     let mut out_roles: Vec<&'static str> = Vec::new();
-    let mut in_names: Vec<String> = Vec::new();
     let mut in_roles: Vec<&'static str> = Vec::new();
 
     let mut pin_timings: Vec<OutPinTiming> = Vec::new();
@@ -1058,177 +1093,73 @@ pub fn build_plant(
     let mut pin_x_policy: Vec<XPolicy> = Vec::new();
     let mut pin_node_indices: Vec<usize> = Vec::new();
 
-    for binding in &manifest.bindings {
-        let v_dd = *domains
-            .get(binding.supply_domain.as_str())
-            .ok_or_else(|| format!("unknown supply domain `{}`", binding.supply_domain))?;
-        let profile = manifest
-            .profiles
-            .get(&binding.profile)
-            .ok_or_else(|| format!("unknown profile `{}`", binding.profile))?;
-        let shared_port = port_counts
-            .get(binding.digital_port.as_str())
-            .copied()
-            .unwrap_or(1)
-            > 1;
-
-        for (k, node_name) in binding.analog_nodes.iter().enumerate() {
-            let bit_label = match binding.bits {
-                Some(slice) => {
-                    let bit = if slice.msb >= slice.lsb {
-                        slice.msb - k as u32
-                    } else {
-                        slice.msb + k as u32
-                    };
-                    format!("{}[{bit}]", binding.digital_port)
-                }
-                None => binding.digital_port.clone(),
-            };
-
-            let node_idx = match node_index_by_name.get(node_name) {
-                Some(&idx) => idx,
-                None => {
-                    let idx = nodes.len();
-                    let safe_raw = sanitize_raw_node(node_name, &mut used_raw_names);
-                    nodes.push(ElectricalNode {
-                        name: node_name.clone(),
-                        safe_raw_name: safe_raw,
-                        supply_domain: binding.supply_domain.clone(),
-                        v_dd,
-                        v_il: None,
-                        v_ih: None,
-                        r_pull_ohm: None,
-                        c_ext_f: overrides.c_bus_f.unwrap_or(0.0),
-                        has_driver: false,
-                        v_cap: 0.0,
-                        ringing: Vec::new(),
-                        spikes: Vec::new(),
-                        periph: Vec::new(),
-                    });
-                    node_index_by_name.insert(node_name.clone(), idx);
-                    idx
-                }
-            };
-
-            match (binding.direction, profile) {
-                (Direction::L2e, Profile::L2e(p)) => {
-                    let raw_sig = if shared_port {
-                        format!("{bit_label}.drv")
-                    } else {
-                        bit_label
-                    };
-                    let sig_name = sanitize_graphic_name(&raw_sig, &mut used_vcd_names);
-                    let driver = L2eDriver::new(p.parameters()).map_err(|e| e.to_string())?;
-                    let slot_idx = l2es.len();
-                    l2es.push(L2eSlot {
-                        port_name: sig_name.clone(),
-                        node_idx,
-                        driver,
-                    });
-                    out_refs.push(OutRef::L2e(slot_idx));
-                    out_names.push(sig_name);
-                    out_roles.push("l2e_out");
-                    pin_timings.push(OutPinTiming {
-                        initial: Logic::Zero,
-                        t_rise_fs: p.t_rise_fs,
-                        t_fall_fs: p.t_fall_fs,
-                    });
-                    pin_is_bidir.push(false);
-                    pin_x_policy.push(p.x_policy);
-                    pin_node_indices.push(node_idx);
-                    nodes[node_idx].has_driver = true;
-                }
-                (Direction::E2l, Profile::E2l(p)) => {
-                    let raw_sig = if shared_port {
-                        format!("{bit_label}.obs")
-                    } else {
-                        bit_label
-                    };
-                    let sig_name = sanitize_graphic_name(&raw_sig, &mut used_vcd_names);
-                    let receiver = E2lReceiver::new(p.parameters()).map_err(|e| e.to_string())?;
-                    let (v_il, v_ih) = receiver
-                        .thresholds(Sample {
-                            v_in: 0.0,
-                            v_dd,
-                            v_ss: 0.0,
-                        })
-                        .map_err(|e| e.to_string())?;
-                    if nodes[node_idx].v_il.is_none() {
-                        nodes[node_idx].v_il = Some(v_il);
-                        nodes[node_idx].v_ih = Some(v_ih);
-                    }
-                    let slot_idx = e2ls.len();
-                    e2ls.push(E2lSlot {
-                        node_idx,
-                        v_dd,
-                        v_il,
-                        v_ih,
-                        has_x_grace: p.t_x_grace_fs.is_some(),
-                        receiver,
-                    });
-                    comp_refs.push(CompRef::E2l(slot_idx));
-                    in_names.push(sig_name);
-                    in_roles.push("e2l_in");
-                }
-                (Direction::Bidir, Profile::Bidir(p)) => {
-                    let drv_name =
-                        sanitize_graphic_name(&format!("{bit_label}.drv"), &mut used_vcd_names);
-                    let obs_name =
-                        sanitize_graphic_name(&format!("{bit_label}.obs"), &mut used_vcd_names);
-                    let probe_rx =
-                        E2lReceiver::new(p.receiver.parameters()).map_err(|e| e.to_string())?;
-                    let (v_il, v_ih) = probe_rx
-                        .thresholds(Sample {
-                            v_in: 0.0,
-                            v_dd,
-                            v_ss: 0.0,
-                        })
-                        .map_err(|e| e.to_string())?;
-                    if nodes[node_idx].v_il.is_none() {
-                        nodes[node_idx].v_il = Some(v_il);
-                        nodes[node_idx].v_ih = Some(v_ih);
-                    }
-                    if p.mode == Mode::OpenDrain && nodes[node_idx].r_pull_ohm.is_none() {
-                        nodes[node_idx].r_pull_ohm = Some(overrides.r_pull_ohm.unwrap_or(520.0));
-                        nodes[node_idx].v_cap = v_dd;
-                        if nodes[node_idx].c_ext_f == 0.0 {
-                            nodes[node_idx].c_ext_f = 100.0e-15;
-                        }
-                    }
-                    let pin = Bidir::new(p.mode, p.driver.parameters(), p.receiver.parameters())
-                        .map_err(|e| e.to_string())?;
-                    let slot_idx = bidirs.len();
-                    bidirs.push(BidirSlot {
-                        port_name: drv_name.clone(),
-                        node_idx,
-                        v_dd,
-                        v_il,
-                        v_ih,
-                        has_x_grace: p.receiver.t_x_grace_fs.is_some(),
-                        pin,
-                    });
-                    out_refs.push(OutRef::Bidir(slot_idx));
-                    comp_refs.push(CompRef::Bidir(slot_idx));
-                    out_names.push(drv_name);
-                    out_roles.push("bidir_intent");
-                    in_names.push(obs_name);
-                    in_roles.push("bidir_obs");
-                    pin_timings.push(OutPinTiming {
-                        initial: Logic::Z,
-                        t_rise_fs: p.driver.t_rise_fs,
-                        t_fall_fs: p.driver.t_fall_fs,
-                    });
-                    pin_is_bidir.push(true);
-                    pin_x_policy.push(p.driver.x_policy);
-                    pin_node_indices.push(node_idx);
-                    nodes[node_idx].has_driver = true;
-                }
-                _ => {
-                    return Err("binding direction did not match profile kind".into());
-                }
+    for signal in boundary.outputs() {
+        let node = &mut nodes[signal.node];
+        match profile_of(manifest, signal) {
+            Profile::L2e(p) => {
+                pin_timings.push(OutPinTiming {
+                    initial: Logic::Zero,
+                    t_rise_fs: p.t_rise_fs,
+                    t_fall_fs: p.t_fall_fs,
+                });
+                pin_is_bidir.push(false);
+                pin_x_policy.push(p.x_policy);
+                out_roles.push("l2e_out");
             }
+            Profile::Bidir(p) => {
+                if p.mode == Mode::OpenDrain && node.r_pull_ohm.is_none() {
+                    node.r_pull_ohm = Some(overrides.r_pull_ohm.unwrap_or(520.0));
+                    node.v_cap = supplies[signal.supply_domain].v_dd;
+                    if node.c_ext_f == 0.0 {
+                        node.c_ext_f = 100.0e-15;
+                    }
+                }
+                pin_timings.push(OutPinTiming {
+                    initial: Logic::Z,
+                    t_rise_fs: p.driver.t_rise_fs,
+                    t_fall_fs: p.driver.t_fall_fs,
+                });
+                pin_is_bidir.push(true);
+                pin_x_policy.push(p.driver.x_policy);
+                out_roles.push("bidir_intent");
+            }
+            Profile::E2l(_) => unreachable!("an output is never a receiver"),
         }
+        pin_node_indices.push(signal.node);
+        node.has_driver = true;
     }
+
+    let mut watches: Vec<Watch> = Vec::new();
+    for (index, signal) in boundary.inputs().iter().enumerate() {
+        let thresholds = boundary
+            .thresholds(index, supplies[signal.supply_domain])
+            .expect("check_supported resolved the thresholds of every receiver at its supply");
+        if nodes[signal.node].v_il.is_none() {
+            nodes[signal.node].v_il = Some(thresholds.v_il);
+            nodes[signal.node].v_ih = Some(thresholds.v_ih);
+        }
+        watches.push(Watch {
+            node_idx: signal.node,
+            thresholds,
+        });
+        in_roles.push(match profile_of(manifest, signal) {
+            Profile::E2l(_) => "e2l_in",
+            Profile::Bidir(_) => "bidir_obs",
+            Profile::L2e(_) => unreachable!("an input is never a driver"),
+        });
+    }
+
+    let out_names: Vec<String> = boundary
+        .output_names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let in_names: Vec<String> = boundary
+        .input_names()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut used_vcd_names: BTreeSet<String> = out_names.iter().chain(&in_names).cloned().collect();
 
     let stop = manifest.stop_time_fs;
     let mut out_events: Vec<ScheduledOut> = Vec::new();
@@ -1460,11 +1391,9 @@ pub fn build_plant(
         integ_step_fs,
         time_fs: 0,
         nodes,
-        l2es,
-        e2ls,
-        bidirs,
-        out_refs,
-        comp_refs,
+        boundary,
+        watches,
+        supplies,
         fresh_samples: Vec::new(),
         breakpoints: BTreeSet::new(),
         crossings_by_node,

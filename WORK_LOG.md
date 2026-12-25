@@ -12,6 +12,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #63**: Express a comparator: equal thresholds, reference nodes and receiver delay
+- **PR #65**: Remove cosim-bridge-wasm response members the workbench no longer reads
+- **Issue #55** (closed): Support the contract's comparator receiver: equal thresholds, a node-pair quantity and an output delay
+- **Issue #62** (closed): Remove cosim-bridge-wasm response members the workbench no longer reads (summary_json, manifest_sha256, trace counts)
 - **PR #58**: Drop the unread bindings summary from the cosim-bridge-wasm response
 - **Issue #57** (closed): Remove the unread bindings summary from the cosim-bridge-wasm response
 

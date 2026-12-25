@@ -632,6 +632,31 @@ supply_domain = "io"
     }
 
     #[test]
+    fn comparators_delays_and_reference_nodes_are_rejected_not_ignored() {
+        let band = "v_ih = { supply_relative = 0.67 }";
+        for (old, new, what) in [
+            (band, "v_ih = { supply_relative = 0.33 }", "comparator"),
+            ("t_glitch = 20", "t_glitch = 20\ndelay = 1", "`delay`"),
+            (
+                "profile = \"schmitt_rx\"",
+                "profile = \"schmitt_rx\"\nreference_node = \"gnd_sense\"",
+                "reference node",
+            ),
+        ] {
+            assert!(PRESET_CMOS_RC_TOML.contains(old));
+            let toml = PRESET_CMOS_RC_TOML.replace(old, new);
+            let response = run_request(&req("cmos_rc", &toml, false)).unwrap();
+            assert_eq!(response.status, "runtime_fault", "{what}");
+            let error = response.runtime_error.unwrap();
+            assert!(
+                error.contains(what) && error.contains("not supported"),
+                "{error}"
+            );
+            assert!(response.simulation.is_none());
+        }
+    }
+
+    #[test]
     fn preset_cmos_rc_speculative_and_conservative_produce_identical_bundles() {
         let spec = run_request(&req("cmos_rc", PRESET_CMOS_RC_TOML, true)).unwrap();
         let cons = run_request(&req("cmos_rc", PRESET_CMOS_RC_TOML, false)).unwrap();

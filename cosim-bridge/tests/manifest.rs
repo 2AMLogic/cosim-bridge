@@ -4,7 +4,9 @@
 use cosim_bridge::connect::bidir::{Bidir, Mode};
 use cosim_bridge::connect::e2l::{E2lReceiver, Threshold};
 use cosim_bridge::connect::l2e::{L2eDriver, XPolicy};
+use cosim_bridge::connect::Logic;
 use cosim_bridge::manifest::{self, Code, Direction, Limits, Manifest, Profile, Report};
+use cosim_bridge::scheduler::Options;
 use serde_json::{json, Value};
 
 const SINGLE_DOMAIN_TOML: &str = r#"
@@ -1669,4 +1671,171 @@ fn a_missing_timescale_does_not_hide_the_other_errors() {
     ] {
         assert!(is_reported(&report, code, path), "{code} at {path}");
     }
+}
+
+/// The single-domain fixture, in raw text, with every run setting declared:
+/// the precision, the two limits and a power-on value on each binding that
+/// has a digital input.
+fn with_run_settings(form: &str, text: &str) -> String {
+    let (root, stop, input) = match form {
+        "TOML" => (
+            "precision = 0.5\nmax_initial_solves = 7\ncrossing_time_bound = 0.25\n",
+            "stop_time = 1000",
+            "power_on = \"1\"\n",
+        ),
+        _ => (
+            "\"precision\": 0.5, \"max_initial_solves\": 7, \"crossing_time_bound\": 0.25, ",
+            "\"stop_time\": 1000",
+            "\"power_on\": \"1\", ",
+        ),
+    };
+    let mut text = text.replacen(stop, &format!("{root}{stop}"), 1);
+    for port in ["dut.u_adc.sample", "dut.u_io.pad0"] {
+        let port = match form {
+            "TOML" => format!("digital_port = \"{port}\""),
+            _ => format!("\"digital_port\": \"{port}\""),
+        };
+        assert!(text.contains(&port));
+        text = text.replace(&port, &format!("{input}{port}"));
+    }
+    text
+}
+
+#[test]
+fn the_run_settings_parse_alike_in_both_forms() {
+    let manifests = FORMS.map(|(form, text, parse)| {
+        parse(&with_run_settings(form, text))
+            .unwrap_or_else(|report| panic!("{form}: {}", report.to_json()))
+    });
+    assert_eq!(manifests[0], manifests[1]);
+    let manifest = &manifests[0];
+    assert_eq!(manifest.precision_fs.get(), 500);
+    assert_eq!(manifest.max_initial_solves.get(), 7);
+    assert_eq!(manifest.crossing_time_bound_fs.get(), 250);
+    assert_eq!(manifest.options().precision_fs.get(), 500);
+    assert_eq!(manifest.options().max_initial_solves.get(), 7);
+    let power_on: Vec<_> = manifest.bindings.iter().map(|b| b.power_on).collect();
+    assert_eq!(power_on, [Logic::X, Logic::One, Logic::One]);
+}
+
+#[test]
+fn a_manifest_without_run_settings_keeps_the_defaults() {
+    let manifest = accepted(SINGLE_DOMAIN_TOML);
+    assert_eq!(manifest.options(), Options::default());
+    assert_eq!(manifest.crossing_time_bound_fs.get(), 1_000);
+    assert!(manifest.bindings.iter().all(|b| b.power_on == Logic::X));
+}
+
+#[test]
+fn each_bad_run_setting_has_its_own_code() {
+    // The fixture's unit is 1 ps, its stop time 1000, its filter 5 and its
+    // grace time 200.
+    let cases: [(&str, Value, Code, &str); 12] = [
+        (
+            "/stop_time",
+            json!(1000.5),
+            Code::StopTimeOffGrid,
+            "stop_time",
+        ),
+        (
+            "/profiles/rx/t_glitch",
+            json!(5.5),
+            Code::DurationOffGrid,
+            "profiles.rx.t_glitch",
+        ),
+        (
+            "/profiles/rx/t_x_grace",
+            json!(200.5),
+            Code::DurationOffGrid,
+            "profiles.rx.t_x_grace",
+        ),
+        (
+            "/profiles/pin/receiver/t_glitch",
+            json!(0.5),
+            Code::DurationOffGrid,
+            "profiles.pin.receiver.t_glitch",
+        ),
+        ("/precision", json!(0), Code::ZeroPrecision, "precision"),
+        ("/precision", json!(-1), Code::NegativeTime, "precision"),
+        (
+            "/max_initial_solves",
+            json!(0),
+            Code::ZeroSolveLimit,
+            "max_initial_solves",
+        ),
+        (
+            "/max_initial_solves",
+            json!(1.5),
+            Code::InvalidValue,
+            "max_initial_solves",
+        ),
+        (
+            "/max_initial_solves",
+            json!(4_294_967_296_u64),
+            Code::InvalidValue,
+            "max_initial_solves",
+        ),
+        (
+            "/crossing_time_bound",
+            json!(0),
+            Code::ZeroCrossingBound,
+            "crossing_time_bound",
+        ),
+        (
+            "/crossing_time_bound",
+            json!(-1),
+            Code::NegativeTime,
+            "crossing_time_bound",
+        ),
+        (
+            "/bindings/0/power_on",
+            json!("0"),
+            Code::PowerOnWithoutInput,
+            "bindings[0].power_on",
+        ),
+    ];
+    for (pointer, value, code, path) in cases {
+        let report = rejected_after(|document| {
+            // The fixture is on a 1 ps grid; an off-grid duration needs one.
+            document["precision"] = json!(1);
+            let (table, key) = pointer.rsplit_once('/').unwrap();
+            document.pointer_mut(table).unwrap()[key] = value.clone();
+        });
+        assert_eq!(codes(&report), [code], "{pointer} = {value}");
+        assert!(is_reported(&report, code, path), "{}", report.to_json());
+    }
+
+    let report = rejected_after(|document| document["bindings"][1]["power_on"] = json!("z"));
+    assert_eq!(codes(&report), [Code::InvalidValue]);
+    let report = rejected_after(|document| document["bindings"][1]["power_on"] = json!(1));
+    assert_eq!(codes(&report), [Code::InvalidType]);
+}
+
+#[test]
+fn grid_problems_are_reported_with_the_others() {
+    let report = rejected_after(|document| {
+        document["precision"] = json!(3);
+        document["max_initial_solves"] = json!(0);
+        document["bindings"][0]["supply_domain"] = json!("missing");
+    });
+    assert_eq!(
+        codes(&report),
+        [
+            Code::DurationOffGrid,
+            Code::DurationOffGrid,
+            Code::StopTimeOffGrid,
+            Code::UnknownSupplyDomain,
+            Code::ZeroSolveLimit,
+        ]
+    );
+}
+
+#[test]
+fn a_ramp_time_off_the_grid_is_accepted() {
+    let manifest = accepted_after(|document| {
+        document["precision"] = json!(5);
+        document["profiles"]["clk"]["t_rise"] = json!(7);
+        document["profiles"]["pin"]["driver"]["t_fall"] = json!(0.001);
+    });
+    assert_eq!(manifest.precision_fs.get(), 5_000);
 }

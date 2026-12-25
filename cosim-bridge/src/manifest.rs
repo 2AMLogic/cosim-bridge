@@ -6,13 +6,22 @@
 //! A manifest is one document written in TOML or JSON. Both forms describe the
 //! same value tree, so [`Manifest::from_toml`] and [`Manifest::from_json`]
 //! accept equivalent documents and return equal manifests. The document has
-//! five fields:
+//! eight fields:
 //!
 //! - `timescale`: the unit of every time in the document, written as a
 //!   Verilog-style magnitude and unit, such as `1ps` or `10ns`. The magnitude
 //!   is 1, 10 or 100 (1 when omitted) and the unit one of `fs`, `ps`, `ns`,
 //!   `us`, `ms`, `s`.
+//! - `precision`: optional digital precision, a positive time in timescale
+//!   units; 1 fs when omitted. It is finer than the unit when written as a
+//!   fraction, so `precision = 0.001` under `1ns` is 1 ps.
 //! - `stop_time`: the simulation stop time, in timescale units.
+//! - `max_initial_solves`: optional limit on the initial-state solves at
+//!   tick zero, a whole number from 1 to 4 294 967 295; 32 when omitted.
+//! - `crossing_time_bound`: optional bound on the time of a solved crossing,
+//!   a positive time in timescale units; 1 ps when omitted. It is for an
+//!   analog engine to read ([`Manifest::crossing_time_bound_fs`]); the
+//!   coordinator does not use it.
 //! - `supply_domains`: an array of `{ name, nominal_voltage, vdd_net,
 //!   vss_net }` tables.
 //! - `profiles`: a table of connect-module profiles, each with a `kind` of
@@ -25,8 +34,39 @@
 //!   `t_x_grace`. A `bidir` profile adds a `mode` of `open_drain` or
 //!   `tri_state` and nests a `driver` and a `receiver` table.
 //! - `bindings`: an array of `{ digital_port, bits, direction, profile,
-//!   analog_node` or `analog_nodes, supply_domain }` tables. `direction` is
-//!   `l2e`, `e2l` or `bidir` and must agree with the profile's kind.
+//!   analog_node` or `analog_nodes, supply_domain, power_on }` tables.
+//!   `direction` is `l2e`, `e2l` or `bidir` and must agree with the profile's
+//!   kind. `power_on` is optional, allowed only where the design reads the
+//!   port (`e2l` and `bidir`), and is one of the strings `"0"`, `"1"` or
+//!   `"x"`, which every bit of the binding takes; bits that differ need a
+//!   binding each. An absent `power_on` means `x`.
+//!
+//! # The contract's fields
+//!
+//! [Section 5.3 of the co-simulation
+//! contract](https://github.com/2AMLogic/capsaicin/blob/7cce265/docs/specs/mixed-signal-cosim.md#53-the-manifest)
+//! lists what a manifest holds. Each item lives here:
+//!
+//! | Contract field | In the document |
+//! |---|---|
+//! | timescale: the digital precision | `precision` |
+//! | timescale: the unit of times | `timescale` |
+//! | stop time | `stop_time` |
+//! | supplies: name | `supply_domains[].name` |
+//! | supplies: positive and negative node | `supply_domains[].vdd_net`, `vss_net` |
+//! | supplies: nominal span | `supply_domains[].nominal_voltage` |
+//! | ports: digital port and bit slice | `bindings[].digital_port`, `bits` |
+//! | ports: direction | `bindings[].direction` |
+//! | ports: analog node | `bindings[].analog_node` or `analog_nodes` |
+//! | ports: analog node pair | not supported yet; a binding names one node per bit |
+//! | ports: driver or receiver parameters | `bindings[].profile`, naming one of `profiles` |
+//! | ports: declared power-on value | `bindings[].power_on` |
+//! | limits: initialisation solve limit | `max_initial_solves` |
+//! | limits: crossing-time bound | `crossing_time_bound` |
+//!
+//! [`Manifest::options`] gives the coordinator its precision and solve limit,
+//! and [`Boundary::power_on_inputs`](crate::boundary::Boundary::power_on_inputs)
+//! the power-on values in the order of its input vector.
 //!
 //! # Times
 //!
@@ -42,6 +82,14 @@
 //! Every other number is rounded once, to the nearest `f64`, by one
 //! conversion for both text forms. A number whose magnitude is beyond `f64`
 //! is a syntax error.
+//!
+//! # The precision grid
+//!
+//! `stop_time` and every receiver duration (`t_glitch` and `t_x_grace`, of an
+//! `e2l` profile or the receiver of a `bidir` one) are whole multiples of the
+//! precision: [`Code::StopTimeOffGrid`] and [`Code::DurationOffGrid`]. Driver
+//! ramp times need not be (contract section 3). A precision that is itself
+//! rejected skips the grid rules.
 //!
 //! # Electrical rules
 //!
@@ -86,6 +134,8 @@
 use crate::connect::bidir::{self, Bidir, Mode};
 use crate::connect::e2l::{self, E2lReceiver, Sample, Threshold};
 use crate::connect::l2e::{self, L2eDriver, XPolicy};
+use crate::connect::Logic;
+use crate::scheduler::Options;
 use serde::ser::{SerializeStruct, Serializer};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -93,6 +143,7 @@ use serde_json::Value;
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::{NonZeroU32, NonZeroU64};
 use toml::de::{DeTable, DeValue};
 use toml::Spanned;
 
@@ -101,6 +152,13 @@ pub const DEFAULT_MAX_DIAGNOSTICS: usize = 100;
 
 /// The schema identifier every diagnostic report carries.
 pub const REPORT_SCHEMA: &str = "cosim-bridge/manifest-diagnostics/1";
+
+/// The crossing-time bound of a manifest that declares none, 1 ps (contract
+/// section 4.4).
+pub const DEFAULT_CROSSING_TIME_BOUND_FS: NonZeroU64 = match NonZeroU64::new(1_000) {
+    Some(bound) => bound,
+    None => unreachable!(),
+};
 
 /// The least `r_off` the driver accepts; mirrors `L2eDriver::new`.
 const R_OFF_MIN: f64 = 1.0e9;
@@ -127,7 +185,9 @@ const BINDING_FIELDS: &[&str] = &[
     "analog_node",
     "analog_nodes",
     "supply_domain",
+    "power_on",
 ];
+const POWER_ON: [(&str, Logic); 3] = [("0", Logic::Zero), ("1", Logic::One), ("x", Logic::X)];
 const DIRECTIONS: [(&str, Direction); 3] = [
     ("l2e", Direction::L2e),
     ("e2l", Direction::E2l),
@@ -194,6 +254,19 @@ pub enum Code {
     DuplicateL2eDriver,
     /// A binding's bit-slice width differs from its analog node count.
     WidthMismatch,
+    /// The precision is zero.
+    ZeroPrecision,
+    /// The initialisation solve limit is zero.
+    ZeroSolveLimit,
+    /// The crossing-time bound is zero; a negative one is
+    /// [`Self::NegativeTime`].
+    ZeroCrossingBound,
+    /// The stop time is not a whole multiple of the precision.
+    StopTimeOffGrid,
+    /// A receiver duration is not a whole multiple of the precision.
+    DurationOffGrid,
+    /// A binding with no digital input declares a power-on value.
+    PowerOnWithoutInput,
     /// A binding names a digital port the engine does not expose.
     UnknownPort,
     /// A binding's direction does not fit the port it names.
@@ -232,6 +305,12 @@ impl Code {
             Self::DuplicateName => "duplicate_name",
             Self::DuplicateL2eDriver => "duplicate_l2e_driver",
             Self::WidthMismatch => "width_mismatch",
+            Self::ZeroPrecision => "zero_precision",
+            Self::ZeroSolveLimit => "zero_solve_limit",
+            Self::ZeroCrossingBound => "zero_crossing_bound",
+            Self::StopTimeOffGrid => "stop_time_off_grid",
+            Self::DurationOffGrid => "duration_off_grid",
+            Self::PowerOnWithoutInput => "power_on_without_input",
             Self::UnknownPort => "unknown_port",
             Self::PortDirection => "port_direction",
             Self::BitOutOfRange => "bit_out_of_range",
@@ -347,8 +426,15 @@ impl Serialize for Report {
 pub struct Manifest {
     /// Femtoseconds in one timescale unit of the source document.
     pub timescale_fs: u64,
+    /// The digital precision in femtoseconds.
+    pub precision_fs: NonZeroU64,
     /// The simulation stop time in femtoseconds.
     pub stop_time_fs: u64,
+    /// The limit on initial-state solves at tick zero.
+    pub max_initial_solves: NonZeroU32,
+    /// The bound on the time of a solved crossing in femtoseconds, for an
+    /// analog engine; the coordinator does not use it.
+    pub crossing_time_bound_fs: NonZeroU64,
     /// The declared supply domains, in document order.
     pub supply_domains: Vec<SupplyDomain>,
     /// The connect-module profiles, by name.
@@ -527,6 +613,10 @@ pub struct Binding {
     pub analog_nodes: Vec<String>,
     /// The name of the supply domain.
     pub supply_domain: String,
+    /// The level every digital input bit of the binding holds while the
+    /// design first settles tick zero; [`Logic::X`] when none is declared,
+    /// and always for an `l2e` binding.
+    pub power_on: Logic,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -854,6 +944,9 @@ fn json_node(raw: &RawValue) -> Result<Node, Unreadable> {
 
 struct Builder {
     unit: Option<Unit>,
+    /// The precision the grid rules check against; `None` when the document's
+    /// is rejected.
+    precision_fs: Option<NonZeroU64>,
     diags: Vec<Diagnostic>,
 }
 
@@ -912,6 +1005,7 @@ impl Builder {
     fn new() -> Self {
         Self {
             unit: None,
+            precision_fs: None,
             diags: Vec::new(),
         }
     }
@@ -1120,6 +1214,57 @@ impl Builder {
             .and_then(|value| self.time(value, &child(path, key)))
     }
 
+    /// A time that must be above zero; zero is reported as `zero`.
+    fn positive_time(&mut self, value: &Node, path: &str, zero: Code) -> Option<NonZeroU64> {
+        let time_fs = NonZeroU64::new(self.time(value, path)?);
+        if time_fs.is_none() {
+            self.push(zero, path, "must be above zero");
+        }
+        time_fs
+    }
+
+    /// Report a time that is not a whole multiple of the precision.
+    fn on_grid(&mut self, time_fs: Option<u64>, path: &str, code: Code) {
+        if let (Some(time_fs), Some(precision_fs)) = (time_fs, self.precision_fs) {
+            if !time_fs.is_multiple_of(precision_fs.get()) {
+                self.push(
+                    code,
+                    path,
+                    format!(
+                        "{time_fs} fs is not a whole multiple of the precision, {precision_fs} fs"
+                    ),
+                );
+            }
+        }
+    }
+
+    fn solve_limit(&mut self, value: &Node, path: &str) -> Option<NonZeroU32> {
+        let Node::Number(Literal { text, .. }) = value else {
+            self.unexpected(value, path, "a whole number");
+            return None;
+        };
+        let one = Unit {
+            magnitude: 1,
+            exponent: 0,
+        };
+        let limit = scale_decimal(text, one)
+            .filter(|_| !is_negative(text))
+            .and_then(|limit| u32::try_from(limit).ok());
+        let Some(limit) = limit else {
+            self.push(
+                Code::InvalidValue,
+                path,
+                format!("`{text}` is not a whole number from 1 to {}", u32::MAX),
+            );
+            return None;
+        };
+        let limit = NonZeroU32::new(limit);
+        if limit.is_none() {
+            self.push(Code::ZeroSolveLimit, path, "must be above zero");
+        }
+        limit
+    }
+
     fn timescale(&mut self, value: &Node, path: &str) -> Option<Unit> {
         let text = self.string(value, path)?;
         match parse_timescale(&text) {
@@ -1312,6 +1457,12 @@ impl Builder {
             Some(value) => self.time(value, &child(path, "t_x_grace")).map(Some),
         };
         self.check_receiver(v_il, v_ih, path);
+        for (key, time_fs) in [
+            ("t_glitch", t_glitch_fs),
+            ("t_x_grace", t_x_grace_fs.flatten()),
+        ] {
+            self.on_grid(time_fs, &child(path, key), Code::DurationOffGrid);
+        }
         let thresholds = v_il.zip(v_ih);
         let profile = match (thresholds, t_glitch_fs, t_x_grace_fs) {
             (Some((v_il, v_ih)), Some(t_glitch_fs), Some(t_x_grace_fs)) => Some(E2lProfile {
@@ -1557,6 +1708,20 @@ impl Builder {
                     (None, false, path.to_string())
                 }
             };
+        let power_on_path = child(path, "power_on");
+        let power_on = match table.get("power_on") {
+            None => Some(Logic::X),
+            Some(value) => {
+                if direction == Some(Direction::L2e) {
+                    self.push(
+                        Code::PowerOnWithoutInput,
+                        &power_on_path,
+                        "an `l2e` binding has no digital input to hold a power-on value",
+                    );
+                }
+                self.enumerated(value, &power_on_path, "power-on value", &POWER_ON)
+            }
+        };
         self.unknown_fields(table, path, BINDING_FIELDS);
 
         // The width rule needs how many nodes are bound, malformed ones
@@ -1657,6 +1822,7 @@ impl Builder {
             profile,
             supply_domain,
             analog_nodes,
+            power_on,
         ) {
             (
                 Some(digital_port),
@@ -1664,6 +1830,7 @@ impl Builder {
                 Some(profile),
                 Some(supply_domain),
                 Some(analog_nodes),
+                Some(power_on),
             ) => Some(Binding {
                 digital_port: digital_port.clone(),
                 bits,
@@ -1671,6 +1838,7 @@ impl Builder {
                 profile,
                 analog_nodes,
                 supply_domain,
+                power_on,
             }),
             _ => None,
         };
@@ -1744,7 +1912,23 @@ impl Builder {
             .required(root, "", "timescale")
             .and_then(|value| self.timescale(value, "timescale"));
         self.unit = unit;
+        // The grid rules of the stop time and the profiles need the precision.
+        self.precision_fs = match root.get("precision") {
+            None => Some(Options::default().precision_fs),
+            Some(value) => self.positive_time(value, "precision", Code::ZeroPrecision),
+        };
         let stop_time_fs = self.req_time(root, "", "stop_time");
+        self.on_grid(stop_time_fs, "stop_time", Code::StopTimeOffGrid);
+        let max_initial_solves = match root.get("max_initial_solves") {
+            None => Some(Options::default().max_initial_solves),
+            Some(value) => self.solve_limit(value, "max_initial_solves"),
+        };
+        let crossing_time_bound_fs = match root.get("crossing_time_bound") {
+            None => Some(DEFAULT_CROSSING_TIME_BOUND_FS),
+            Some(value) => {
+                self.positive_time(value, "crossing_time_bound", Code::ZeroCrossingBound)
+            }
+        };
         let (declared_domains, supply_domains) = root
             .get("supply_domains")
             .map(|value| self.supply_domains(value, "supply_domains"))
@@ -1762,7 +1946,10 @@ impl Builder {
             "",
             &[
                 "timescale",
+                "precision",
                 "stop_time",
+                "max_initial_solves",
+                "crossing_time_bound",
                 "supply_domains",
                 "profiles",
                 "bindings",
@@ -1770,7 +1957,10 @@ impl Builder {
         );
         Some(Manifest {
             timescale_fs: unit?.femtoseconds(),
+            precision_fs: self.precision_fs?,
             stop_time_fs: stop_time_fs?,
+            max_initial_solves: max_initial_solves?,
+            crossing_time_bound_fs: crossing_time_bound_fs?,
             supply_domains,
             profiles,
             bindings,
@@ -1787,6 +1977,17 @@ impl Manifest {
     /// Parse and validate a JSON manifest.
     pub fn from_json(text: &str, limits: Limits) -> Result<Self, Report> {
         parse(text, Format::Json, limits)
+    }
+
+    /// The coordinator options the manifest declares. The power-on values are
+    /// not among them: their order is the binder's, so
+    /// [`Boundary::power_on_inputs`](crate::boundary::Boundary::power_on_inputs)
+    /// gives them.
+    pub fn options(&self) -> Options {
+        Options {
+            precision_fs: self.precision_fs,
+            max_initial_solves: self.max_initial_solves,
+        }
     }
 }
 
@@ -1806,7 +2007,7 @@ fn parse(text: &str, format: Format, limits: Limits) -> Result<Manifest, Report>
 mod tests {
     use super::*;
 
-    const ALL_CODES: [Code; 23] = [
+    const ALL_CODES: [Code; 29] = [
         Code::SyntaxError,
         Code::InvalidType,
         Code::MissingField,
@@ -1822,6 +2023,12 @@ mod tests {
         Code::DuplicateName,
         Code::DuplicateL2eDriver,
         Code::WidthMismatch,
+        Code::ZeroPrecision,
+        Code::ZeroSolveLimit,
+        Code::ZeroCrossingBound,
+        Code::StopTimeOffGrid,
+        Code::DurationOffGrid,
+        Code::PowerOnWithoutInput,
         Code::UnknownPort,
         Code::PortDirection,
         Code::BitOutOfRange,

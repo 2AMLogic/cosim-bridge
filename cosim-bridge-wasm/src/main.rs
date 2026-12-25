@@ -15,15 +15,11 @@
 
 mod plant;
 
-use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::process::ExitCode;
 
-use cosim_bridge::connect::bidir::Mode;
-use cosim_bridge::connect::e2l::{E2lReceiver, Sample, Threshold};
-use cosim_bridge::connect::l2e::XPolicy;
 use cosim_bridge::connect::Logic;
-use cosim_bridge::manifest::{Limits, Manifest, Profile, Report, REPORT_SCHEMA};
+use cosim_bridge::manifest::{Limits, Manifest, Report, REPORT_SCHEMA};
 use cosim_bridge::scheduler::{Coordinator, Options};
 use cosim_bridge::trace::{
     sha256, DigitalTrace, RawEncoding, RecordingAnalog, RecordingDigital, Summary, Timescale,
@@ -112,7 +108,6 @@ pub struct SimulationPayload {
     pub stop_time_fs: u64,
     pub speculative: bool,
     pub supply_domains: Vec<DomainSummary>,
-    pub bindings: Vec<BindingSummary>,
     pub coordinator: CoordinatorStats,
     pub trace_summary: TraceSummaryStats,
     pub digital_lanes: Vec<DigitalLane>,
@@ -126,25 +121,6 @@ pub struct DomainSummary {
     pub nominal_voltage: f64,
     pub vdd_net: String,
     pub vss_net: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct BindingSummary {
-    pub digital_port: String,
-    pub bits: Option<String>,
-    pub direction: &'static str,
-    pub profile: String,
-    pub analog_nodes: Vec<String>,
-    pub supply_domain: String,
-    pub v_dd: f64,
-    pub mode: Option<&'static str>,
-    pub x_policy: Option<&'static str>,
-    pub v_il_resolved: Option<f64>,
-    pub v_ih_resolved: Option<f64>,
-    pub t_rise_fs: Option<u64>,
-    pub t_fall_fs: Option<u64>,
-    pub t_glitch_fs: Option<u64>,
-    pub t_x_grace_fs: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -195,126 +171,6 @@ pub struct BundleArtifacts {
 
 fn hex_sha256(bytes: &[u8]) -> String {
     sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn x_policy_str(p: XPolicy) -> &'static str {
-    match p {
-        XPolicy::MidRail => "mid_rail",
-        XPolicy::HoldPrevious => "hold_previous",
-        XPolicy::Fault => "fault",
-    }
-}
-
-fn mode_str(m: Mode) -> &'static str {
-    match m {
-        Mode::OpenDrain => "open_drain",
-        Mode::TriState => "tri_state",
-    }
-}
-
-fn resolve_thresholds(v_il: Threshold, v_ih: Threshold, v_dd: f64) -> Option<(f64, f64)> {
-    let rx = E2lReceiver::new(cosim_bridge::connect::e2l::Parameters {
-        v_il,
-        v_ih,
-        t_glitch: 0,
-        t_x_grace: None,
-    })
-    .ok()?;
-    rx.thresholds(Sample {
-        v_in: 0.0,
-        v_dd,
-        v_ss: 0.0,
-    })
-    .ok()
-}
-
-fn summarize_bindings(manifest: &Manifest) -> Vec<BindingSummary> {
-    let domain_v: BTreeMap<&str, f64> = manifest
-        .supply_domains
-        .iter()
-        .map(|d| (d.name.as_str(), d.nominal_voltage))
-        .collect();
-
-    manifest
-        .bindings
-        .iter()
-        .map(|b| {
-            let v_dd = domain_v
-                .get(b.supply_domain.as_str())
-                .copied()
-                .unwrap_or(0.0);
-            let bits = b.bits.map(|s| format!("{}:{}", s.msb, s.lsb));
-            let prof = manifest.profiles.get(&b.profile);
-            let (
-                mode,
-                x_policy,
-                v_il_resolved,
-                v_ih_resolved,
-                t_rise_fs,
-                t_fall_fs,
-                t_glitch_fs,
-                t_x_grace_fs,
-            ) = match prof {
-                Some(Profile::L2e(p)) => (
-                    None,
-                    Some(x_policy_str(p.x_policy)),
-                    None,
-                    None,
-                    Some(p.t_rise_fs),
-                    Some(p.t_fall_fs),
-                    None,
-                    None,
-                ),
-                Some(Profile::E2l(p)) => {
-                    let (vil, vih) = resolve_thresholds(p.v_il, p.v_ih, v_dd)
-                        .map_or((None, None), |(l, h)| (Some(l), Some(h)));
-                    (
-                        None,
-                        None,
-                        vil,
-                        vih,
-                        None,
-                        None,
-                        Some(p.t_glitch_fs),
-                        p.t_x_grace_fs,
-                    )
-                }
-                Some(Profile::Bidir(p)) => {
-                    let (vil, vih) = resolve_thresholds(p.receiver.v_il, p.receiver.v_ih, v_dd)
-                        .map_or((None, None), |(l, h)| (Some(l), Some(h)));
-                    (
-                        Some(mode_str(p.mode)),
-                        Some(x_policy_str(p.driver.x_policy)),
-                        vil,
-                        vih,
-                        Some(p.driver.t_rise_fs),
-                        Some(p.driver.t_fall_fs),
-                        Some(p.receiver.t_glitch_fs),
-                        p.receiver.t_x_grace_fs,
-                    )
-                }
-                None => (None, None, None, None, None, None, None, None),
-            };
-
-            BindingSummary {
-                digital_port: b.digital_port.clone(),
-                bits,
-                direction: b.direction.as_str(),
-                profile: b.profile.clone(),
-                analog_nodes: b.analog_nodes.clone(),
-                supply_domain: b.supply_domain.clone(),
-                v_dd,
-                mode,
-                x_policy,
-                v_il_resolved,
-                v_ih_resolved,
-                t_rise_fs,
-                t_fall_fs,
-                t_glitch_fs,
-                t_x_grace_fs,
-            }
-        })
-        .collect()
 }
 
 fn build_digital_lanes(
@@ -507,7 +363,6 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
             vss_net: d.vss_net.clone(),
         })
         .collect();
-    let bindings = summarize_bindings(&manifest);
 
     Ok(SimResponse {
         status: "ok",
@@ -520,7 +375,6 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
             stop_time_fs: manifest.stop_time_fs,
             speculative: req.speculative,
             supply_domains,
-            bindings,
             coordinator: CoordinatorStats {
                 final_fs: run_summary.final_fs,
                 commits: run_summary.commits,

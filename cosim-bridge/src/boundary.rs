@@ -143,7 +143,9 @@ pub struct Supply {
     pub v_ss: f64,
 }
 
-/// One index of the output vector or of the input vector.
+/// One index of the output vector or of the input vector. The boundary
+/// routes the index by it, so a run samples and stamps by what
+/// [`Boundary::outputs`] and [`Boundary::inputs`] give.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signal {
     /// The digital port the index carries a bit of.
@@ -308,17 +310,25 @@ impl std::error::Error for Error {}
 #[derive(Debug)]
 pub struct Boundary {
     modules: Vec<Module>,
-    /// For each output-vector index: its module, node and domain.
-    outputs: Vec<Bit>,
-    /// For each input-vector index: its module, node and domain.
-    inputs: Vec<Bit>,
+    /// For each output-vector index: the module that drives it, in the
+    /// order of [`Self::outputs`], whose entry gives its node.
+    output_modules: Vec<usize>,
+    /// For each input-vector index: the module that receives it, in the
+    /// order of [`Self::inputs`], whose entry gives its node, reference and
+    /// domain. A `bidir` bit is in both vectors and names the same module
+    /// from each.
+    input_modules: Vec<usize>,
     /// `(v_il, v_ih)` of each input, as its profile gives them.
     thresholds: Vec<(Threshold, Threshold)>,
     /// The grace window of each input, as its profile gives it.
     grace: Vec<Option<u64>>,
     /// The declared power-on value of each input.
     power_on: Vec<Logic>,
+    /// For each output-vector index: its [`Signal`], as [`Self::outputs`]
+    /// gives it.
     output_signals: Vec<Signal>,
+    /// For each input-vector index: its [`Signal`], as [`Self::inputs`] gives
+    /// it.
     input_signals: Vec<Signal>,
     node_count: usize,
     domain_count: usize,
@@ -329,14 +339,6 @@ enum Module {
     L2e(L2eDriver),
     E2l(E2lReceiver),
     Bidir(Bidir),
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Bit {
-    module: usize,
-    node: usize,
-    reference: Option<usize>,
-    domain: usize,
 }
 
 /// `path.key`, as a diagnostic path spells a field.
@@ -407,8 +409,8 @@ impl Boundary {
     ) -> Result<Self, Report> {
         let mut boundary = Self {
             modules: Vec::new(),
-            outputs: Vec::new(),
-            inputs: Vec::new(),
+            output_modules: Vec::new(),
+            input_modules: Vec::new(),
             thresholds: Vec::new(),
             grace: Vec::new(),
             power_on: Vec::new(),
@@ -478,8 +480,8 @@ impl Boundary {
     pub fn initialize_outputs(&mut self, outputs: &[Logic]) -> Result<Stamps, Error> {
         self.check_width(outputs.len())?;
         let mut first = None;
-        for (bit, &logic) in self.outputs.iter().zip(outputs) {
-            let taken = match &mut self.modules[bit.module] {
+        for (&module, &logic) in self.output_modules.iter().zip(outputs) {
+            let taken = match &mut self.modules[module] {
                 Module::L2e(driver) => driver.initialize(logic).map_err(Error::Driver),
                 Module::Bidir(pin) => pin.initialize_driver(logic).map_err(Error::from),
                 Module::E2l(_) => unreachable!("an output is never a receiver"),
@@ -502,11 +504,11 @@ impl Boundary {
         self.check_width(outputs.len())?;
         let mut breakpoints = BTreeSet::new();
         let mut first = None;
-        for (bit, &logic) in self.outputs.iter().zip(outputs) {
+        for (&module, &logic) in self.output_modules.iter().zip(outputs) {
             let mut request = |tick_fs| {
                 breakpoints.insert(tick_fs);
             };
-            let driven = match &mut self.modules[bit.module] {
+            let driven = match &mut self.modules[module] {
                 Module::L2e(driver) => driver
                     .drive(at_fs, logic, &mut request)
                     .map_err(Error::Driver),
@@ -545,8 +547,10 @@ impl Boundary {
         at_fs: u64,
         mut each: impl FnMut(Stamp),
     ) -> Result<(), Error> {
-        for bit in self.outputs.iter().filter(|bit| bit.node == node) {
-            each(self.stamp_of(bit, at_fs)?);
+        for (&module, signal) in self.output_modules.iter().zip(&self.output_signals) {
+            if signal.node == node {
+                each(self.stamp_of(module, at_fs)?);
+            }
         }
         Ok(())
     }
@@ -566,8 +570,8 @@ impl Boundary {
     ) -> Result<Vec<Logic>, Error> {
         let samples = self.samples(nodes, supplies)?;
         let mut first = None;
-        for (bit, &sample) in self.inputs.iter().zip(&samples) {
-            let taken = match &mut self.modules[bit.module] {
+        for (&module, &sample) in self.input_modules.iter().zip(&samples) {
+            let taken = match &mut self.modules[module] {
                 Module::E2l(receiver) => receiver.initialize(sample).map_err(Error::Receiver),
                 Module::Bidir(pin) => pin.initialize_receiver(sample).map_err(Error::from),
                 Module::L2e(_) => unreachable!("an input is never a driver"),
@@ -596,8 +600,8 @@ impl Boundary {
     ) -> Result<Vec<Logic>, Error> {
         let samples = self.samples(nodes, supplies)?;
         let mut first = None;
-        for (bit, &sample) in self.inputs.iter().zip(&samples) {
-            let taken = match &mut self.modules[bit.module] {
+        for (&module, &sample) in self.input_modules.iter().zip(&samples) {
+            let taken = match &mut self.modules[module] {
                 Module::E2l(receiver) => receiver
                     .sample(at_fs, sample, |_, _| {})
                     .map_err(Error::Receiver),
@@ -619,8 +623,8 @@ impl Boundary {
     /// and [`Bidir::advance_to`] do.
     pub fn advance_to(&mut self, at_fs: u64) -> Result<(), Error> {
         let mut first = None;
-        for bit in &self.inputs {
-            let advanced = match &mut self.modules[bit.module] {
+        for &module in &self.input_modules {
+            let advanced = match &mut self.modules[module] {
                 Module::E2l(receiver) => receiver
                     .advance_to(at_fs, |_, _| {})
                     .map_err(Error::Receiver),
@@ -639,9 +643,9 @@ impl Boundary {
 
     /// The input vector: the logic each receiver holds now.
     pub fn levels(&self) -> Vec<Logic> {
-        self.inputs
+        self.input_modules
             .iter()
-            .map(|bit| match &self.modules[bit.module] {
+            .map(|&module| match &self.modules[module] {
                 Module::E2l(receiver) => receiver.output(),
                 Module::Bidir(pin) => pin.output(),
                 Module::L2e(_) => unreachable!("an input is never a driver"),
@@ -652,9 +656,9 @@ impl Boundary {
     /// The earliest tick at which a receiver's timer changes a level, or
     /// `None` when none is armed.
     pub fn next_wakeup_fs(&self) -> Option<u64> {
-        self.inputs
+        self.input_modules
             .iter()
-            .filter_map(|bit| match &self.modules[bit.module] {
+            .filter_map(|&module| match &self.modules[module] {
                 Module::E2l(receiver) => receiver.next_wakeup_fs(),
                 Module::Bidir(pin) => pin.next_wakeup_fs(),
                 Module::L2e(_) => unreachable!("an input is never a driver"),
@@ -669,10 +673,10 @@ impl Boundary {
     /// this in place of [`Self::levels`] and [`Self::next_wakeup_fs`], which
     /// give the whole vector.
     pub fn input(&self, input: usize) -> Result<Input, Error> {
-        let Some(bit) = self.inputs.get(input) else {
+        let Some(&module) = self.input_modules.get(input) else {
             return Err(Error::UnknownInput(input));
         };
-        let (level, next_wakeup_fs) = match &self.modules[bit.module] {
+        let (level, next_wakeup_fs) = match &self.modules[module] {
             Module::E2l(receiver) => (receiver.output(), receiver.next_wakeup_fs()),
             Module::Bidir(pin) => (pin.output(), pin.next_wakeup_fs()),
             Module::L2e(_) => unreachable!("an input is never a driver"),
@@ -697,7 +701,7 @@ impl Boundary {
     }
 
     fn check_width(&self, found: usize) -> Result<(), Error> {
-        let expected = self.outputs.len();
+        let expected = self.output_modules.len();
         if found != expected {
             return Err(Error::Width {
                 what: "outputs",
@@ -723,27 +727,28 @@ impl Boundary {
             }
         }
         Ok(self
-            .inputs
+            .input_signals
             .iter()
-            .map(|bit| Sample {
-                v_in: nodes[bit.node] - bit.reference.map_or(0.0, |reference| nodes[reference]),
-                v_dd: supplies[bit.domain].v_dd,
-                v_ss: supplies[bit.domain].v_ss,
+            .map(|signal| Sample {
+                v_in: nodes[signal.node]
+                    - signal.reference.map_or(0.0, |reference| nodes[reference]),
+                v_dd: supplies[signal.supply_domain].v_dd,
+                v_ss: supplies[signal.supply_domain].v_ss,
             })
             .collect())
     }
 
     fn stamps(&self, at_fs: u64) -> Result<Stamps, Error> {
         let mut nodes = vec![Vec::new(); self.node_count];
-        for bit in &self.outputs {
-            nodes[bit.node].push(self.stamp_of(bit, at_fs)?);
+        for (&module, signal) in self.output_modules.iter().zip(&self.output_signals) {
+            nodes[signal.node].push(self.stamp_of(module, at_fs)?);
         }
         Ok(Stamps { nodes })
     }
 
-    /// The stamp of the driver behind output-vector index `bit` at `at_fs`.
-    fn stamp_of(&self, bit: &Bit, at_fs: u64) -> Result<Stamp, Error> {
-        match &self.modules[bit.module] {
+    /// The stamp of the driver in `modules[module]` at `at_fs`.
+    fn stamp_of(&self, module: usize, at_fs: u64) -> Result<Stamp, Error> {
+        match &self.modules[module] {
             Module::L2e(driver) => driver.stamp_at(at_fs).map_err(Error::Driver),
             Module::Bidir(pin) => pin.stamp_at(at_fs).map_err(Error::from),
             Module::E2l(_) => unreachable!("an output is never a receiver"),
@@ -923,12 +928,7 @@ impl<'a> Binder<'a> {
                 continue;
             };
             if let Some(name) = output {
-                boundary.outputs.push(Bit {
-                    module,
-                    node,
-                    reference: None,
-                    domain,
-                });
+                boundary.output_modules.push(module);
                 boundary.output_signals.push(Signal {
                     port: binding.digital_port.clone(),
                     bit,
@@ -939,12 +939,7 @@ impl<'a> Binder<'a> {
                 });
             }
             if let (Some(name), Some((thresholds, grace))) = (input, receiver) {
-                boundary.inputs.push(Bit {
-                    module,
-                    node,
-                    reference,
-                    domain,
-                });
+                boundary.input_modules.push(module);
                 boundary.input_signals.push(Signal {
                     port: binding.digital_port.clone(),
                     bit,

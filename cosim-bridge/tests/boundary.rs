@@ -1962,3 +1962,277 @@ supply_domain = "core"
     );
     assert_eq!(seen, 0);
 }
+
+#[test]
+fn a_wide_mixed_binding_stamps_each_node_by_its_signals_in_vector_order() {
+    let manifest = accepted(
+        r#"
+timescale = "1ps"
+stop_time = 100
+
+[[supply_domains]]
+name = "core"
+nominal_voltage = 1.2
+vdd_net = "VDD"
+vss_net = "VSS"
+
+[[supply_domains]]
+name = "io"
+nominal_voltage = 3.3
+vdd_net = "VDDIO"
+vss_net = "VSSIO"
+
+[profiles.dac]
+kind = "l2e"
+v_low = 0.0
+v_high = 1.2
+r_out_low = 100.0
+r_out_high = 100.0
+r_off = 1.0e9
+c_load = 1.0e-12
+t_rise = 10
+t_fall = 10
+
+[profiles.pull]
+kind = "l2e"
+v_low = 0.0
+v_high = 3.3
+r_out_low = 1000.0
+r_out_high = 2000.0
+r_off = 1.0e9
+c_load = 1.0e-12
+t_rise = 0
+t_fall = 0
+
+[profiles.sda]
+kind = "bidir"
+mode = "open_drain"
+
+[profiles.sda.driver]
+v_low = 0.0
+v_high = 3.3
+r_out_low = 4000.0
+r_out_high = 4000.0
+r_off = 1.0e10
+c_load = 2.0e-12
+t_rise = 0
+t_fall = 0
+
+[profiles.sda.receiver]
+v_il = 0.3
+v_ih = 0.7
+t_glitch = 0
+
+[profiles.scl]
+kind = "bidir"
+mode = "open_drain"
+
+[profiles.scl.driver]
+v_low = 0.0
+v_high = 3.3
+r_out_low = 8000.0
+r_out_high = 8000.0
+r_off = 1.0e11
+c_load = 3.0e-12
+t_rise = 0
+t_fall = 0
+
+[profiles.scl.receiver]
+v_il = 0.3
+v_ih = 0.7
+t_glitch = 0
+
+[profiles.cmp]
+kind = "e2l"
+v_il = 0.3
+v_ih = { supply_relative = 0.5 }
+t_glitch = 0
+
+[[bindings]]
+digital_port = "dut.dac"
+bits = "15:0"
+direction = "l2e"
+profile = "dac"
+analog_nodes = ["dac[15]", "dac[14]", "dac[13]", "dac[12]", "dac[11]", "dac[10]", "dac[9]", "dac[8]", "dac[7]", "dac[6]", "dac[5]", "dac[4]", "dac[3]", "dac[2]", "dac[1]", "dac[0]"]
+supply_domain = "core"
+
+[[bindings]]
+digital_port = "dut.sda"
+direction = "bidir"
+profile = "sda"
+analog_node = "bus"
+supply_domain = "io"
+
+[[bindings]]
+digital_port = "dut.comp"
+direction = "e2l"
+profile = "cmp"
+analog_node = "comp"
+reference_node = "vref"
+supply_domain = "io"
+
+[[bindings]]
+digital_port = "dut.pull"
+direction = "l2e"
+profile = "pull"
+analog_node = "bus"
+supply_domain = "io"
+
+[[bindings]]
+digital_port = "dut.scl"
+direction = "bidir"
+profile = "scl"
+analog_node = "bus"
+supply_domain = "io"
+"#,
+    );
+    const BUS: usize = 16;
+    const COMP: usize = 17;
+    const VREF: usize = 18;
+    const SPARE: usize = 19;
+    const IO: usize = 1;
+    let bus: Vec<String> = (0..16).rev().map(|bit| format!("dac[{bit}]")).collect();
+    let nodes: Vec<&str> = bus
+        .iter()
+        .map(String::as_str)
+        .chain(["bus", "comp", "vref", "spare"])
+        .collect();
+    let ports = [
+        port("dut.dac", PortDirection::Output, 16),
+        port("dut.sda", PortDirection::Inout, 1),
+        port("dut.comp", PortDirection::Input, 1),
+        port("dut.pull", PortDirection::Output, 1),
+        port("dut.scl", PortDirection::Inout, 1),
+    ];
+    let mut boundary = bound(&manifest, &ports, &nodes).unwrap();
+    // The table lists the bus first, bit 15 at its own node, then the three
+    // drivers of the shared line in document order; the input vector holds
+    // the two pins of that line and the comparator, at its reference.
+    let names: Vec<String> = (0..16)
+        .rev()
+        .map(|bit| format!("dut.dac[{bit}]"))
+        .chain(["dut.sda.drv", "dut.pull", "dut.scl.drv"].map(String::from))
+        .collect();
+    assert_eq!(
+        boundary.output_names(),
+        names.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        boundary
+            .outputs()
+            .iter()
+            .map(|signal| signal.node)
+            .collect::<Vec<_>>(),
+        (0..16).chain([BUS; 3]).collect::<Vec<_>>()
+    );
+    let inputs: Vec<(usize, Option<usize>, usize)> = boundary
+        .inputs()
+        .iter()
+        .map(|signal| (signal.node, signal.reference, signal.supply_domain))
+        .collect();
+    assert_eq!(
+        inputs,
+        [(BUS, None, IO), (COMP, Some(VREF), IO), (BUS, None, IO)]
+    );
+
+    // Bits 15, 13, ... of the bus are high, so every other node of the bus
+    // rises to 1.2 V; one pin pulls the shared line low, the driver pulls it
+    // high and the other pin releases it.
+    let outputs: Vec<Logic> = (0..16)
+        .map(|k| level(u8::from(k % 2 == 0)))
+        .chain([Logic::Zero, Logic::One, Logic::Z])
+        .collect();
+    let driven = boundary.apply_outputs(1_000, &outputs).unwrap();
+    assert_eq!(driven.breakpoints, [1_000, 11_000]);
+    let on = |node: usize, at_fs: u64| {
+        let mut stamps = Vec::new();
+        boundary
+            .stamps_on(node, at_fs, |stamp| stamps.push(stamp))
+            .unwrap();
+        stamps
+    };
+    // Through the ramps and after them, every node gives what `stamps_at`
+    // lists under it, and nothing of the others.
+    for at_fs in [1_000, 6_000, 11_000, 1_000_000] {
+        let all = boundary.stamps_at(at_fs).unwrap();
+        for node in 0..nodes.len() + 1 {
+            assert_eq!(on(node, at_fs), all.on(node), "node {node} at {at_fs}");
+        }
+    }
+    // Each node of the bus carries its own bit alone, by its table entry.
+    for k in 0..16 {
+        assert_eq!(
+            on(k, 1_000_000),
+            [l2e::Stamp {
+                voltage: if k % 2 == 0 { 1.2 } else { 0.0 },
+                conductance: 1.0 / 100.0,
+                c_load: 1.0e-12,
+            }],
+            "dac[{}]",
+            15 - k
+        );
+    }
+    // The shared line carries its three drivers in output-vector order: the
+    // pin through 4 kOhm, the driver high through 2 kOhm and the released
+    // pin through its off resistance. The nodes no driver reaches carry
+    // none, the spare and the two the comparator watches.
+    assert_eq!(
+        on(BUS, 1_000_000),
+        [
+            l2e::Stamp {
+                voltage: 0.0,
+                conductance: 1.0 / 4000.0,
+                c_load: 2.0e-12,
+            },
+            l2e::Stamp {
+                voltage: 3.3,
+                conductance: 1.0 / 2000.0,
+                c_load: 1.0e-12,
+            },
+            l2e::Stamp {
+                voltage: 0.0,
+                conductance: 1.0 / 1.0e11,
+                c_load: 3.0e-12,
+            },
+        ]
+    );
+    for node in [COMP, VREF, SPARE, nodes.len()] {
+        assert!(on(node, 1_000_000).is_empty(), "node {node}");
+    }
+
+    // The receivers sample from the same table: the pins on the line they
+    // share, and the comparator on `comp` less `vref`, so moving both by
+    // the same amount changes nothing. Its high threshold is half the io
+    // domain's solved 3.0 V, 1.5 V, and a 1.0 V difference stays inside the
+    // band; at the core domain's 1.2 V it would read high.
+    let supplies = [
+        Supply {
+            v_dd: 1.2,
+            v_ss: 0.0,
+        },
+        Supply {
+            v_dd: 3.0,
+            v_ss: 0.0,
+        },
+    ];
+    let mut voltages = vec![0.0; nodes.len()];
+    voltages[BUS] = 2.0;
+    voltages[COMP] = 1.6;
+    voltages[VREF] = 0.6;
+    assert_eq!(
+        boundary.sample(1_000_000, &voltages, &supplies).unwrap(),
+        [Logic::One, Logic::X, Logic::One]
+    );
+    voltages[COMP] = 2.0;
+    voltages[VREF] = 1.0;
+    assert_eq!(
+        boundary.sample(2_000_000, &voltages, &supplies).unwrap(),
+        [Logic::One, Logic::X, Logic::One]
+    );
+    voltages[COMP] = 2.15;
+    voltages[VREF] = 0.6;
+    assert_eq!(
+        boundary.sample(3_000_000, &voltages, &supplies).unwrap(),
+        [Logic::One, Logic::One, Logic::One]
+    );
+}

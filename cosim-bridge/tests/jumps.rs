@@ -15,7 +15,8 @@
 use cosim_bridge::connect::e2l::{E2lReceiver, Parameters, Sample, Threshold};
 use cosim_bridge::connect::Logic;
 use cosim_bridge::scheduler::{
-    AnalogEngine, AnalogStep, Coordinator, Crossing, DigitalEngine, Jump, Options, WatchSide,
+    AnalogEngine, AnalogResult, AnalogStep, Coordinator, Crossing, DigitalEngine, DigitalStatus,
+    Jump, Options, WatchSide,
 };
 use cosim_bridge::trace::{AnalogProbe, Quantity, RecordingAnalog};
 use std::cell::RefCell;
@@ -139,7 +140,11 @@ impl DigitalEngine for Design {
             .min()
     }
 
-    fn run_until(&mut self, until_fs: u64, mut request_breakpoint: impl FnMut(u64)) {
+    fn run_until(
+        &mut self,
+        until_fs: u64,
+        mut request_breakpoint: impl FnMut(u64),
+    ) -> DigitalStatus {
         self.run.push(until_fs);
         while self.toggles.first().is_some_and(|&at_fs| at_fs <= until_fs) {
             self.toggles.remove(0);
@@ -158,6 +163,7 @@ impl DigitalEngine for Design {
             self.samples.push((edge_fs, self.inputs.clone()));
         }
         self.trace.log(format!("settle {until_fs}"));
+        DigitalStatus::Running
     }
 
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
@@ -296,13 +302,14 @@ impl Inductor {
 impl AnalogEngine for Inductor {
     type Checkpoint = (u64, usize);
 
-    fn initialize(&mut self, _: &[Logic]) {
+    fn initialize(&mut self, _: &[Logic]) -> AnalogResult<()> {
         self.receiver = comparator();
         // The operating point of an inductor is a short: 0 V at tick zero.
         self.receiver.initialize(sample(0.0)).unwrap();
+        Ok(())
     }
 
-    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
         self.advances.push((from_fs, until_fs));
         let index = self.taken;
         let next = self.corners.get(index).copied();
@@ -312,7 +319,7 @@ impl AnalogEngine for Inductor {
             self.time_fs = from_fs;
             let step = self.take_corner(index);
             self.reports.push(step.clone());
-            return step;
+            return Ok(step);
         }
         let landing = next.filter(|&(tick_fs, _)| tick_fs > from_fs && tick_fs <= until_fs);
         // A speculative engine runs through a breakpoint inside the
@@ -353,12 +360,14 @@ impl AnalogEngine for Inductor {
         };
         self.time_fs = reached_fs;
         self.reports.push(step.clone());
-        step
+        Ok(step)
     }
 
     fn add_breakpoint(&mut self, _: u64) {}
 
-    fn apply_outputs(&mut self, _: u64, _: &[Logic]) {}
+    fn apply_outputs(&mut self, _: u64, _: &[Logic]) -> AnalogResult<()> {
+        Ok(())
+    }
 
     fn comparator_levels(&self) -> Vec<Logic> {
         vec![self.receiver.output()]
@@ -747,14 +756,15 @@ impl ResistiveNode {
 impl AnalogEngine for ResistiveNode {
     type Checkpoint = ();
 
-    fn initialize(&mut self, outputs: &[Logic]) {
-        self.apply_outputs(0, outputs);
+    fn initialize(&mut self, outputs: &[Logic]) -> AnalogResult<()> {
+        self.apply_outputs(0, outputs)?;
         self.node = self.stamp;
         self.unsettled = None;
         self.receiver.initialize(sample(self.node)).unwrap();
+        Ok(())
     }
 
-    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
         self.advances.push((from_fs, until_fs));
         let step = if self.unsettled == Some(from_fs) {
             // The right-limit solve, before any step and at the settled tick.
@@ -785,17 +795,18 @@ impl AnalogEngine for ResistiveNode {
             }
         };
         self.reports.push(step.clone());
-        step
+        Ok(step)
     }
 
     fn add_breakpoint(&mut self, _: u64) {}
 
-    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
+    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> AnalogResult<()> {
         let stamp = voltage(outputs[0]);
         if stamp != self.stamp {
             self.stamp = stamp;
             self.unsettled = Some(at_fs);
         }
+        Ok(())
     }
 
     fn comparator_levels(&self) -> Vec<Logic> {
@@ -911,7 +922,7 @@ impl Shared {
 impl AnalogEngine for Shared {
     type Checkpoint = ();
 
-    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
         self.advances.push((from_fs, until_fs));
         let reached = |right_limit_pending| AnalogStep {
             reached_fs: until_fs,
@@ -919,7 +930,7 @@ impl AnalogEngine for Shared {
             jumps: Vec::new(),
             right_limit_pending,
         };
-        match self.phase {
+        Ok(match self.phase {
             Phase::Crossing if until_fs >= 20 => {
                 self.phase = Phase::Jump;
                 self.levels[0] = Logic::One;
@@ -954,12 +965,14 @@ impl AnalogEngine for Shared {
                     .log(format!("advance {from_fs}->{until_fs}: reached"));
                 reached(false)
             }
-        }
+        })
     }
 
     fn add_breakpoint(&mut self, _: u64) {}
 
-    fn apply_outputs(&mut self, _: u64, _: &[Logic]) {}
+    fn apply_outputs(&mut self, _: u64, _: &[Logic]) -> AnalogResult<()> {
+        Ok(())
+    }
 
     fn comparator_levels(&self) -> Vec<Logic> {
         self.levels.clone()

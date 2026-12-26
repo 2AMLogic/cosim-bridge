@@ -14,7 +14,8 @@ use cosim_bridge::connect::l2e::{self, L2eDriver, Stamp, XPolicy};
 use cosim_bridge::connect::Logic;
 use cosim_bridge::manifest::{Limits, Manifest};
 use cosim_bridge::scheduler::{
-    AnalogEngine, AnalogStep, Coordinator, DigitalEngine, Error, Options, RunSummary,
+    AnalogEngine, AnalogResult, AnalogStep, Coordinator, DigitalEngine, DigitalStatus, Error,
+    Options, RunSummary,
 };
 use cosim_bridge::trace::{
     write_bundle, AnalogProbe, AnalogTrace, BundleOptions, DigitalProbe, Quantity, RawEncoding,
@@ -75,12 +76,17 @@ impl DigitalEngine for Gate {
         self.events.first().map(|event| event.0)
     }
 
-    fn run_until(&mut self, until_fs: u64, mut request_breakpoint: impl FnMut(u64)) {
+    fn run_until(
+        &mut self,
+        until_fs: u64,
+        mut request_breakpoint: impl FnMut(u64),
+    ) -> DigitalStatus {
         while self.events.first().is_some_and(|event| event.0 <= until_fs) {
             let (at_fs, level) = self.events.remove(0);
             self.level = level;
             request_breakpoint(at_fs);
         }
+        DigitalStatus::Running
     }
 
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
@@ -244,7 +250,7 @@ impl RcDriver {
 impl AnalogEngine for RcDriver {
     type Checkpoint = ();
 
-    fn initialize(&mut self, outputs: &[Logic]) {
+    fn initialize(&mut self, outputs: &[Logic]) -> AnalogResult<()> {
         if !self.operating_point {
             // What the trait default does: the driver takes the level as a
             // transition at tick zero and the node keeps the voltage it was
@@ -258,9 +264,10 @@ impl AnalogEngine for RcDriver {
         self.solved.push(self.voltage);
         self.receiver.initialize(self.sample()).unwrap();
         self.report(0);
+        Ok(())
     }
 
-    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
         assert_eq!(from_fs, self.time_fs);
         self.advances.push((from_fs, until_fs));
         let stamp = self.driver.stamp_at(from_fs).unwrap();
@@ -271,20 +278,21 @@ impl AnalogEngine for RcDriver {
         self.receiver
             .sample(until_fs, self.sample(), |_, _| {})
             .unwrap();
-        AnalogStep {
+        Ok(AnalogStep {
             reached_fs: until_fs,
             crossings: Vec::new(),
             jumps: Vec::new(),
             right_limit_pending: false,
-        }
+        })
     }
 
     fn add_breakpoint(&mut self, _: u64) {}
 
-    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
+    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> AnalogResult<()> {
         assert_eq!(at_fs, self.time_fs);
         let driven = self.driver.drive(at_fs, outputs[0], |_| {});
         self.drive(driven);
+        Ok(())
     }
 
     fn comparator_levels(&self) -> Vec<Logic> {
@@ -360,7 +368,7 @@ impl RcBus {
 impl AnalogEngine for RcBus {
     type Checkpoint = ();
 
-    fn initialize(&mut self, outputs: &[Logic]) {
+    fn initialize(&mut self, outputs: &[Logic]) -> AnalogResult<()> {
         self.pin.initialize_driver(outputs[0]).unwrap();
         let (g, i) = self.norton(self.pin.stamp_at(0).unwrap());
         self.voltage = i / g;
@@ -373,9 +381,10 @@ impl AnalogEngine for RcBus {
             })
             .unwrap();
         self.report(0);
+        Ok(())
     }
 
-    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
         assert_eq!(from_fs, self.time_fs);
         let stamp = self.pin.stamp_at(from_fs).unwrap();
         let (g, i) = self.norton(stamp);
@@ -393,19 +402,20 @@ impl AnalogEngine for RcBus {
                 |_, _| {},
             )
             .unwrap();
-        AnalogStep {
+        Ok(AnalogStep {
             reached_fs: until_fs,
             crossings: Vec::new(),
             jumps: Vec::new(),
             right_limit_pending: false,
-        }
+        })
     }
 
     fn add_breakpoint(&mut self, _: u64) {}
 
-    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
+    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> AnalogResult<()> {
         assert_eq!(at_fs, self.time_fs);
         self.pin.drive(at_fs, outputs[0], |_| {}).unwrap();
+        Ok(())
     }
 
     fn comparator_levels(&self) -> Vec<Logic> {
@@ -529,7 +539,7 @@ fn a_driver_at_logic_one_holds_its_divider_from_tick_zero() {
         ),
         STOP_FS,
     );
-    let summary = run.result.unwrap();
+    let summary = run.result.as_ref().unwrap();
     assert_eq!((summary.initial_solves, summary.commits), (1, 2));
     assert_eq!(run.node.solved, [expected]);
     assert_eq!(run.gate.driven, [(0, levels(Logic::One))]);
@@ -581,7 +591,7 @@ fn the_same_node_started_from_the_off_state_gets_a_false_edge_at_the_start() {
         ),
         STOP_FS,
     );
-    assert_eq!(run.result.unwrap().initial_solves, 1);
+    assert_eq!(run.result.as_ref().unwrap().initial_solves, 1);
     assert!(run.node.solved.is_empty());
     assert_eq!(ticks(&run), [0, NS, STOP_FS]);
     assert!(
@@ -627,7 +637,7 @@ fn a_comparator_that_changes_a_driver_converges_in_two_solves() {
         ),
         STOP_FS,
     );
-    let summary = run.result.unwrap();
+    let summary = run.result.as_ref().unwrap();
     assert_eq!(summary.initial_solves, 2);
     assert_eq!(run.node.solved, [weak_high, low]);
     assert_eq!(run.gate.driven, [(0, levels(Logic::Zero))]);
@@ -815,7 +825,7 @@ fn a_released_open_drain_bus_reads_high_from_tick_zero() {
         bus(Mode::OpenDrain),
         11 * NS,
     );
-    assert_eq!(run.result.unwrap().initial_solves, 1);
+    assert_eq!(run.result.as_ref().unwrap().initial_solves, 1);
     within(run.node.solved[0], released, "v(bus) at tick zero (solved)");
     within(run.points[0][1], released, "v(bus) at tick zero");
     // A high intent on an open-drain pin releases the node, so the bus
@@ -848,7 +858,7 @@ fn a_tri_state_bus_driving_high_reads_high_from_tick_zero() {
         bus(Mode::TriState),
         11 * NS,
     );
-    assert_eq!(run.result.unwrap().initial_solves, 1);
+    assert_eq!(run.result.as_ref().unwrap().initial_solves, 1);
     within(run.node.solved[0], V_DD, "v(bus) driving high");
     within(run.points[0][1], V_DD, "v(bus) at tick zero");
     assert!(run.points[0][2].abs() <= 1e-12, "i(pin) at tick zero");
@@ -939,15 +949,13 @@ fn both_bundles_open_at_the_solved_point_and_count_the_solves() {
     };
 
     let (mut digital, mut analog) = engines();
-    Coordinator::new(Options::default())
-        .run_to(&mut digital, &mut analog, STOP_FS)
-        .unwrap();
+    let run = Coordinator::new(Options::default()).run_to(&mut digital, &mut analog, STOP_FS);
     let (_, digital) = digital.finish().unwrap();
     let (node, analog) = analog.finish().unwrap();
     assert_eq!(node.solved, [expected]);
     assert_eq!(kept_points(&analog).len(), 2);
     let batch_dir = bundle_dir("batch");
-    let written = write_bundle(&batch_dir, &digital, &analog, manifest, format).unwrap();
+    let written = write_bundle(&batch_dir, &digital, &analog, run, manifest, format).unwrap();
 
     let stream_dir = bundle_dir("stream");
     let (digital, analog) = engines();
@@ -976,7 +984,7 @@ fn both_bundles_open_at_the_solved_point_and_count_the_solves() {
             within(row[1], expected, "v(pin)");
         }
         let json = fs::read_to_string(dir.join(SUMMARY_FILE)).unwrap();
-        assert!(json.contains("\"schema_version\": 2"), "{json}");
+        assert!(json.contains("\"schema_version\": 3"), "{json}");
         assert!(json.contains("\"initial_solve_count\": 1"), "{json}");
     }
 }
@@ -997,8 +1005,9 @@ impl DigitalEngine for Seeded {
         None
     }
 
-    fn run_until(&mut self, _: u64, _: impl FnMut(u64)) {
+    fn run_until(&mut self, _: u64, _: impl FnMut(u64)) -> DigitalStatus {
         self.seed.get_or_insert(self.input);
+        DigitalStatus::Running
     }
 
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
@@ -1149,19 +1158,21 @@ struct Timer {
 impl AnalogEngine for Timer {
     type Checkpoint = ();
 
-    fn advance(&mut self, _: u64, until_fs: u64) -> AnalogStep {
+    fn advance(&mut self, _: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
         self.now_fs = until_fs;
-        AnalogStep {
+        Ok(AnalogStep {
             reached_fs: until_fs,
             crossings: Vec::new(),
             jumps: Vec::new(),
             right_limit_pending: false,
-        }
+        })
     }
 
     fn add_breakpoint(&mut self, _: u64) {}
 
-    fn apply_outputs(&mut self, _: u64, _: &[Logic]) {}
+    fn apply_outputs(&mut self, _: u64, _: &[Logic]) -> AnalogResult<()> {
+        Ok(())
+    }
 
     fn comparator_levels(&self) -> Vec<Logic> {
         vec![if self.now_fs < self.at_fs {

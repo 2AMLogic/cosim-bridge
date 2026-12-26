@@ -8,7 +8,8 @@
 
 use cosim_bridge::connect::Logic;
 use cosim_bridge::scheduler::{
-    commit_tick, AnalogEngine, AnalogStep, Coordinator, Crossing, DigitalEngine, Options,
+    commit_tick, AnalogEngine, AnalogResult, AnalogStep, Coordinator, Crossing, DigitalEngine,
+    DigitalStatus, Options,
 };
 use std::f64::consts::LN_2;
 
@@ -59,7 +60,11 @@ impl DigitalEngine for Controller {
         self.next_clock
     }
 
-    fn run_until(&mut self, until_fs: u64, mut request_breakpoint: impl FnMut(u64)) {
+    fn run_until(
+        &mut self,
+        until_fs: u64,
+        mut request_breakpoint: impl FnMut(u64),
+    ) -> DigitalStatus {
         while let Some(tick) = self.next_clock.filter(|&tick| tick <= until_fs) {
             self.clocks.push(tick);
             self.next_clock = Some(tick + self.period_fs);
@@ -88,6 +93,7 @@ impl DigitalEngine for Controller {
         if self.control == Control::Relaxation && self.next_clock.is_none() {
             self.drive(until_fs, u8::from(!self.above), &mut request_breakpoint);
         }
+        DigitalStatus::Running
     }
 
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
@@ -148,7 +154,7 @@ impl RcPlant {
 impl AnalogEngine for RcPlant {
     type Checkpoint = ();
 
-    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
         assert_eq!(self.samples.last().unwrap().0, from_fs);
         let threshold = if self.above { self.low } else { self.high };
         let crosses = if self.above {
@@ -174,15 +180,15 @@ impl AnalogEngine for RcPlant {
         if !crossings.is_empty() {
             self.above = !self.above;
         }
-        AnalogStep {
+        Ok(AnalogStep {
             reached_fs,
             crossings,
             jumps: Vec::new(),
             right_limit_pending: false,
-        }
+        })
     }
 
-    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
+    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> AnalogResult<()> {
         assert_eq!(self.samples.last().unwrap().0, at_fs);
         // Ideal binary DAC, most significant bit first, one volt per count.
         let code = outputs.iter().fold(0u8, |word, bit| match bit {
@@ -192,6 +198,7 @@ impl AnalogEngine for RcPlant {
         });
         self.source = f64::from(code);
         self.drives.push((at_fs, code));
+        Ok(())
     }
 
     fn comparator_levels(&self) -> Vec<Logic> {

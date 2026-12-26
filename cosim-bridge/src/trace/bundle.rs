@@ -1,5 +1,5 @@
 use super::*;
-use crate::scheduler::{Coordinator, RunSummary};
+use crate::scheduler::{Coordinator, Error as SchedulerError, RunSummary};
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ impl Stage {
         // Publication and cleanup can run after the caller changes directory.
         let path = std::path::absolute(dir.join(".cosim-bridge-staging"))?;
         fs::create_dir_all(path.parent().expect("staging directory has a parent"))?;
-        let mut builder = fs::DirBuilder::new();
+        let builder = &mut fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -86,13 +86,20 @@ impl Drop for Stage {
 fn summary(
     digital: &DigitalTrace,
     analog: &AnalogTrace,
+    final_fs: u64,
+    stop_reason: StopReason,
     manifest_sha256: [u8; 32],
     options: BundleOptions,
-) -> Summary {
+) -> Result<Summary, Error> {
     let last_sample = analog.ticks.last().copied().unwrap_or(0);
-    Summary {
+    let last_fs = analog.now_fs().max(digital.last_fs()).max(last_sample);
+    if last_fs > final_fs {
+        return Err(Error::TracePastEnd { final_fs, last_fs });
+    }
+    Ok(Summary {
         manifest_sha256,
-        final_fs: analog.now_fs().max(digital.last_fs()).max(last_sample),
+        final_fs,
+        stop_reason,
         step_count: analog.step_count(),
         breakpoint_count: analog.breakpoint_count(),
         rollback_count: analog.rollback_count(),
@@ -103,22 +110,34 @@ fn summary(
         raw_encoding: options.raw_encoding,
         variable_count: analog.variable_count() as u64,
         point_count: analog.point_count() as u64,
-    }
+    })
 }
 
-/// Write `trace.vcd`, `trace.raw` and `summary.json` into `dir`. The final
-/// tick includes all kept steps, digital changes and analog samples. Files
-/// are staged before replacing an existing bundle. A concurrent writer to
-/// the same directory receives `AlreadyExists`. An interrupted process may
-/// leave its private `.cosim-bridge-staging` directory for recovery.
+/// Write `trace.vcd`, `trace.raw` and `summary.json` into `dir`.
+///
+/// Pass the result of the last [`Coordinator::run_to`] call for these traces.
+/// Its summary supplies the end tick and stop reason. A failed run or a
+/// trace that extends past the end tick is rejected before touching `dir`.
+/// Files are staged before replacing an existing bundle. A concurrent writer
+/// to the same directory receives `AlreadyExists`. An interrupted process
+/// may leave its private `.cosim-bridge-staging` directory for recovery.
 pub fn write_bundle(
     dir: &Path,
     digital: &DigitalTrace,
     analog: &AnalogTrace,
+    run: Result<RunSummary, SchedulerError>,
     manifest: &[u8],
     options: BundleOptions,
 ) -> Result<Summary, Error> {
-    let summary = summary(digital, analog, sha256(manifest), options);
+    let run = run?;
+    let summary = summary(
+        digital,
+        analog,
+        run.final_fs,
+        run.stop_reason,
+        sha256(manifest),
+        options,
+    )?;
     let stage = Stage::new(dir)?;
     digital.write_vcd(stage.writer(VCD_FILE)?, options.timescale, summary.final_fs)?;
     analog.write_raw_at_scale(
@@ -256,7 +275,14 @@ impl<D: DigitalEngine + DigitalProbe, A: AnalogEngine + AnalogProbe> StreamingBu
         let (analog_engine, analog) = self.analog.finish()?;
         let mut stream = self.stream;
         let options = stream.options;
-        let mut summary = summary(&digital, &analog, self.digest, options);
+        let mut summary = summary(
+            &digital,
+            &analog,
+            self.coordinator.now_fs(),
+            self.coordinator.stop_reason(),
+            self.digest,
+            options,
+        )?;
         summary.change_count += stream.changes;
         summary.point_count += stream.points.count as u64;
 

@@ -83,8 +83,19 @@ pub struct SimResponse {
     pub status: &'static str,
     pub manifest_format: String,
     pub erc_report: Report,
+    /// At most 1024 UTF-8 bytes before JSON escaping, including a trailing
+    /// ellipsis if the diagnosis was truncated.
     pub runtime_error: Option<String>,
     pub simulation: Option<SimulationPayload>,
+}
+
+fn runtime_error(mut message: String) -> String {
+    const LIMIT: usize = 1024;
+    if message.len() > LIMIT {
+        message.truncate(message.floor_char_boundary(LIMIT - '…'.len_utf8()));
+        message.push('…');
+    }
+    message
 }
 
 #[derive(Debug, Serialize)]
@@ -239,7 +250,7 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
                 status: "runtime_fault",
                 manifest_format: fmt_norm,
                 erc_report: clean_erc,
-                runtime_error: Some(message),
+                runtime_error: Some(runtime_error(message)),
                 simulation: None,
             });
         }
@@ -278,7 +289,7 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
                     status: "runtime_fault",
                     manifest_format: fmt_norm,
                     erc_report: clean_erc,
-                    runtime_error: Some(err.to_string()),
+                    runtime_error: Some(runtime_error(err.to_string())),
                     simulation: None,
                 });
             }
@@ -286,16 +297,6 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
 
     let (_, digital_trace) = rec_digital.finish().map_err(|e| e.to_string())?;
     let (analog_plant, analog_trace) = rec_analog.finish().map_err(|e| e.to_string())?;
-
-    if let Some(fault) = analog_plant.runtime_fault() {
-        return Ok(SimResponse {
-            status: "runtime_fault",
-            manifest_format: fmt_norm,
-            erc_report: clean_erc,
-            runtime_error: Some(fault.to_owned()),
-            simulation: None,
-        });
-    }
 
     let final_fs = run_summary
         .final_fs
@@ -831,6 +832,29 @@ supply_domain = "io"
             .runtime_error
             .unwrap()
             .contains("unknown logic value under the fault policy"));
+    }
+
+    #[test]
+    fn runtime_diagnoses_are_bounded_in_json() {
+        let long = "x".repeat(2048);
+        let manifest = PRESET_RAIL_RINGING_TOML
+            .replace("x_policy = \"mid_rail\"", "x_policy = \"fault\"")
+            .replace("dut.u_tx.drv", &long);
+        let request = serde_json::json!({"manifest_text": manifest, "scenario": "rail_ringing"});
+        let json = run_request_json(&request.to_string()).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(response["status"], "runtime_fault");
+        assert!(response["simulation"].is_null());
+        let message = response["runtime_error"].as_str().unwrap();
+        assert!(message.contains("last committed tick"), "{message}");
+        assert!(message.contains("unknown logic value"), "{message}");
+        assert_eq!(message.len(), 1024);
+        assert!(message.ends_with('…'));
+
+        // A cut inside a multibyte character shortens to its start.
+        let prefix = "a".repeat(1020);
+        assert_eq!(runtime_error(format!("{prefix}λabc")), format!("{prefix}…"));
+        assert_eq!(runtime_error(format!("{prefix}λλ")), format!("{prefix}λλ"));
     }
 
     #[test]

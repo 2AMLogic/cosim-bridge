@@ -22,7 +22,9 @@ use cosim_bridge::connect::e2l::{E2lReceiver, Sample};
 use cosim_bridge::connect::l2e::{Stamp, XPolicy};
 use cosim_bridge::connect::Logic;
 use cosim_bridge::manifest::{Binding, Direction, E2lProfile, Limits, Manifest, Profile, Report};
-use cosim_bridge::scheduler::{AnalogEngine, AnalogStep, Crossing, DigitalEngine};
+use cosim_bridge::scheduler::{
+    AnalogEngine, AnalogResult, AnalogStep, Crossing, DigitalEngine, DigitalStatus,
+};
 use cosim_bridge::trace::{AnalogProbe, AnalogTrace, DigitalProbe, Quantity};
 use serde::{Deserialize, Serialize};
 
@@ -178,7 +180,11 @@ impl DigitalEngine for PlantDigital {
         self.next_scheduled_tick()
     }
 
-    fn run_until(&mut self, until_fs: u64, mut request_breakpoint: impl FnMut(u64)) {
+    fn run_until(
+        &mut self,
+        until_fs: u64,
+        mut request_breakpoint: impl FnMut(u64),
+    ) -> DigitalStatus {
         if !self.started {
             self.started = true;
             for &timing in &self.pin_timings {
@@ -212,6 +218,7 @@ impl DigitalEngine for PlantDigital {
             self.pending_internal
                 .push((ev.tick_fs, ev.sig_idx, ev.value));
         }
+        DigitalStatus::Running
     }
 
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
@@ -353,14 +360,9 @@ pub struct PlantAnalog {
     fresh_samples: Vec<(u64, Vec<f64>)>,
     breakpoints: BTreeSet<u64>,
     crossings_by_node: Vec<Vec<CrossingPoint>>,
-    runtime_fault: Option<String>,
 }
 
 impl PlantAnalog {
-    pub fn runtime_fault(&self) -> Option<&str> {
-        self.runtime_fault.as_deref()
-    }
-
     /// The power-on value of each input, in input-vector order, as
     /// [`Coordinator::with_power_on`](cosim_bridge::scheduler::Coordinator::with_power_on)
     /// takes them.
@@ -627,7 +629,7 @@ impl PlantAnalog {
 
     /// Sample every receiver of the boundary at `at_fs` on the node
     /// voltages, the capacitor voltages with the nodes' disturbances added.
-    fn observe_receivers_at(&mut self, at_fs: u64, v_caps: &[f64]) {
+    fn observe_receivers_at(&mut self, at_fs: u64, v_caps: &[f64]) -> AnalogResult<()> {
         // Each receiver is sampled once at this landing. The coordinator
         // reads the resulting levels as one batch, so no intermediate level
         // is queued here (contract 4.6).
@@ -636,17 +638,17 @@ impl PlantAnalog {
             .enumerate()
             .map(|(idx, &v_cap)| v_cap + self.node_disturbance_at(idx, at_fs))
             .collect();
-        if let Err(err) = self.boundary.sample(at_fs, &nodes, &self.supplies) {
-            self.runtime_fault
-                .get_or_insert_with(|| format!("boundary at {at_fs} fs: {err}"));
-        }
+        self.boundary
+            .sample(at_fs, &nodes, &self.supplies)
+            .map_err(|err| format!("boundary at {at_fs} fs: {err}"))?;
+        Ok(())
     }
 }
 
 impl AnalogEngine for PlantAnalog {
     type Checkpoint = PlantCheckpoint;
 
-    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
         let base_caps: Vec<f64> = self.nodes.iter().map(|n| n.v_cap).collect();
         let start_regions: Vec<Region> = (0..self.watches.len())
             .map(|c| {
@@ -738,7 +740,7 @@ impl AnalogEngine for PlantAnalog {
             let row = self.build_sample_row(pt, &caps_at_pt);
             self.fresh_samples.push((pt, row));
             if !passed {
-                self.observe_receivers_at(pt, &caps_at_pt);
+                self.observe_receivers_at(pt, &caps_at_pt)?;
             }
             if pt == reached_fs {
                 final_caps = caps_at_pt;
@@ -765,30 +767,31 @@ impl AnalogEngine for PlantAnalog {
         // The plant reports no jumps and never leaves a right limit pending:
         // every node has a capacitor, so a driver step moves it continuously,
         // and its sources have no breakpoints of their own.
-        AnalogStep {
+        Ok(AnalogStep {
             reached_fs,
             crossings,
             jumps: Vec::new(),
             right_limit_pending: false,
-        }
+        })
     }
 
     fn add_breakpoint(&mut self, at_fs: u64) {
         self.breakpoints.insert(at_fs);
     }
 
-    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
-        match self.boundary.apply_outputs(at_fs, outputs) {
-            Ok(driven) => self.breakpoints.extend(driven.breakpoints),
-            Err(err) => {
-                if self.runtime_fault.is_none() {
-                    self.runtime_fault = Some(self.drive_fault(at_fs, outputs, err));
-                }
-            }
-        }
+    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> AnalogResult<()> {
+        let driven = self
+            .boundary
+            .apply_outputs(at_fs, outputs)
+            .map_err(|err| self.drive_fault(at_fs, outputs, err))?;
+        self.breakpoints.extend(driven.breakpoints);
         let caps: Vec<f64> = self.nodes.iter().map(|n| n.v_cap).collect();
+        if at_fs == 0 {
+            self.observe_receivers_at(0, &caps)?;
+        }
         let row = self.build_sample_row(at_fs, &caps);
         self.fresh_samples.push((at_fs, row));
+        Ok(())
     }
 
     fn comparator_levels(&self) -> Vec<Logic> {
@@ -1397,12 +1400,10 @@ pub fn build_plant(
         fresh_samples: Vec::new(),
         breakpoints: BTreeSet::new(),
         crossings_by_node,
-        runtime_fault: None,
     };
 
     let row0 = analog.build_sample_row(0, &initial_caps);
     analog.fresh_samples.push((0, row0));
-    analog.observe_receivers_at(0, &initial_caps);
 
     let digital = PlantDigital {
         started: false,

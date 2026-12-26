@@ -10,15 +10,17 @@ use cosim_bridge::connect::e2l::{self, E2lReceiver, Sample, Threshold};
 use cosim_bridge::connect::l2e::{self, L2eDriver, XPolicy};
 use cosim_bridge::connect::Logic;
 use cosim_bridge::scheduler::{
-    AnalogEngine, AnalogStep, Coordinator, Crossing, DigitalEngine, Options, RunSummary,
+    AnalogEngine, AnalogResult, AnalogStep, Coordinator, Crossing, DigitalEngine, DigitalStatus,
+    Error as SchedulerError, Options, RunSummary, StopReason,
 };
 use cosim_bridge::trace::{
     write_bundle, AnalogProbe, AnalogTrace, BundleOptions, DigitalProbe, DigitalSignal,
-    DigitalTrace, Quantity, RawEncoding, RecordingAnalog, RecordingDigital, StreamingBundle,
-    Summary, Timescale, RAW_FILE, SUMMARY_FILE, VCD_FILE,
+    DigitalTrace, Error as TraceError, Quantity, RawEncoding, RecordingAnalog, RecordingDigital,
+    StreamingBundle, Summary, Timescale, RAW_FILE, SUMMARY_FILE, VCD_FILE,
 };
 use std::collections::BTreeSet;
 use std::fs;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -46,6 +48,7 @@ const MANIFEST_SHA256: &str = "1362db5aaa05399cc0a65e0c8113c0e57b31fea051aa88650
 #[derive(Debug)]
 struct Clock {
     started: bool,
+    finish_fs: Option<u64>,
     next_edge_fs: u64,
     level: Logic,
     count: u8,
@@ -58,6 +61,7 @@ impl Clock {
     fn new() -> Self {
         Self {
             started: false,
+            finish_fs: None,
             next_edge_fs: HALF_PERIOD_FS,
             level: Logic::Zero,
             count: 0,
@@ -73,12 +77,20 @@ impl DigitalEngine for Clock {
         Some(self.next_edge_fs)
     }
 
-    fn run_until(&mut self, until_fs: u64, mut request_breakpoint: impl FnMut(u64)) {
+    fn run_until(
+        &mut self,
+        until_fs: u64,
+        mut request_breakpoint: impl FnMut(u64),
+    ) -> DigitalStatus {
         if !self.started {
             // The first drive takes the released pin to a driven low.
             self.started = true;
             request_breakpoint(0);
             request_breakpoint(T_RISE_FS);
+            if self.finish_fs == Some(HALF_PERIOD_FS) {
+                // The finish event falls between two registered analog points.
+                request_breakpoint(2 * HALF_PERIOD_FS);
+            }
         }
         while self.next_edge_fs <= until_fs {
             let edge_fs = self.next_edge_fs;
@@ -92,6 +104,13 @@ impl DigitalEngine for Clock {
             request_breakpoint(edge_fs);
             request_breakpoint(edge_fs + ramp_fs);
         }
+        if let Some(tick_fs) = self.finish_fs.filter(|&tick| tick <= until_fs) {
+            // Two internal changes in the time step that executes $finish.
+            self.events.push((until_fs, [Logic::One, Logic::One]));
+            self.events.push((until_fs, [Logic::Zero, Logic::Zero]));
+            return DigitalStatus::Finished { tick_fs };
+        }
+        DigitalStatus::Running
     }
 
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
@@ -135,6 +154,8 @@ impl DigitalProbe for Clock {
 #[derive(Debug)]
 struct Pin {
     driver: L2eDriver,
+    fail_advance_at: Option<u64>,
+    fail_drive_at: Option<u64>,
     receiver: E2lReceiver,
     speculative: bool,
     time_fs: u64,
@@ -204,6 +225,8 @@ impl Pin {
         .unwrap();
         let mut pin = Self {
             driver,
+            fail_advance_at: None,
+            fail_drive_at: None,
             receiver,
             speculative,
             time_fs: 0,
@@ -252,7 +275,7 @@ impl Pin {
 impl AnalogEngine for Pin {
     type Checkpoint = (u64, f64);
 
-    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
         assert_eq!(from_fs, self.time_fs);
         let (ramp_start, ramp_end) = self.ramp;
         let ramping = ramp_start <= from_fs && from_fs < ramp_end;
@@ -316,7 +339,11 @@ impl AnalogEngine for Pin {
         if passed.is_none() && crossing.is_some() {
             self.crossings.push(reached_fs);
         }
-        AnalogStep {
+        if self.fail_advance_at == Some(reached_fs) {
+            // Fail after queuing all the samples of the rejected interval.
+            return Err(format!("no convergence at {reached_fs} fs"));
+        }
+        Ok(AnalogStep {
             reached_fs,
             crossings: crossing
                 .map(|tick_fs| Crossing {
@@ -327,19 +354,22 @@ impl AnalogEngine for Pin {
                 .collect(),
             jumps: Vec::new(),
             right_limit_pending: false,
-        }
+        })
     }
 
     fn add_breakpoint(&mut self, at_fs: u64) {
         self.breakpoints.push(at_fs);
     }
 
-    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
+    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> AnalogResult<()> {
         assert_eq!(at_fs, self.time_fs);
+        if self.fail_drive_at == Some(at_fs) {
+            return Err("final drive refused".to_owned());
+        }
         let mut corners = Vec::new();
         self.driver
             .drive(at_fs, outputs[0], |tick_fs| corners.push(tick_fs))
-            .unwrap();
+            .map_err(|err| err.to_string())?;
         let [start_fs, end_fs] = corners[..] else {
             panic!("expected a ramp with two corners, got {corners:?}");
         };
@@ -352,6 +382,7 @@ impl AnalogEngine for Pin {
             (to.conductance - from.conductance) / span,
         );
         self.ramps.push((start_fs, end_fs));
+        Ok(())
     }
 
     fn comparator_levels(&self) -> Vec<Logic> {
@@ -435,7 +466,15 @@ fn bundle(run: &Run, name: &str, timescale: Timescale, raw_encoding: RawEncoding
         timescale,
         raw_encoding,
     };
-    let summary = write_bundle(&dir, &run.digital, &run.analog, MANIFEST, options).unwrap();
+    let summary = write_bundle(
+        &dir,
+        &run.digital,
+        &run.analog,
+        Ok(run.summary),
+        MANIFEST,
+        options,
+    )
+    .unwrap();
     let mut names: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -814,6 +853,7 @@ fn a_cosimulation_writes_a_bundle_whose_two_waveform_files_align_to_the_femtosec
         Summary {
             manifest_sha256: bundle.summary.manifest_sha256,
             final_fs: STOP_FS,
+            stop_reason: StopReason::StopTick,
             step_count: run.summary.commits as u64,
             breakpoint_count: 10,
             rollback_count: 0,
@@ -831,7 +871,7 @@ fn a_cosimulation_writes_a_bundle_whose_two_waveform_files_align_to_the_femtosec
     assert_eq!(run.summary.initial_solves, 1);
     for member in [
         "\"schema\": \"cosim-bridge.trace-summary\"".to_owned(),
-        "\"schema_version\": 2".to_owned(),
+        "\"schema_version\": 3".to_owned(),
         format!("\"manifest_sha256\": \"{MANIFEST_SHA256}\""),
         format!("\"step_count\": {}", run.summary.commits),
         "\"breakpoint_count\": 10".to_owned(),
@@ -1069,6 +1109,265 @@ fn identical_inputs_give_byte_identical_bundles() {
 }
 
 #[test]
+fn both_bundles_end_after_the_finishing_time_step() {
+    for streaming in [false, true] {
+        let dir = bundle_dir(if streaming {
+            "finish-stream"
+        } else {
+            "finish-batch"
+        });
+        let mut coordinator = Coordinator::new(Options::default());
+        let mut clock = Clock::new();
+        clock.finish_fs = Some(HALF_PERIOD_FS);
+        let mut digital = RecordingDigital::new(clock, &["drive"], &["sense"]).unwrap();
+        let mut analog = RecordingAnalog::new(Pin::new(false)).unwrap();
+        let options = BundleOptions::default();
+        let (run, clock, pin, summary) = if streaming {
+            let mut stream =
+                StreamingBundle::new(&dir, coordinator, digital, analog, MANIFEST, options)
+                    .unwrap();
+            let run = stream.run_to(STOP_FS).unwrap();
+            let (clock, pin, summary) = stream.finish().unwrap();
+            (run, clock, pin, summary)
+        } else {
+            let run = coordinator
+                .run_to(&mut digital, &mut analog, STOP_FS)
+                .unwrap();
+            let (clock, digital) = digital.finish().unwrap();
+            let (pin, analog) = analog.finish().unwrap();
+            let summary =
+                write_bundle(&dir, &digital, &analog, Ok(run), MANIFEST, options).unwrap();
+            (run, clock, pin, summary)
+        };
+
+        assert_eq!(run.final_fs, HALF_PERIOD_FS);
+        assert_eq!(run.stop_reason, StopReason::DesignFinished);
+        assert_eq!(run.commits, 2);
+        assert!(pin.breakpoints.contains(&(2 * HALF_PERIOD_FS)));
+        assert_eq!(clock.toggles, [HALF_PERIOD_FS]);
+        assert_eq!(pin.ramps.last().unwrap().0, HALF_PERIOD_FS);
+        assert_eq!(summary.final_fs, HALF_PERIOD_FS);
+        assert_eq!(summary.stop_reason, run.stop_reason);
+        let json: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(SUMMARY_FILE)).unwrap()).unwrap();
+        assert_eq!(json["schema_version"], 3);
+        assert_eq!(json["stop_reason"], "design_finished");
+        assert_eq!(json["final_fs"], HALF_PERIOD_FS);
+        let vcd = read_vcd(&fs::read(dir.join(VCD_FILE)).unwrap());
+        assert_eq!(vcd.end, HALF_PERIOD_FS);
+        assert_eq!(vcd.times("drive"), [HALF_PERIOD_FS]);
+        assert_eq!(vcd.values("drive"), ["1"]);
+        assert_eq!(vcd.times("edges"), [0, HALF_PERIOD_FS, HALF_PERIOD_FS]);
+        assert_eq!(vcd.values("edges"), ["01", "11", "00"]);
+        let raw = read_raw(&fs::read(dir.join(RAW_FILE)).unwrap());
+        assert_eq!(raw.ticks().last(), Some(&HALF_PERIOD_FS));
+    }
+}
+
+#[test]
+fn batch_publication_rejects_a_failed_finish_with_a_direct_analog_trace() {
+    let dir = bundle_dir("failed-finish-direct-analog");
+    let mut clock = Clock::new();
+    clock.finish_fs = Some(HALF_PERIOD_FS);
+    let mut digital = RecordingDigital::new(clock, &["drive"], &["sense"]).unwrap();
+    let mut pin = Pin::new(false);
+    pin.fail_drive_at = Some(HALF_PERIOD_FS);
+    // The ramp-end breakpoint lands before the first digital grid tick.
+    let mut coordinator = Coordinator::new(Options {
+        precision_fs: NonZeroU64::new(HALF_PERIOD_FS).unwrap(),
+        ..Options::default()
+    });
+    let run = coordinator.run_to(&mut digital, &mut pin, STOP_FS);
+    let expected = SchedulerError::AnalogFailure {
+        last_committed_fs: Some(0),
+        diagnosis: "final drive refused".to_owned(),
+    };
+    assert_eq!(run.as_ref().unwrap_err(), &expected);
+    assert_eq!(coordinator.now_fs(), T_RISE_FS);
+
+    let (_, digital) = digital.finish().unwrap();
+    let variables = pin.variables();
+    let variables: Vec<_> = variables
+        .iter()
+        .map(|(name, quantity)| (name.as_str(), *quantity))
+        .collect();
+    let mut analog = AnalogTrace::new(&variables).unwrap();
+    pin.drain_samples(|tick, values| analog.sample(tick, values).unwrap());
+    assert_eq!(digital.last_fs(), HALF_PERIOD_FS);
+    assert_eq!(analog.points().last().unwrap().0, HALF_PERIOD_FS);
+    assert!(matches!(
+        write_bundle(&dir, &digital, &analog, run, MANIFEST, BundleOptions::default()),
+        Err(TraceError::Scheduler(error)) if error == expected
+    ));
+    assert!(!dir.exists());
+}
+
+#[test]
+fn batch_publication_reports_a_finish_with_a_direct_digital_trace() {
+    let dir = bundle_dir("finish-direct-digital");
+    let mut clock = Clock::new();
+    clock.finish_fs = Some(HALF_PERIOD_FS);
+    let mut analog = RecordingAnalog::new(Pin::new(false)).unwrap();
+    let run = Coordinator::new(Options::default())
+        .run_to(&mut clock, &mut analog, STOP_FS)
+        .unwrap();
+    let mut digital = DigitalTrace::new();
+    let edges = digital.add_signal("edges", &[Logic::Zero; 2]).unwrap();
+    clock.drain_internal_events(|tick, _, value| digital.change(tick, edges, value).unwrap());
+    let (_, analog) = analog.finish().unwrap();
+
+    assert_eq!(run.stop_reason, StopReason::DesignFinished);
+    assert_eq!(digital.last_fs(), run.final_fs);
+    let summary = write_bundle(
+        &dir,
+        &digital,
+        &analog,
+        Ok(run),
+        MANIFEST,
+        BundleOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(summary.stop_reason, StopReason::DesignFinished);
+    assert_eq!(summary.final_fs, HALF_PERIOD_FS);
+    let json: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join(SUMMARY_FILE)).unwrap()).unwrap();
+    assert_eq!(json["stop_reason"], "design_finished");
+    assert_eq!(json["final_fs"], HALF_PERIOD_FS);
+}
+
+#[test]
+fn a_finish_at_power_on_keeps_the_initial_point() {
+    let dir = bundle_dir("finish-zero");
+    let mut clock = Clock::new();
+    clock.finish_fs = Some(0);
+    let mut stream = StreamingBundle::new(
+        &dir,
+        Coordinator::new(Options::default()),
+        RecordingDigital::new(clock, &["drive"], &["sense"]).unwrap(),
+        RecordingAnalog::new(Pin::new(false)).unwrap(),
+        MANIFEST,
+        BundleOptions::default(),
+    )
+    .unwrap();
+    let run = stream.run_to(STOP_FS).unwrap();
+    assert_eq!(run.stop_reason, StopReason::DesignFinished);
+    assert_eq!((run.final_fs, run.commits, run.initial_solves), (0, 0, 1));
+    let later = stream.run_to(STOP_FS).unwrap();
+    assert_eq!(
+        later,
+        RunSummary {
+            initial_solves: 0,
+            ..run
+        }
+    );
+    let (clock, pin, summary) = stream.finish().unwrap();
+    assert!(clock.seen.is_empty());
+    assert_eq!(pin.ramps.len(), 1);
+    assert_eq!(summary.stop_reason, StopReason::DesignFinished);
+    assert_eq!(summary.final_fs, 0);
+    assert_eq!(
+        read_raw(&fs::read(dir.join(RAW_FILE)).unwrap()).ticks(),
+        [0]
+    );
+    assert_eq!(
+        read_vcd(&fs::read(dir.join(VCD_FILE)).unwrap()).values("edges"),
+        ["11", "00"]
+    );
+}
+
+#[test]
+fn neither_bundle_publishes_a_failed_solve_or_advance() {
+    for initial in [true, false] {
+        for streaming in [true, false] {
+            let dir = bundle_dir(&format!("failure-{initial}-{streaming}"));
+            let mut clock = Clock::new();
+            let mut pin = Pin::new(false);
+            let expected = if initial {
+                // The default initial solve forwards the driver's refusal.
+                clock.level = Logic::X;
+                SchedulerError::AnalogFailure {
+                    last_committed_fs: None,
+                    diagnosis: l2e::Error::UnknownLogic.to_string(),
+                }
+            } else {
+                pin.fail_advance_at = Some(HALF_PERIOD_FS);
+                SchedulerError::AnalogFailure {
+                    last_committed_fs: Some(T_RISE_FS),
+                    diagnosis: format!("no convergence at {HALF_PERIOD_FS} fs"),
+                }
+            };
+            let mut coordinator = Coordinator::new(Options::default());
+            let mut digital = RecordingDigital::new(clock, &["drive"], &["sense"]).unwrap();
+            let mut analog = RecordingAnalog::new(pin).unwrap();
+            let options = BundleOptions::default();
+            if streaming {
+                let mut stream =
+                    StreamingBundle::new(&dir, coordinator, digital, analog, MANIFEST, options)
+                        .unwrap();
+                assert!(
+                    matches!(stream.run_to(STOP_FS), Err(TraceError::Scheduler(error)) if error == expected)
+                );
+                assert!(stream.finish().is_err());
+            } else {
+                let run = coordinator.run_to(&mut digital, &mut analog, STOP_FS);
+                assert_eq!(run.as_ref().unwrap_err(), &expected);
+                let (clock, digital) = digital.finish().unwrap();
+                let (pin, analog) = analog.finish().unwrap();
+                assert!(clock.toggles.is_empty());
+                if !initial {
+                    assert_eq!(coordinator.now_fs(), T_RISE_FS);
+                    assert_eq!(pin.fresh.last().unwrap().0, HALF_PERIOD_FS);
+                    assert_eq!(analog.points().last().unwrap().0, T_RISE_FS);
+                }
+                assert!(matches!(
+                    write_bundle(&dir, &digital, &analog, run, MANIFEST, options),
+                    Err(TraceError::Scheduler(error)) if error == expected
+                ));
+            }
+            for name in [VCD_FILE, RAW_FILE, SUMMARY_FILE, ".cosim-bridge-staging"] {
+                assert!(!dir.join(name).exists(), "{name} survived a failed run");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rejected_landing_cannot_publish_its_sample_or_its_digital_changes() {
+    let dir = bundle_dir("rejected-landing");
+    let mut clock = Clock::new();
+    // Violate the next-event contract. Both recorders have captured the
+    // clock edge by the time the coordinator detects the missed finish.
+    clock.finish_fs = Some(HALF_PERIOD_FS - 1);
+    let mut digital = RecordingDigital::new(clock, &["drive"], &["sense"]).unwrap();
+    let mut analog = RecordingAnalog::new(Pin::new(false)).unwrap();
+    let mut coordinator = Coordinator::new(Options::default());
+    let run = coordinator.run_to(&mut digital, &mut analog, STOP_FS);
+    assert!(matches!(
+        &run,
+        Err(SchedulerError::FinishTickMismatch { .. })
+    ));
+    assert_eq!(coordinator.now_fs(), T_RISE_FS);
+    let (_, digital) = digital.finish().unwrap();
+    let (_, analog) = analog.finish().unwrap();
+    assert_eq!(digital.last_fs(), HALF_PERIOD_FS);
+    assert_eq!(analog.now_fs(), HALF_PERIOD_FS);
+    assert!(matches!(
+        write_bundle(
+            &dir,
+            &digital,
+            &analog,
+            run,
+            MANIFEST,
+            BundleOptions::default()
+        ),
+        Err(TraceError::Scheduler(
+            SchedulerError::FinishTickMismatch { .. }
+        ))
+    ));
+    assert!(!dir.exists());
+}
+
+#[test]
 fn a_same_tick_output_pulse_survives_a_single_run_until() {
     struct Pulse {
         fired: bool,
@@ -1081,7 +1380,7 @@ fn a_same_tick_output_pulse_survives_a_single_run_until() {
             (!self.fired).then_some(5)
         }
 
-        fn run_until(&mut self, tick: u64, mut breakpoint: impl FnMut(u64)) {
+        fn run_until(&mut self, tick: u64, mut breakpoint: impl FnMut(u64)) -> DigitalStatus {
             if !self.fired && tick >= 5 {
                 for level in [Logic::One, Logic::Zero] {
                     self.level = level;
@@ -1090,6 +1389,7 @@ fn a_same_tick_output_pulse_survives_a_single_run_until() {
                 }
                 self.fired = true;
             }
+            DigitalStatus::Running
         }
 
         fn drive_inputs(&mut self, _: u64, _: &[Logic]) {}
@@ -1145,11 +1445,11 @@ impl SampledComparator {
 impl AnalogEngine for SampledComparator {
     type Checkpoint = ();
 
-    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
         assert_eq!((from_fs, until_fs), (0, Self::CROSSING_FS));
         self.now_fs = until_fs;
         self.sample = Some(until_fs);
-        AnalogStep {
+        Ok(AnalogStep {
             reached_fs: until_fs,
             crossings: vec![Crossing {
                 tick_fs: until_fs,
@@ -1157,7 +1457,7 @@ impl AnalogEngine for SampledComparator {
             }],
             jumps: Vec::new(),
             right_limit_pending: false,
-        }
+        })
     }
 
     fn comparator_levels(&self) -> Vec<Logic> {
@@ -1174,7 +1474,9 @@ impl AnalogEngine for SampledComparator {
         }
     }
 
-    fn apply_outputs(&mut self, _: u64, _: &[Logic]) {}
+    fn apply_outputs(&mut self, _: u64, _: &[Logic]) -> AnalogResult<()> {
+        Ok(())
+    }
     fn restore(&mut self, _: ()) {
         unreachable!("this engine has no checkpoint")
     }
@@ -1196,7 +1498,7 @@ impl AnalogProbe for SampledComparator {
 fn a_breakpoint_at_the_current_tick_records_its_sample_immediately() {
     let mut analog = RecordingAnalog::new(SampledComparator::new()).unwrap();
     let tick = SampledComparator::CROSSING_FS;
-    analog.advance(0, tick);
+    analog.advance(0, tick).unwrap();
     analog.add_breakpoint(tick);
     let (engine, trace) = analog.finish().unwrap();
     assert_eq!(trace.point_count(), 2);
@@ -1224,12 +1526,10 @@ fn both_bundles_keep_the_sample_produced_when_the_stop_tick_crossing_is_delivere
             let (_, engine, summary) = stream.finish().unwrap();
             (engine, summary)
         } else {
-            coordinator
-                .run_to(&mut digital, &mut analog, stop_fs)
-                .unwrap();
+            let run = coordinator.run_to(&mut digital, &mut analog, stop_fs);
             let (_, digital) = digital.finish().unwrap();
             let (engine, analog) = analog.finish().unwrap();
-            let summary = write_bundle(&dir, &digital, &analog, MANIFEST, options).unwrap();
+            let summary = write_bundle(&dir, &digital, &analog, run, MANIFEST, options).unwrap();
             (engine, summary)
         };
 
@@ -1244,16 +1544,42 @@ fn both_bundles_keep_the_sample_produced_when_the_stop_tick_crossing_is_delivere
     }
 }
 
+fn synthetic_run(final_fs: u64) -> RunSummary {
+    RunSummary {
+        final_fs,
+        stop_reason: StopReason::StopTick,
+        commits: 0,
+        crossings: 0,
+        initial_solves: 0,
+    }
+}
+
 #[test]
 fn the_end_tick_includes_samples_recorded_without_a_step() {
     let dir = bundle_dir("sample-end");
     let mut analog = AnalogTrace::new(&[]).unwrap();
     analog.sample(0, &[]).unwrap();
     analog.sample(12_345, &[]).unwrap();
+    assert!(matches!(
+        write_bundle(
+            &dir,
+            &DigitalTrace::new(),
+            &analog,
+            Ok(synthetic_run(12_344)),
+            MANIFEST,
+            BundleOptions::default(),
+        ),
+        Err(TraceError::TracePastEnd {
+            final_fs: 12_344,
+            last_fs: 12_345
+        })
+    ));
+    assert!(!dir.exists());
     let summary = write_bundle(
         &dir,
         &DigitalTrace::new(),
         &analog,
+        Ok(synthetic_run(12_345)),
         MANIFEST,
         BundleOptions::default(),
     )
@@ -1278,6 +1604,7 @@ fn unrepresentable_raw_times_preserve_the_previous_bundle() {
         &dir,
         &old.digital,
         &old.analog,
+        Ok(old.summary),
         MANIFEST,
         BundleOptions::default(),
     )
@@ -1304,6 +1631,7 @@ fn unrepresentable_raw_times_preserve_the_previous_bundle() {
                 &dir,
                 &DigitalTrace::new(),
                 &analog,
+                Ok(synthetic_run(*ticks.last().unwrap())),
                 b"new",
                 BundleOptions {
                     timescale: scale,
@@ -1328,6 +1656,7 @@ fn unrepresentable_raw_times_preserve_the_previous_bundle() {
         &dir,
         &DigitalTrace::new(),
         &analog,
+        Ok(synthetic_run(16_384_000_000_000_000_001)),
         b"new",
         BundleOptions {
             timescale: Timescale::Picosecond,
@@ -1343,7 +1672,15 @@ fn a_failed_replacement_restores_all_three_files() {
     let dir = bundle_dir("publish-failure");
     let old = simulate(false);
     let options = BundleOptions::default();
-    write_bundle(&dir, &old.digital, &old.analog, MANIFEST, options).unwrap();
+    write_bundle(
+        &dir,
+        &old.digital,
+        &old.analog,
+        Ok(old.summary),
+        MANIFEST,
+        options,
+    )
+    .unwrap();
     let files = || [VCD_FILE, RAW_FILE, SUMMARY_FILE].map(|name| fs::read(dir.join(name)).unwrap());
     let previous = files();
 
@@ -1354,7 +1691,16 @@ fn a_failed_replacement_restores_all_three_files() {
     fs::set_permissions(&raw, readonly).unwrap();
     let new_digital = DigitalTrace::new();
     let new_analog = AnalogTrace::new(&[]).unwrap();
-    let replace = || write_bundle(&dir, &new_digital, &new_analog, b"replacement", options);
+    let replace = || {
+        write_bundle(
+            &dir,
+            &new_digital,
+            &new_analog,
+            Ok(synthetic_run(0)),
+            b"replacement",
+            options,
+        )
+    };
     assert!(matches!(replace(), Err(cosim_bridge::trace::Error::Io(e))
         if e.kind() == std::io::ErrorKind::PermissionDenied));
     assert_eq!(files(), previous);

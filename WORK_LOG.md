@@ -10,8 +10,25 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-26
+
+- **PR #78**: refactor(boundary): read port direction and width from the binder's own port list
+- **PR #76**: refactor(site): define each workbench preset manifest once
+- **PR #75**: refactor(wasm): enqueue the rail-ringing X stimulus once
+- **PR #72**: feat: end co-simulation on digital finish or analog failure
+- **Issue #77** (closed): Read port metadata directly from the boundary binder input
+- **Issue #74** (closed): Generate the workbench preset manifests from one definition instead of hand-writing TOML and JSON twice
+- **Issue #73** (closed): Remove redundant X-policy branch from the rail-ringing stimulus
+- **Issue #53** (closed): Let an engine finish or fail a co-simulation run with a typed outcome
+
 ### 2026-12-25
 
+- **PR #71**: refactor(wasm): use manifest::Report for all ERC responses
+- **PR #70**: refactor(wasm): bind manifests with cosim_bridge::boundary, not a second binder
+- **PR #69**: Report threshold jumps at breakpoints and after a digital settle
+- **Issue #60** (closed): Simplify cosim-bridge-wasm: use manifest::Report for erc_report and drop EmptyErcReport and ErcOutcome
+- **Issue #59** (closed): Simplify cosim-bridge-wasm: bind manifests with cosim_bridge::boundary instead of a second hand-written binder
+- **Issue #52** (closed): Report threshold jumps at breakpoints and after a digital settle, as the co-simulation contract specifies
 - **PR #66**: feat: read precision, power-on values and run limits from the manifest (#56)
 - **Issue #56** (closed): Read precision, power-on values and run limits from the manifest, and check times against the grid
 - **PR #63**: Express a comparator: equal thresholds, reference nodes and receiver delay

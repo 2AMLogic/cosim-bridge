@@ -1080,6 +1080,43 @@ supply_domain = \"core\"
 }
 
 #[test]
+fn a_port_listed_twice_is_checked_by_its_first_declaration() {
+    let head = PROBLEMS_TOML.split("[[bindings]]").next().unwrap();
+    let ports = [
+        port("dut.dac", PortDirection::Output, 1),
+        port("dut.dac", PortDirection::Input, 4),
+    ];
+    let nodes = PROBLEM_NODES;
+    let report =
+        |binding: &str| bound(&accepted(&format!("{head}{binding}")), &ports, &nodes).unwrap_err();
+
+    let driver = report(
+        r#"[[bindings]]
+digital_port = "dut.dac"
+bits = "3:0"
+direction = "l2e"
+profile = "drv"
+analog_nodes = ["n1", "n2", "n3", "n4"]
+supply_domain = "core"
+"#,
+    );
+    assert_eq!(codes(&driver), [Code::BitOutOfRange, Code::DuplicateName]);
+    assert_eq!(paths(&driver), ["bindings[0].bits", "ports[1].name"]);
+
+    let receiver = report(
+        r#"[[bindings]]
+digital_port = "dut.dac"
+direction = "e2l"
+profile = "rcv"
+analog_node = "n1"
+supply_domain = "core"
+"#,
+    );
+    assert_eq!(codes(&receiver), [Code::DuplicateName, Code::PortDirection]);
+    assert_eq!(paths(&receiver), ["ports[1].name", "bindings[0].direction"]);
+}
+
+#[test]
 fn diagnostics_are_sorted_and_cut_at_the_limit() {
     let head = PROBLEMS_TOML.split("[[bindings]]").next().unwrap();
     let mut text = head.to_owned();

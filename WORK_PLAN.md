@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T11:45:30Z (snapshot; compare against live labels)_
+_Generated: 2026-12-26T17:55:39Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -24,16 +24,13 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
-- **#52**: Report threshold jumps at breakpoints and after a digital settle, as the co-simulation contract specifies
+_None._
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#52**: Report threshold jumps at breakpoints and after a digital settle, as the co-simulation contract specifies
-- **#53**: Let an engine finish or fail a co-simulation run with a typed outcome
-- **#59**: Simplify cosim-bridge-wasm: bind manifests with cosim_bridge::boundary instead of a second hand-written binder
-- **#60**: Simplify cosim-bridge-wasm: use manifest::Report for erc_report and drop EmptyErcReport and ErcOutcome
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -63,8 +60,7 @@ _None._
 
 Issues carrying `loom:curated`.
 
-- **#52**: Report threshold jumps at breakpoints and after a digital settle, as the co-simulation contract specifies *(curated)*
-- **#53**: Let an engine finish or fail a co-simulation run with a typed outcome *(curated)*
+_None._
 
 ## Proposed (Architect / Hermit)
 
@@ -80,13 +76,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
-| Important | 1 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 4 |
+| Important | 0 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 0 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 2 |
+| Curated | 0 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

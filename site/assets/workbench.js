@@ -5,13 +5,41 @@
  */
 "use strict";
 
-function fmtFloat(n, digits = 2) {
-  return Number(n).toFixed(digits);
-}
-
 function capSci(coutFf) {
   const val = Number(coutFf) * 1e-15;
   return val.toExponential(2);
+}
+
+function tomlValue(value) {
+  if (Array.isArray(value)) {
+    return `[${value.map(tomlValue).join(", ")}]`;
+  }
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value).map(([key, item]) => `${key} = ${tomlValue(item)}`);
+    return `{ ${entries.join(", ")} }`;
+  }
+  return JSON.stringify(value);
+}
+
+function tomlTable(table) {
+  return Object.entries(table).map(([key, value]) => `${key} = ${tomlValue(value)}\n`).join("");
+}
+
+function toToml(manifest) {
+  const scalars = {};
+  const sections = [];
+  for (const [key, value] of Object.entries(manifest)) {
+    if (Array.isArray(value)) {
+      sections.push(...value.map((item) => `[[${key}]]\n${tomlTable(item)}`));
+    } else if (value !== null && typeof value === "object") {
+      sections.push(
+        ...Object.entries(value).map(([name, table]) => `[${key}.${name}]\n${tomlTable(table)}`)
+      );
+    } else {
+      scalars[key] = value;
+    }
+  }
+  return [tomlTable(scalars), ...sections].join("\n");
 }
 
 const PRESETS = {
@@ -28,109 +56,59 @@ const PRESETS = {
       glitchPs: 20,
       xgracePs: 600
     },
-    buildToml(p) {
+    tomlHeader: () => "# Partition Manifest: CMOS L2E Trapezoidal Driver into RC Load + E2L Schmitt Receiver",
+    buildManifest(p) {
       const rLow = Math.max(10, Math.round(p.rout * 0.875));
       const tFall = Math.max(0, Math.round(p.trtfPs * 0.8));
-      return `# Partition Manifest: CMOS L2E Trapezoidal Driver into RC Load + E2L Schmitt Receiver
-timescale = "1ps"
-stop_time = 6000
-
-[[supply_domains]]
-name = "core"
-nominal_voltage = ${fmtFloat(p.vdd, 2)}
-vdd_net = "VDD"
-vss_net = "VSS"
-
-[profiles.cmos_drv]
-kind = "l2e"
-v_low = 0.0
-v_high = ${fmtFloat(p.vdd, 2)}
-r_out_low = ${fmtFloat(rLow, 1)}
-r_out_high = ${fmtFloat(p.rout, 1)}
-r_off = 1.0e9
-c_load = ${capSci(p.coutFf)}
-t_rise = ${Math.round(p.trtfPs)}
-t_fall = ${tFall}
-x_policy = "mid_rail"
-
-[profiles.schmitt_rx]
-kind = "e2l"
-v_il = { supply_relative = ${fmtFloat(p.vilFrac, 2)} }
-v_ih = { supply_relative = ${fmtFloat(p.vihFrac, 2)} }
-t_glitch = ${Math.round(p.glitchPs)}
-t_x_grace = ${Math.round(p.xgracePs)}
-
-[[bindings]]
-digital_port = "dut.u_clk.drv"
-direction = "l2e"
-profile = "cmos_drv"
-analog_node = "rc_node"
-supply_domain = "core"
-
-[[bindings]]
-digital_port = "dut.u_rx.sense"
-direction = "e2l"
-profile = "schmitt_rx"
-analog_node = "rc_node"
-supply_domain = "core"
-`;
-    },
-    buildJson(p) {
-      const rLow = Math.max(10, Math.round(p.rout * 0.875));
-      const tFall = Math.max(0, Math.round(p.trtfPs * 0.8));
-      return JSON.stringify(
-        {
-          timescale: "1ps",
-          stop_time: 6000,
-          supply_domains: [
-            {
-              name: "core",
-              nominal_voltage: Number(p.vdd.toFixed(2)),
-              vdd_net: "VDD",
-              vss_net: "VSS"
-            }
-          ],
-          profiles: {
-            cmos_drv: {
-              kind: "l2e",
-              v_low: 0.0,
-              v_high: Number(p.vdd.toFixed(2)),
-              r_out_low: rLow,
-              r_out_high: Math.round(p.rout),
-              r_off: 1.0e9,
-              c_load: Number(capSci(p.coutFf)),
-              t_rise: Math.round(p.trtfPs),
-              t_fall: tFall,
-              x_policy: "mid_rail"
-            },
-            schmitt_rx: {
-              kind: "e2l",
-              v_il: { supply_relative: Number(p.vilFrac.toFixed(2)) },
-              v_ih: { supply_relative: Number(p.vihFrac.toFixed(2)) },
-              t_glitch: Math.round(p.glitchPs),
-              t_x_grace: Math.round(p.xgracePs)
-            }
+      return {
+        timescale: "1ps",
+        stop_time: 6000,
+        supply_domains: [
+          {
+            name: "core",
+            nominal_voltage: Number(p.vdd.toFixed(2)),
+            vdd_net: "VDD",
+            vss_net: "VSS"
+          }
+        ],
+        profiles: {
+          cmos_drv: {
+            kind: "l2e",
+            v_low: 0.0,
+            v_high: Number(p.vdd.toFixed(2)),
+            r_out_low: rLow,
+            r_out_high: Math.round(p.rout),
+            r_off: 1.0e9,
+            c_load: Number(capSci(p.coutFf)),
+            t_rise: Math.round(p.trtfPs),
+            t_fall: tFall,
+            x_policy: "mid_rail"
           },
-          bindings: [
-            {
-              digital_port: "dut.u_clk.drv",
-              direction: "l2e",
-              profile: "cmos_drv",
-              analog_node: "rc_node",
-              supply_domain: "core"
-            },
-            {
-              digital_port: "dut.u_rx.sense",
-              direction: "e2l",
-              profile: "schmitt_rx",
-              analog_node: "rc_node",
-              supply_domain: "core"
-            }
-          ]
+          schmitt_rx: {
+            kind: "e2l",
+            v_il: { supply_relative: Number(p.vilFrac.toFixed(2)) },
+            v_ih: { supply_relative: Number(p.vihFrac.toFixed(2)) },
+            t_glitch: Math.round(p.glitchPs),
+            t_x_grace: Math.round(p.xgracePs)
+          }
         },
-        null,
-        2
-      );
+        bindings: [
+          {
+            digital_port: "dut.u_clk.drv",
+            direction: "l2e",
+            profile: "cmos_drv",
+            analog_node: "rc_node",
+            supply_domain: "core"
+          },
+          {
+            digital_port: "dut.u_rx.sense",
+            direction: "e2l",
+            profile: "schmitt_rx",
+            analog_node: "rc_node",
+            supply_domain: "core"
+          }
+        ]
+      };
     }
   },
 
@@ -147,107 +125,58 @@ supply_domain = "core"
       glitchPs: 40,
       xgracePs: 320
     },
-    buildToml(p) {
+    tomlHeader: () => "# Partition Manifest: Underdamped Rail Ringing + Crosstalk Spike vs E2L Hysteresis & Glitch Filter",
+    buildManifest(p) {
       const tFall = Math.max(0, Math.round(p.trtfPs * 0.85));
-      return `# Partition Manifest: Underdamped Rail Ringing + Crosstalk Spike vs E2L Hysteresis & Glitch Filter
-timescale = "1ps"
-stop_time = 6000
-
-[[supply_domains]]
-name = "core"
-nominal_voltage = ${fmtFloat(p.vdd, 2)}
-vdd_net = "VDD"
-vss_net = "VSS"
-
-[profiles.ring_tx]
-kind = "l2e"
-v_low = 0.0
-v_high = ${fmtFloat(p.vdd, 2)}
-r_out_low = ${fmtFloat(p.rout, 1)}
-r_out_high = ${fmtFloat(p.rout, 1)}
-r_off = 1.0e9
-c_load = ${capSci(p.coutFf)}
-t_rise = ${Math.round(p.trtfPs)}
-t_fall = ${tFall}
-x_policy = "mid_rail"
-
-[profiles.hyst_rx]
-kind = "e2l"
-v_il = { supply_relative = ${fmtFloat(p.vilFrac, 2)} }
-v_ih = { supply_relative = ${fmtFloat(p.vihFrac, 2)} }
-t_glitch = ${Math.round(p.glitchPs)}
-t_x_grace = ${Math.round(p.xgracePs)}
-
-[[bindings]]
-digital_port = "dut.u_tx.drv"
-direction = "l2e"
-profile = "ring_tx"
-analog_node = "ring_bus"
-supply_domain = "core"
-
-[[bindings]]
-digital_port = "dut.u_rx.clean"
-direction = "e2l"
-profile = "hyst_rx"
-analog_node = "ring_bus"
-supply_domain = "core"
-`;
-    },
-    buildJson(p) {
-      const tFall = Math.max(0, Math.round(p.trtfPs * 0.85));
-      return JSON.stringify(
-        {
-          timescale: "1ps",
-          stop_time: 6000,
-          supply_domains: [
-            {
-              name: "core",
-              nominal_voltage: Number(p.vdd.toFixed(2)),
-              vdd_net: "VDD",
-              vss_net: "VSS"
-            }
-          ],
-          profiles: {
-            ring_tx: {
-              kind: "l2e",
-              v_low: 0.0,
-              v_high: Number(p.vdd.toFixed(2)),
-              r_out_low: Math.round(p.rout),
-              r_out_high: Math.round(p.rout),
-              r_off: 1.0e9,
-              c_load: Number(capSci(p.coutFf)),
-              t_rise: Math.round(p.trtfPs),
-              t_fall: tFall,
-              x_policy: "mid_rail"
-            },
-            hyst_rx: {
-              kind: "e2l",
-              v_il: { supply_relative: Number(p.vilFrac.toFixed(2)) },
-              v_ih: { supply_relative: Number(p.vihFrac.toFixed(2)) },
-              t_glitch: Math.round(p.glitchPs),
-              t_x_grace: Math.round(p.xgracePs)
-            }
+      return {
+        timescale: "1ps",
+        stop_time: 6000,
+        supply_domains: [
+          {
+            name: "core",
+            nominal_voltage: Number(p.vdd.toFixed(2)),
+            vdd_net: "VDD",
+            vss_net: "VSS"
+          }
+        ],
+        profiles: {
+          ring_tx: {
+            kind: "l2e",
+            v_low: 0.0,
+            v_high: Number(p.vdd.toFixed(2)),
+            r_out_low: Math.round(p.rout),
+            r_out_high: Math.round(p.rout),
+            r_off: 1.0e9,
+            c_load: Number(capSci(p.coutFf)),
+            t_rise: Math.round(p.trtfPs),
+            t_fall: tFall,
+            x_policy: "mid_rail"
           },
-          bindings: [
-            {
-              digital_port: "dut.u_tx.drv",
-              direction: "l2e",
-              profile: "ring_tx",
-              analog_node: "ring_bus",
-              supply_domain: "core"
-            },
-            {
-              digital_port: "dut.u_rx.clean",
-              direction: "e2l",
-              profile: "hyst_rx",
-              analog_node: "ring_bus",
-              supply_domain: "core"
-            }
-          ]
+          hyst_rx: {
+            kind: "e2l",
+            v_il: { supply_relative: Number(p.vilFrac.toFixed(2)) },
+            v_ih: { supply_relative: Number(p.vihFrac.toFixed(2)) },
+            t_glitch: Math.round(p.glitchPs),
+            t_x_grace: Math.round(p.xgracePs)
+          }
         },
-        null,
-        2
-      );
+        bindings: [
+          {
+            digital_port: "dut.u_tx.drv",
+            direction: "l2e",
+            profile: "ring_tx",
+            analog_node: "ring_bus",
+            supply_domain: "core"
+          },
+          {
+            digital_port: "dut.u_rx.clean",
+            direction: "e2l",
+            profile: "hyst_rx",
+            analog_node: "ring_bus",
+            supply_domain: "core"
+          }
+        ]
+      };
     }
   },
 
@@ -264,97 +193,53 @@ supply_domain = "core"
       glitchPs: 30,
       xgracePs: 450
     },
-    buildToml(p) {
+    tomlHeader: () => "# Partition Manifest: Bidirectional Open-Drain I2C/SMBus Pin with Pull-Up & Contention",
+    buildManifest(p) {
       const tFall = Math.max(0, Math.round(p.trtfPs * 0.7));
-      return `# Partition Manifest: Bidirectional Open-Drain I2C/SMBus Pin with Pull-Up & Contention
-timescale = "1ps"
-stop_time = 8000
-
-[[supply_domains]]
-name = "io"
-nominal_voltage = ${fmtFloat(p.vdd, 2)}
-vdd_net = "VDDIO"
-vss_net = "VSSIO"
-
-[profiles.i2c_sda]
-kind = "bidir"
-mode = "open_drain"
-
-[profiles.i2c_sda.driver]
-v_low = 0.0
-v_high = ${fmtFloat(p.vdd, 2)}
-r_out_low = ${fmtFloat(p.rout, 1)}
-r_out_high = ${fmtFloat(p.rout, 1)}
-r_off = 1.0e9
-c_load = ${capSci(p.coutFf)}
-t_rise = ${Math.round(p.trtfPs)}
-t_fall = ${tFall}
-x_policy = "hold_previous"
-
-[profiles.i2c_sda.receiver]
-v_il = { supply_relative = ${fmtFloat(p.vilFrac, 2)} }
-v_ih = { supply_relative = ${fmtFloat(p.vihFrac, 2)} }
-t_glitch = ${Math.round(p.glitchPs)}
-t_x_grace = ${Math.round(p.xgracePs)}
-
-[[bindings]]
-digital_port = "dut.u_i2c.sda"
-direction = "bidir"
-profile = "i2c_sda"
-analog_node = "sda"
-supply_domain = "io"
-`;
-    },
-    buildJson(p) {
-      const tFall = Math.max(0, Math.round(p.trtfPs * 0.7));
-      return JSON.stringify(
-        {
-          timescale: "1ps",
-          stop_time: 8000,
-          supply_domains: [
-            {
-              name: "io",
-              nominal_voltage: Number(p.vdd.toFixed(2)),
-              vdd_net: "VDDIO",
-              vss_net: "VSSIO"
+      return {
+        timescale: "1ps",
+        stop_time: 8000,
+        supply_domains: [
+          {
+            name: "io",
+            nominal_voltage: Number(p.vdd.toFixed(2)),
+            vdd_net: "VDDIO",
+            vss_net: "VSSIO"
+          }
+        ],
+        profiles: {
+          i2c_sda: {
+            kind: "bidir",
+            mode: "open_drain",
+            driver: {
+              v_low: 0.0,
+              v_high: Number(p.vdd.toFixed(2)),
+              r_out_low: Math.round(p.rout),
+              r_out_high: Math.round(p.rout),
+              r_off: 1.0e9,
+              c_load: Number(capSci(p.coutFf)),
+              t_rise: Math.round(p.trtfPs),
+              t_fall: tFall,
+              x_policy: "hold_previous"
+            },
+            receiver: {
+              v_il: { supply_relative: Number(p.vilFrac.toFixed(2)) },
+              v_ih: { supply_relative: Number(p.vihFrac.toFixed(2)) },
+              t_glitch: Math.round(p.glitchPs),
+              t_x_grace: Math.round(p.xgracePs)
             }
-          ],
-          profiles: {
-            i2c_sda: {
-              kind: "bidir",
-              mode: "open_drain",
-              driver: {
-                v_low: 0.0,
-                v_high: Number(p.vdd.toFixed(2)),
-                r_out_low: Math.round(p.rout),
-                r_out_high: Math.round(p.rout),
-                r_off: 1.0e9,
-                c_load: Number(capSci(p.coutFf)),
-                t_rise: Math.round(p.trtfPs),
-                t_fall: tFall,
-                x_policy: "hold_previous"
-              },
-              receiver: {
-                v_il: { supply_relative: Number(p.vilFrac.toFixed(2)) },
-                v_ih: { supply_relative: Number(p.vihFrac.toFixed(2)) },
-                t_glitch: Math.round(p.glitchPs),
-                t_x_grace: Math.round(p.xgracePs)
-              }
-            }
-          },
-          bindings: [
-            {
-              digital_port: "dut.u_i2c.sda",
-              direction: "bidir",
-              profile: "i2c_sda",
-              analog_node: "sda",
-              supply_domain: "io"
-            }
-          ]
+          }
         },
-        null,
-        2
-      );
+        bindings: [
+          {
+            digital_port: "dut.u_i2c.sda",
+            direction: "bidir",
+            profile: "i2c_sda",
+            analog_node: "sda",
+            supply_domain: "io"
+          }
+        ]
+      };
     }
   },
 
@@ -371,206 +256,109 @@ supply_domain = "io"
       glitchPs: 25,
       xgracePs: 400
     },
-    buildToml(p, repaired = false) {
-      const vLowCore = repaired ? 0.0 : Number(p.vdd.toFixed(2));
-      const vHighCore = repaired ? Number(p.vdd.toFixed(2)) : 0.0;
-      const senseDomain = repaired ? "io" : "core";
-      const trimBNode = repaired ? "vctrl_cal_b" : "vctrl_cal";
-      const headerComment = repaired
+    tomlHeader: (repaired) =>
+      repaired
         ? "# Repaired Dual-Supply Partition Manifest (1.2 V Core + 3.3 V I/O, ERC Clean)"
-        : "# Intentional Mixed-Signal Boundary Bugs: (1) inverted L2E rails, (2) 3.3V receiver bound to 1.2V core, (3) two L2E drivers on vctrl_cal";
-      return `${headerComment}
-timescale = "1ps"
-stop_time = 6000
-
-[[supply_domains]]
-name = "core"
-nominal_voltage = ${fmtFloat(p.vdd, 2)}
-vdd_net = "VDDCORE"
-vss_net = "VSSCORE"
-
-[[supply_domains]]
-name = "io"
-nominal_voltage = 3.30
-vdd_net = "VDDIO"
-vss_net = "VSSIO"
-
-[profiles.pll_lock_drv]
-kind = "l2e"
-v_low = ${fmtFloat(vLowCore, 2)}
-v_high = ${fmtFloat(vHighCore, 2)}
-r_out_low = ${fmtFloat(p.rout, 1)}
-r_out_high = ${fmtFloat(p.rout, 1)}
-r_off = 1.0e9
-c_load = ${capSci(p.coutFf)}
-t_rise = ${Math.round(p.trtfPs)}
-t_fall = ${Math.max(0, Math.round(p.trtfPs * 0.9))}
-x_policy = "hold_previous"
-
-[profiles.core_lock_rx]
-kind = "e2l"
-v_il = { supply_relative = ${fmtFloat(p.vilFrac, 2)} }
-v_ih = { supply_relative = ${fmtFloat(p.vihFrac, 2)} }
-t_glitch = ${Math.round(p.glitchPs)}
-t_x_grace = ${Math.round(p.xgracePs)}
-
-[profiles.io_ref_rx]
-kind = "e2l"
-v_il = { fixed = 0.90 }
-v_ih = { supply_relative = 0.50 }
-t_glitch = ${Math.round(p.glitchPs)}
-t_x_grace = ${Math.round(p.xgracePs)}
-
-[profiles.cal_trim_drv]
-kind = "l2e"
-v_low = 0.0
-v_high = 3.30
-r_out_low = 150.0
-r_out_high = 150.0
-r_off = 1.0e9
-c_load = 6.00e-13
-t_rise = 120
-t_fall = 120
-
-[[bindings]]
-digital_port = "dut.u_pll.lock"
-direction = "l2e"
-profile = "pll_lock_drv"
-analog_node = "pll_lock_net"
-supply_domain = "core"
-
-[[bindings]]
-digital_port = "dut.u_pll.lock_mon"
-direction = "e2l"
-profile = "core_lock_rx"
-analog_node = "pll_lock_net"
-supply_domain = "core"
-
-[[bindings]]
-digital_port = "dut.u_io.sense_err"
-direction = "e2l"
-profile = "io_ref_rx"
-analog_node = "vctrl_cal"
-supply_domain = "${senseDomain}"
-
-[[bindings]]
-digital_port = "dut.u_cal.trim_a"
-direction = "l2e"
-profile = "cal_trim_drv"
-analog_node = "vctrl_cal"
-supply_domain = "io"
-
-[[bindings]]
-digital_port = "dut.u_cal.trim_b"
-direction = "l2e"
-profile = "cal_trim_drv"
-analog_node = "${trimBNode}"
-supply_domain = "io"
-`;
-    },
-    buildJson(p, repaired = false) {
+        : "# Intentional Mixed-Signal Boundary Bugs: (1) inverted L2E rails, (2) 3.3V receiver bound to 1.2V core, (3) two L2E drivers on vctrl_cal",
+    buildManifest(p, repaired = false) {
       const vLowCore = repaired ? 0.0 : Number(p.vdd.toFixed(2));
       const vHighCore = repaired ? Number(p.vdd.toFixed(2)) : 0.0;
       const senseDomain = repaired ? "io" : "core";
       const trimBNode = repaired ? "vctrl_cal_b" : "vctrl_cal";
-      return JSON.stringify(
-        {
-          timescale: "1ps",
-          stop_time: 6000,
-          supply_domains: [
-            {
-              name: "core",
-              nominal_voltage: Number(p.vdd.toFixed(2)),
-              vdd_net: "VDDCORE",
-              vss_net: "VSSCORE"
-            },
-            {
-              name: "io",
-              nominal_voltage: 3.3,
-              vdd_net: "VDDIO",
-              vss_net: "VSSIO"
-            }
-          ],
-          profiles: {
-            pll_lock_drv: {
-              kind: "l2e",
-              v_low: vLowCore,
-              v_high: vHighCore,
-              r_out_low: Math.round(p.rout),
-              r_out_high: Math.round(p.rout),
-              r_off: 1.0e9,
-              c_load: Number(capSci(p.coutFf)),
-              t_rise: Math.round(p.trtfPs),
-              t_fall: Math.max(0, Math.round(p.trtfPs * 0.9)),
-              x_policy: "hold_previous"
-            },
-            core_lock_rx: {
-              kind: "e2l",
-              v_il: { supply_relative: Number(p.vilFrac.toFixed(2)) },
-              v_ih: { supply_relative: Number(p.vihFrac.toFixed(2)) },
-              t_glitch: Math.round(p.glitchPs),
-              t_x_grace: Math.round(p.xgracePs)
-            },
-            io_ref_rx: {
-              kind: "e2l",
-              v_il: { fixed: 0.9 },
-              v_ih: { supply_relative: 0.5 },
-              t_glitch: Math.round(p.glitchPs),
-              t_x_grace: Math.round(p.xgracePs)
-            },
-            cal_trim_drv: {
-              kind: "l2e",
-              v_low: 0.0,
-              v_high: 3.3,
-              r_out_low: 150.0,
-              r_out_high: 150.0,
-              r_off: 1.0e9,
-              c_load: 6.0e-13,
-              t_rise: 120,
-              t_fall: 120
-            }
+      return {
+        timescale: "1ps",
+        stop_time: 6000,
+        supply_domains: [
+          {
+            name: "core",
+            nominal_voltage: Number(p.vdd.toFixed(2)),
+            vdd_net: "VDDCORE",
+            vss_net: "VSSCORE"
           },
-          bindings: [
-            {
-              digital_port: "dut.u_pll.lock",
-              direction: "l2e",
-              profile: "pll_lock_drv",
-              analog_node: "pll_lock_net",
-              supply_domain: "core"
-            },
-            {
-              digital_port: "dut.u_pll.lock_mon",
-              direction: "e2l",
-              profile: "core_lock_rx",
-              analog_node: "pll_lock_net",
-              supply_domain: "core"
-            },
-            {
-              digital_port: "dut.u_io.sense_err",
-              direction: "e2l",
-              profile: "io_ref_rx",
-              analog_node: "vctrl_cal",
-              supply_domain: senseDomain
-            },
-            {
-              digital_port: "dut.u_cal.trim_a",
-              direction: "l2e",
-              profile: "cal_trim_drv",
-              analog_node: "vctrl_cal",
-              supply_domain: "io"
-            },
-            {
-              digital_port: "dut.u_cal.trim_b",
-              direction: "l2e",
-              profile: "cal_trim_drv",
-              analog_node: trimBNode,
-              supply_domain: "io"
-            }
-          ]
+          {
+            name: "io",
+            nominal_voltage: 3.3,
+            vdd_net: "VDDIO",
+            vss_net: "VSSIO"
+          }
+        ],
+        profiles: {
+          pll_lock_drv: {
+            kind: "l2e",
+            v_low: vLowCore,
+            v_high: vHighCore,
+            r_out_low: Math.round(p.rout),
+            r_out_high: Math.round(p.rout),
+            r_off: 1.0e9,
+            c_load: Number(capSci(p.coutFf)),
+            t_rise: Math.round(p.trtfPs),
+            t_fall: Math.max(0, Math.round(p.trtfPs * 0.9)),
+            x_policy: "hold_previous"
+          },
+          core_lock_rx: {
+            kind: "e2l",
+            v_il: { supply_relative: Number(p.vilFrac.toFixed(2)) },
+            v_ih: { supply_relative: Number(p.vihFrac.toFixed(2)) },
+            t_glitch: Math.round(p.glitchPs),
+            t_x_grace: Math.round(p.xgracePs)
+          },
+          io_ref_rx: {
+            kind: "e2l",
+            v_il: { fixed: 0.9 },
+            v_ih: { supply_relative: 0.5 },
+            t_glitch: Math.round(p.glitchPs),
+            t_x_grace: Math.round(p.xgracePs)
+          },
+          cal_trim_drv: {
+            kind: "l2e",
+            v_low: 0.0,
+            v_high: 3.3,
+            r_out_low: 150.0,
+            r_out_high: 150.0,
+            r_off: 1.0e9,
+            c_load: 6.0e-13,
+            t_rise: 120,
+            t_fall: 120
+          }
         },
-        null,
-        2
-      );
+        bindings: [
+          {
+            digital_port: "dut.u_pll.lock",
+            direction: "l2e",
+            profile: "pll_lock_drv",
+            analog_node: "pll_lock_net",
+            supply_domain: "core"
+          },
+          {
+            digital_port: "dut.u_pll.lock_mon",
+            direction: "e2l",
+            profile: "core_lock_rx",
+            analog_node: "pll_lock_net",
+            supply_domain: "core"
+          },
+          {
+            digital_port: "dut.u_io.sense_err",
+            direction: "e2l",
+            profile: "io_ref_rx",
+            analog_node: "vctrl_cal",
+            supply_domain: senseDomain
+          },
+          {
+            digital_port: "dut.u_cal.trim_a",
+            direction: "l2e",
+            profile: "cal_trim_drv",
+            analog_node: "vctrl_cal",
+            supply_domain: "io"
+          },
+          {
+            digital_port: "dut.u_cal.trim_b",
+            direction: "l2e",
+            profile: "cal_trim_drv",
+            analog_node: trimBNode,
+            supply_domain: "io"
+          }
+        ]
+      };
     }
   }
 };
@@ -726,10 +514,11 @@ function syncSlidersFromParams() {
 
 function generateManifestFromState() {
   const preset = PRESETS[state.presetKey];
+  const manifest = preset.buildManifest(state.params, state.ercRepaired);
   if (state.manifestFormat === "json") {
-    return preset.buildJson(state.params, state.ercRepaired);
+    return JSON.stringify(manifest, null, 2);
   }
-  return preset.buildToml(state.params, state.ercRepaired);
+  return `${preset.tomlHeader(state.ercRepaired)}\n${toToml(manifest)}`;
 }
 
 function currentTabBuffer() {

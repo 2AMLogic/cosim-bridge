@@ -10,7 +10,8 @@ use cosim_bridge::boundary::{Boundary, Port, PortDirection, Supply, Thresholds};
 use cosim_bridge::connect::Logic;
 use cosim_bridge::manifest::{Code, Limits, Manifest, Report};
 use cosim_bridge::scheduler::{
-    AnalogEngine, AnalogStep, Coordinator, Crossing, DigitalEngine, Options,
+    AnalogEngine, AnalogResult, AnalogStep, Coordinator, Crossing, DigitalEngine, DigitalStatus,
+    Options,
 };
 use std::collections::BTreeSet;
 
@@ -276,13 +277,14 @@ impl Ramp {
 impl AnalogEngine for Ramp {
     type Checkpoint = ();
 
-    fn initialize(&mut self, _: &[Logic]) {
+    fn initialize(&mut self, _: &[Logic]) -> AnalogResult<()> {
         self.boundary
             .initialize_inputs(&Self::nodes(0), &[CORE])
             .unwrap();
+        Ok(())
     }
 
-    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
         let thresholds = self.boundary.thresholds(0, CORE).unwrap();
         let reached = |at_fs| {
             let q = Self::nodes(at_fs)[0];
@@ -297,7 +299,7 @@ impl AnalogEngine for Ramp {
             .sample(self.time_fs, &Self::nodes(self.time_fs), &[CORE])
             .unwrap();
         self.crossings.extend(landing);
-        AnalogStep {
+        Ok(AnalogStep {
             reached_fs: self.time_fs,
             crossings: landing
                 .map(|tick_fs| Crossing {
@@ -308,12 +310,14 @@ impl AnalogEngine for Ramp {
                 .collect(),
             jumps: Vec::new(),
             right_limit_pending: false,
-        }
+        })
     }
 
     fn add_breakpoint(&mut self, _: u64) {}
 
-    fn apply_outputs(&mut self, _: u64, _: &[Logic]) {}
+    fn apply_outputs(&mut self, _: u64, _: &[Logic]) -> AnalogResult<()> {
+        Ok(())
+    }
 
     fn comparator_levels(&self) -> Vec<Logic> {
         self.boundary.levels()
@@ -335,7 +339,9 @@ impl DigitalEngine for Watcher {
         None
     }
 
-    fn run_until(&mut self, _: u64, _: impl FnMut(u64)) {}
+    fn run_until(&mut self, _: u64, _: impl FnMut(u64)) -> DigitalStatus {
+        DigitalStatus::Running
+    }
 
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
         self.shown.push((at_fs, inputs[0]));
@@ -450,10 +456,11 @@ type State = [f64; 5];
 fn solve(mut a: [[f64; 5]; 5], mut b: State) -> State {
     // The matrix is diagonally dominant, so no pivoting is needed.
     for k in 0..5 {
+        let pivot = a[k];
         for i in k + 1..5 {
-            let factor = a[i][k] / a[k][k];
-            for j in k..5 {
-                a[i][j] -= factor * a[k][j];
+            let factor = a[i][k] / pivot[k];
+            for (value, &coefficient) in a[i][k..].iter_mut().zip(&pivot[k..]) {
+                *value -= factor * coefficient;
             }
             b[i] -= factor * b[k];
         }
@@ -532,22 +539,23 @@ impl Divider {
 impl AnalogEngine for Divider {
     type Checkpoint = ();
 
-    fn initialize(&mut self, outputs: &[Logic]) {
+    fn initialize(&mut self, outputs: &[Logic]) -> AnalogResult<()> {
         self.boundary.initialize_outputs(outputs).unwrap();
         // The operating point: no current in any capacitor, so the leak
         // holds x at 0 V and each plate is at its driver's voltage.
         let sources = self.sources(0);
         self.state = [0.0; 5];
-        for k in 0..4 {
-            self.state[k + 1] = sources[k].1 / sources[k].0;
+        for (voltage, (conductance, current)) in self.state[1..].iter_mut().zip(sources) {
+            *voltage = current / conductance;
         }
         self.above = true;
         self.boundary
             .initialize_inputs(&Self::nodes(self.state), &[VREF])
             .unwrap();
+        Ok(())
     }
 
-    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
         assert_eq!(from_fs, self.time_fs);
         let mut crossings = Vec::new();
         while self.time_fs < until_fs && crossings.is_empty() {
@@ -577,19 +585,20 @@ impl AnalogEngine for Divider {
         self.boundary
             .sample(self.time_fs, &Self::nodes(self.state), &[VREF])
             .unwrap();
-        AnalogStep {
+        Ok(AnalogStep {
             reached_fs: self.time_fs,
             crossings,
             jumps: Vec::new(),
             right_limit_pending: false,
-        }
+        })
     }
 
     fn add_breakpoint(&mut self, _: u64) {}
 
-    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
+    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> AnalogResult<()> {
         let driven = self.boundary.apply_outputs(at_fs, outputs).unwrap();
         self.breakpoints.extend(driven.breakpoints);
+        Ok(())
     }
 
     fn comparator_levels(&self) -> Vec<Logic> {
@@ -624,9 +633,13 @@ impl DigitalEngine for Register {
         EDGES.get(self.edges).copied()
     }
 
-    fn run_until(&mut self, until_fs: u64, mut request_breakpoint: impl FnMut(u64)) {
+    fn run_until(
+        &mut self,
+        until_fs: u64,
+        mut request_breakpoint: impl FnMut(u64),
+    ) -> DigitalStatus {
         let Some(edge) = self.next_event_fs().filter(|&edge| edge <= until_fs) else {
-            return;
+            return DigitalStatus::Running;
         };
         if self.edges == 0 {
             self.dac = 0b1000;
@@ -647,6 +660,7 @@ impl DigitalEngine for Register {
         self.codes.push(self.dac);
         request_breakpoint(edge);
         request_breakpoint(edge + RAMP);
+        DigitalStatus::Running
     }
 
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {

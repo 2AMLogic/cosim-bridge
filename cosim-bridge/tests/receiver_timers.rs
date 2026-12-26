@@ -19,7 +19,8 @@
 use cosim_bridge::connect::e2l::{E2lReceiver, Parameters, Sample, Threshold};
 use cosim_bridge::connect::Logic;
 use cosim_bridge::scheduler::{
-    AnalogEngine, AnalogStep, Coordinator, DigitalEngine, Options, RunSummary,
+    AnalogEngine, AnalogResult, AnalogStep, Coordinator, DigitalEngine, DigitalStatus, Options,
+    RunSummary, StopReason,
 };
 use std::cell::RefCell;
 use std::fmt;
@@ -119,7 +120,7 @@ impl AnalogEngine for Pin {
     /// The node is a scripted voltage, so its operating point is the first
     /// corner whatever the drivers stamp: the receiver takes it as its
     /// region from tick zero.
-    fn initialize(&mut self, outputs: &[Logic]) {
+    fn initialize(&mut self, outputs: &[Logic]) -> AnalogResult<()> {
         self.trace.log(format!("drive 0 {outputs:?}"));
         self.applied.push((0, outputs.to_vec()));
         self.receiver
@@ -129,11 +130,12 @@ impl AnalogEngine for Pin {
                 v_ss: V_SS,
             })
             .unwrap();
+        Ok(())
     }
 
     /// Stop at the next waveform corner, where the node changes, or at the
     /// end of the proposal, and sample the node there.
-    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
         assert_eq!(from_fs, self.time_fs);
         self.advances.push((from_fs, until_fs));
         let reached_fs = self
@@ -145,22 +147,23 @@ impl AnalogEngine for Pin {
         self.time_fs = reached_fs;
         self.trace.log(format!("advance {from_fs}->{reached_fs}"));
         self.observe(reached_fs);
-        AnalogStep {
+        Ok(AnalogStep {
             reached_fs,
             crossings: Vec::new(),
             jumps: Vec::new(),
             right_limit_pending: false,
-        }
+        })
     }
 
     fn next_wakeup_fs(&self) -> Option<u64> {
         self.receiver.next_wakeup_fs()
     }
 
-    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
+    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> AnalogResult<()> {
         assert_eq!(at_fs, self.time_fs);
         self.trace.log(format!("drive {at_fs} {outputs:?}"));
         self.applied.push((at_fs, outputs.to_vec()));
+        Ok(())
     }
 
     fn comparator_levels(&self) -> Vec<Logic> {
@@ -188,7 +191,9 @@ impl DigitalEngine for Feedback {
         None
     }
 
-    fn run_until(&mut self, _: u64, _: impl FnMut(u64)) {}
+    fn run_until(&mut self, _: u64, _: impl FnMut(u64)) -> DigitalStatus {
+        DigitalStatus::Running
+    }
 
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
         self.trace.log(format!("level {at_fs} {inputs:?}"));
@@ -261,6 +266,7 @@ fn a_glitch_expiry_drives_the_analog_side_before_the_next_advance() {
         run.summary,
         RunSummary {
             final_fs: 100,
+            stop_reason: StopReason::StopTick,
             commits: 3,
             crossings: 0,
             initial_solves: 1
@@ -350,6 +356,7 @@ fn only_the_final_level_of_a_tick_reaches_the_digital_side() {
             run.summary,
             RunSummary {
                 final_fs: 100,
+                stop_reason: StopReason::StopTick,
                 commits: 3,
                 crossings: 0,
                 initial_solves: 1
@@ -436,6 +443,7 @@ fn a_node_outside_the_band_at_the_operating_point_is_reported_at_tick_zero() {
         run.summary,
         RunSummary {
             final_fs: 100,
+            stop_reason: StopReason::StopTick,
             commits: 1,
             crossings: 0,
             initial_solves: 2

@@ -43,7 +43,8 @@ use cosim_bridge::connect::e2l::{self, E2lReceiver, Sample, Threshold};
 use cosim_bridge::connect::l2e::{self, L2eDriver, XPolicy};
 use cosim_bridge::connect::Logic;
 use cosim_bridge::scheduler::{
-    AnalogEngine, AnalogStep, Coordinator, Crossing, DigitalEngine, Options, RunSummary,
+    AnalogEngine, AnalogResult, AnalogStep, Coordinator, Crossing, DigitalEngine, DigitalStatus,
+    Options, RunSummary,
 };
 use cosim_bridge::trace::{
     AnalogProbe, AnalogTrace, DigitalProbe, DigitalTrace, Quantity, RawEncoding, RecordingAnalog,
@@ -112,7 +113,11 @@ impl DigitalEngine for DelayedInverter {
         self.pending.map(|(tick_fs, _)| tick_fs)
     }
 
-    fn run_until(&mut self, until_fs: u64, mut request_breakpoint: impl FnMut(u64)) {
+    fn run_until(
+        &mut self,
+        until_fs: u64,
+        mut request_breakpoint: impl FnMut(u64),
+    ) -> DigitalStatus {
         if let Some((tick_fs, level)) = self.pending.filter(|(tick_fs, _)| *tick_fs <= until_fs) {
             self.pending = None;
             self.output = level;
@@ -121,6 +126,7 @@ impl DigitalEngine for DelayedInverter {
             request_breakpoint(tick_fs);
             request_breakpoint(tick_fs + RAMP_FS);
         }
+        DigitalStatus::Running
     }
 
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
@@ -247,7 +253,7 @@ impl RcOscillator {
 impl AnalogEngine for RcOscillator {
     type Checkpoint = ();
 
-    fn initialize(&mut self, outputs: &[Logic]) {
+    fn initialize(&mut self, outputs: &[Logic]) -> AnalogResult<()> {
         self.driver.initialize(outputs[0]).unwrap();
         self.voltage = 0.0;
         self.time_fs = 0;
@@ -261,9 +267,10 @@ impl AnalogEngine for RcOscillator {
             })
             .unwrap();
         self.report(0);
+        Ok(())
     }
 
-    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
         assert_eq!(from_fs, self.time_fs);
         let (start_fs, end_fs) = self.ramp;
         let ramping = start_fs <= from_fs && from_fs < end_fs;
@@ -306,17 +313,17 @@ impl AnalogEngine for RcOscillator {
         self.receiver
             .sample(reached_fs, self.sample(), |_, _| {})
             .unwrap();
-        AnalogStep {
+        Ok(AnalogStep {
             reached_fs,
             crossings,
             jumps: Vec::new(),
             right_limit_pending: false,
-        }
+        })
     }
 
     fn add_breakpoint(&mut self, _: u64) {}
 
-    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
+    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> AnalogResult<()> {
         assert_eq!(at_fs, self.time_fs);
         let mut corners = Vec::new();
         self.driver
@@ -331,6 +338,7 @@ impl AnalogEngine for RcOscillator {
         self.slope = (to.voltage - from.voltage) / (end_fs - start_fs) as f64;
         self.ramps.push((start_fs, end_fs));
         self.report(at_fs);
+        Ok(())
     }
 
     fn comparator_levels(&self) -> Vec<Logic> {

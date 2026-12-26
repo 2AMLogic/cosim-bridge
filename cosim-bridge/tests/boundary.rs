@@ -9,7 +9,8 @@ use cosim_bridge::connect::l2e;
 use cosim_bridge::connect::Logic;
 use cosim_bridge::manifest::{Code, Direction, E2lProfile, Limits, Manifest, Profile, Report};
 use cosim_bridge::scheduler::{
-    AnalogEngine, AnalogStep, Coordinator, DigitalEngine, Options, RunSummary,
+    AnalogEngine, AnalogResult, AnalogStep, Coordinator, DigitalEngine, DigitalStatus, Options,
+    RunSummary,
 };
 use cosim_bridge::trace::{DigitalProbe, RecordingDigital, Timescale};
 use std::f64::consts::LN_2;
@@ -246,11 +247,12 @@ impl DigitalEngine for Design {
         self.next_clock
     }
 
-    fn run_until(&mut self, until_fs: u64, _request_breakpoint: impl FnMut(u64)) {
+    fn run_until(&mut self, until_fs: u64, _request_breakpoint: impl FnMut(u64)) -> DigitalStatus {
         while let Some(tick) = self.next_clock.filter(|&tick| tick <= until_fs) {
             self.next_clock = Some(tick + PERIOD);
             self.count += 1;
         }
+        DigitalStatus::Running
     }
 
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
@@ -281,7 +283,7 @@ struct Plant {
 impl AnalogEngine for Plant {
     type Checkpoint = ();
 
-    fn initialize(&mut self, outputs: &[Logic]) {
+    fn initialize(&mut self, outputs: &[Logic]) -> AnalogResult<()> {
         self.boundary.initialize_outputs(outputs).unwrap();
         self.voltages = vec![0.0; MIXED_NODES.len()];
         self.voltages[COMP] = comp_voltage(0);
@@ -289,9 +291,10 @@ impl AnalogEngine for Plant {
         self.boundary
             .initialize_inputs(&self.voltages, &self.supplies)
             .unwrap();
+        Ok(())
     }
 
-    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
         assert_eq!(from_fs, self.time_fs);
         let stamps = self.boundary.stamps_at(from_fs).unwrap();
         for node in (0..MIXED_NODES.len()).filter(|&node| node != COMP) {
@@ -315,19 +318,19 @@ impl AnalogEngine for Plant {
         self.boundary
             .sample(until_fs, &self.voltages, &self.supplies)
             .unwrap();
-        AnalogStep {
+        Ok(AnalogStep {
             reached_fs: until_fs,
             crossings: Vec::new(),
             jumps: Vec::new(),
             right_limit_pending: false,
-        }
+        })
     }
 
     fn add_breakpoint(&mut self, at_fs: u64) {
         assert_eq!(at_fs, self.time_fs);
     }
 
-    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
+    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> AnalogResult<()> {
         assert_eq!(at_fs, self.time_fs);
         let driven = self.boundary.apply_outputs(at_fs, outputs).unwrap();
         assert!(
@@ -335,6 +338,7 @@ impl AnalogEngine for Plant {
             "only the edge itself, no ramp"
         );
         self.drives.push((at_fs, outputs.to_vec()));
+        Ok(())
     }
 
     fn comparator_levels(&self) -> Vec<Logic> {
@@ -609,12 +613,17 @@ impl DigitalEngine for Pwm {
         self.next_clock
     }
 
-    fn run_until(&mut self, until_fs: u64, mut request_breakpoint: impl FnMut(u64)) {
+    fn run_until(
+        &mut self,
+        until_fs: u64,
+        mut request_breakpoint: impl FnMut(u64),
+    ) -> DigitalStatus {
         while let Some(tick) = self.next_clock.filter(|&tick| tick <= until_fs) {
             self.next_clock = Some(tick + HALF_LIFE_FS);
             self.code ^= 1;
             request_breakpoint(tick);
         }
+        DigitalStatus::Running
     }
 
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
@@ -642,15 +651,16 @@ struct RcFilter {
 impl AnalogEngine for RcFilter {
     type Checkpoint = ();
 
-    fn initialize(&mut self, outputs: &[Logic]) {
+    fn initialize(&mut self, outputs: &[Logic]) -> AnalogResult<()> {
         self.boundary.initialize_outputs(outputs).unwrap();
         // The capacitor is built at 0 V: prescribed, not solved.
         self.boundary
             .initialize_inputs(&[0.0], &self.supplies)
             .unwrap();
+        Ok(())
     }
 
-    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
         assert_eq!(from_fs, self.time_fs);
         let source = self.boundary.stamps_at(from_fs).unwrap().on(0)[0].voltage;
         let decay = (-((until_fs - from_fs) as f64) / self.tau_fs).exp();
@@ -660,19 +670,19 @@ impl AnalogEngine for RcFilter {
         self.boundary
             .sample(until_fs, &[self.voltage], &self.supplies)
             .unwrap();
-        AnalogStep {
+        Ok(AnalogStep {
             reached_fs: until_fs,
             crossings: Vec::new(),
             jumps: Vec::new(),
             right_limit_pending: false,
-        }
+        })
     }
 
     fn add_breakpoint(&mut self, at_fs: u64) {
         assert_eq!(at_fs, self.time_fs);
     }
 
-    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
+    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> AnalogResult<()> {
         assert_eq!(at_fs, self.time_fs);
         let driven = self.boundary.apply_outputs(at_fs, outputs).unwrap();
         assert_eq!(driven.breakpoints, [at_fs]);
@@ -682,6 +692,7 @@ impl AnalogEngine for RcFilter {
             _ => panic!("nonbinary DAC bit {outputs:?}"),
         };
         self.drives.push((at_fs, code));
+        Ok(())
     }
 
     fn comparator_levels(&self) -> Vec<Logic> {

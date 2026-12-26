@@ -66,8 +66,15 @@
 //! number of advances that moved time and equals the coordinator's commit
 //! count. The point at a jump tick is the incoming one, contract 4.4 keeps
 //! it: an engine reports the right-hand state through the jump report, not
-//! as a sample of that tick. The schema version stays 2, since an engine
-//! without jumps produces the sidecar it always did.
+//! as a sample of that tick.
+//!
+//! # End of a run
+//!
+//! A design finish includes all changes of its last time step and the
+//! analog point at that tick, even at tick zero. A failed run publishes
+//! no bundle. [`StreamingBundle`] discards the staged output and
+//! [`RecordingAnalog`] marks its trace so [`write_bundle`] refuses it.
+//! The traces remain available for inspection after a scheduler error.
 //!
 //! # Determinism
 //!
@@ -76,7 +83,7 @@
 //! optional `$date` section and the rawfile's `Date:` line holds the Unix
 //! epoch. Identical inputs therefore give byte-identical files.
 //!
-//! # Sidecar schema, version 2
+//! # Sidecar schema, version 3
 //!
 //! `summary.json` is one object with these members, in this order:
 //!
@@ -86,6 +93,7 @@
 //! | `schema_version` | the integer [`SUMMARY_SCHEMA_VERSION`] |
 //! | `manifest_sha256` | 64 lower-case hexadecimal digits |
 //! | `final_fs` | last tick of the run |
+//! | `stop_reason` | `stop_tick` or `design_finished` at `final_fs` |
 //! | `step_count` | analog advances that moved time and were kept |
 //! | `breakpoint_count` | distinct ticks registered as breakpoints |
 //! | `rollback_count` | checkpoint restores |
@@ -96,13 +104,16 @@
 //! `timescale` is `1fs` or `1ps` and `encoding` is `ascii` or `binary`.
 //! `variable_count` counts `time` as the rawfile header does. Every other
 //! number is a nonnegative integer. A change to a member's name, meaning or
-//! position raises the version: version 2 added `initial_solve_count`.
+//! position raises the version. Version 2 added `initial_solve_count` and
+//! version 3 added `stop_reason`.
 //!
 //! The counts are those of the [`AnalogTrace`], which [`RecordingAnalog`]
 //! fills.
 
 use crate::connect::Logic;
-use crate::scheduler::{AnalogEngine, AnalogStep, DigitalEngine};
+use crate::scheduler::{
+    AnalogEngine, AnalogResult, AnalogStep, DigitalEngine, DigitalStatus, StopReason,
+};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{self, Write};
@@ -119,7 +130,7 @@ pub const SUMMARY_FILE: &str = "summary.json";
 /// The sidecar's `schema` member.
 pub const SUMMARY_SCHEMA: &str = "cosim-bridge.trace-summary";
 /// The sidecar's `schema_version` member.
-pub const SUMMARY_SCHEMA_VERSION: u32 = 2;
+pub const SUMMARY_SCHEMA_VERSION: u32 = 3;
 
 const FS_PER_SECOND: f64 = 1.0e15;
 
@@ -235,6 +246,15 @@ pub enum Error {
     UnknownSignal(usize),
     /// A streamed run stopped with a scheduler error.
     Scheduler(crate::scheduler::Error),
+    /// The coordinator aborted this recording before it could be published.
+    FailedRun,
+    /// A trace contains data later than the design's finish.
+    AfterFinish {
+        /// Reported finish tick.
+        finish_fs: u64,
+        /// Last tick present in either trace.
+        last_fs: u64,
+    },
     /// A bundle file could not be written.
     Io(io::Error),
 }
@@ -261,6 +281,11 @@ impl fmt::Display for Error {
             }
             Self::UnknownSignal(index) => write!(f, "the trace holds no signal {index}"),
             Self::Scheduler(error) => error.fmt(f),
+            Self::FailedRun => write!(f, "cannot publish a bundle from a failed run"),
+            Self::AfterFinish { finish_fs, last_fs } => write!(
+                f,
+                "trace extends to {last_fs} fs after the design finished at {finish_fs} fs"
+            ),
             Self::Io(error) => write!(f, "trace bundle could not be written: {error}"),
         }
     }
@@ -387,6 +412,7 @@ pub struct DigitalTrace {
     changes: Vec<(u64, usize)>,
     values: Vec<Logic>,
     last_fs: u64,
+    finish_fs: Option<u64>,
 }
 
 impl DigitalTrace {
@@ -617,6 +643,7 @@ pub struct AnalogTrace {
     rollbacks: u64,
     initial_solves: u64,
     now_fs: u64,
+    failed: bool,
 }
 
 impl AnalogTrace {
@@ -643,6 +670,7 @@ impl AnalogTrace {
             rollbacks: 0,
             initial_solves: 0,
             now_fs: 0,
+            failed: false,
         })
     }
 
@@ -881,6 +909,8 @@ pub struct Summary {
     pub manifest_sha256: [u8; 32],
     /// Last tick of the run.
     pub final_fs: u64,
+    /// Why the run ended at [`Self::final_fs`].
+    pub stop_reason: StopReason,
     /// Analog advances that moved time and were kept.
     pub step_count: u64,
     /// Distinct ticks registered as breakpoints.
@@ -904,7 +934,7 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// The sidecar document: schema version 2, members in schema order, two
+    /// The sidecar document: schema version 3, members in schema order, two
     /// spaces of indentation and a final newline.
     pub fn to_json(&self) -> String {
         let digest: String = self
@@ -919,6 +949,7 @@ impl Summary {
                 "  \"schema_version\": {version},\n",
                 "  \"manifest_sha256\": \"{digest}\",\n",
                 "  \"final_fs\": {final_fs},\n",
+                "  \"stop_reason\": \"{stop_reason}\",\n",
                 "  \"step_count\": {steps},\n",
                 "  \"breakpoint_count\": {breakpoints},\n",
                 "  \"rollback_count\": {rollbacks},\n",
@@ -941,6 +972,10 @@ impl Summary {
             version = SUMMARY_SCHEMA_VERSION,
             digest = digest,
             final_fs = self.final_fs,
+            stop_reason = match self.stop_reason {
+                StopReason::StopTick => "stop_tick",
+                StopReason::DesignFinished => "design_finished",
+            },
             steps = self.step_count,
             breakpoints = self.breakpoint_count,
             rollbacks = self.rollback_count,
@@ -1132,9 +1167,13 @@ impl<D: DigitalEngine + DigitalProbe> DigitalEngine for RecordingDigital<D> {
         self.inner.next_event_fs()
     }
 
-    fn run_until(&mut self, until_fs: u64, request_breakpoint: impl FnMut(u64)) {
-        self.inner.run_until(until_fs, request_breakpoint);
+    fn run_until(&mut self, until_fs: u64, request_breakpoint: impl FnMut(u64)) -> DigitalStatus {
+        let status = self.inner.run_until(until_fs, request_breakpoint);
         self.capture(until_fs);
+        if let DigitalStatus::Finished { tick_fs } = status {
+            self.trace.finish_fs = Some(tick_fs);
+        }
+        status
     }
 
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
@@ -1232,13 +1271,13 @@ impl<A: AnalogEngine + AnalogProbe> RecordingAnalog<A> {
 impl<A: AnalogEngine + AnalogProbe> AnalogEngine for RecordingAnalog<A> {
     type Checkpoint = (A::Checkpoint, Mark);
 
-    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
-        let step = self.inner.advance(from_fs, until_fs);
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
+        let step = self.inner.advance(from_fs, until_fs)?;
         self.capture();
         if step.reached_fs != from_fs {
             self.trace.step(step.reached_fs);
         }
-        step
+        Ok(step)
     }
 
     fn add_breakpoint(&mut self, at_fs: u64) {
@@ -1247,15 +1286,22 @@ impl<A: AnalogEngine + AnalogProbe> AnalogEngine for RecordingAnalog<A> {
         self.capture();
     }
 
-    fn initialize(&mut self, outputs: &[Logic]) {
-        self.inner.initialize(outputs);
+    fn initialize(&mut self, outputs: &[Logic]) -> AnalogResult<()> {
+        self.inner.initialize(outputs)?;
         self.capture();
         self.trace.initial_solve();
+        Ok(())
     }
 
-    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) {
-        self.inner.apply_outputs(at_fs, outputs);
+    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> AnalogResult<()> {
+        self.inner.apply_outputs(at_fs, outputs)?;
         self.capture();
+        Ok(())
+    }
+
+    fn run_failed(&mut self) {
+        self.trace.failed = true;
+        self.inner.run_failed();
     }
 
     fn comparator_levels(&self) -> Vec<Logic> {
@@ -1634,10 +1680,11 @@ mod tests {
     }
 
     #[test]
-    fn the_sidecar_is_schema_version_2_in_a_fixed_member_order() {
+    fn the_sidecar_is_schema_version_3_in_a_fixed_member_order() {
         let summary = Summary {
             manifest_sha256: sha256(b"abc"),
             final_fs: 45_000_123,
+            stop_reason: StopReason::StopTick,
             step_count: 17,
             breakpoint_count: 8,
             rollback_count: 4,
@@ -1653,9 +1700,10 @@ mod tests {
             summary.to_json(),
             r#"{
   "schema": "cosim-bridge.trace-summary",
-  "schema_version": 2,
+  "schema_version": 3,
   "manifest_sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
   "final_fs": 45000123,
+  "stop_reason": "stop_tick",
   "step_count": 17,
   "breakpoint_count": 8,
   "rollback_count": 4,
@@ -1694,7 +1742,9 @@ mod tests {
             None
         }
 
-        fn run_until(&mut self, _: u64, _: impl FnMut(u64)) {}
+        fn run_until(&mut self, _: u64, _: impl FnMut(u64)) -> DigitalStatus {
+            DigitalStatus::Running
+        }
 
         fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
             self.driven.push((at_fs, inputs.to_vec()));
@@ -1792,18 +1842,19 @@ mod tests {
     impl AnalogEngine for Solving {
         type Checkpoint = ();
 
-        fn initialize(&mut self, _: &[Logic]) {
+        fn initialize(&mut self, _: &[Logic]) -> AnalogResult<()> {
             self.solves += 1;
             self.points.push((0, self.solves as f64));
+            Ok(())
         }
 
-        fn advance(&mut self, _: u64, _: u64) -> AnalogStep {
+        fn advance(&mut self, _: u64, _: u64) -> AnalogResult<AnalogStep> {
             unreachable!("this engine is only initialised")
         }
 
         fn add_breakpoint(&mut self, _: u64) {}
 
-        fn apply_outputs(&mut self, _: u64, _: &[Logic]) {
+        fn apply_outputs(&mut self, _: u64, _: &[Logic]) -> AnalogResult<()> {
             unreachable!("the trait default must not stand in for the initialisation")
         }
 
@@ -1834,8 +1885,8 @@ mod tests {
         let mut engine = Solving::default();
         engine.points.push((0, -1.0));
         let mut analog = RecordingAnalog::new(engine).unwrap();
-        analog.initialize(&[]);
-        analog.initialize(&[]);
+        analog.initialize(&[]).unwrap();
+        analog.initialize(&[]).unwrap();
         let (engine, trace) = analog.finish().unwrap();
         assert_eq!(engine.solves, 2);
         assert_eq!(trace.initial_solve_count(), 2);
@@ -1901,19 +1952,19 @@ mod tests {
     impl AnalogEngine for Jumping {
         type Checkpoint = ();
 
-        fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogStep {
+        fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
             self.calls.push((from_fs, until_fs));
             if !self.jumped && (self.settle || from_fs == until_fs) {
                 // The phase call: the jump, before any step and with no
                 // point of its own.
                 self.jumped = true;
                 self.level = Logic::One;
-                return AnalogStep {
+                return Ok(AnalogStep {
                     reached_fs: from_fs,
                     crossings: Vec::new(),
                     jumps: vec![Self::jump(from_fs)],
                     right_limit_pending: false,
-                };
+                });
             }
             let (reached_fs, pending) = match (self.settle, self.jumped) {
                 (false, false) => (10, true),
@@ -1921,7 +1972,7 @@ mod tests {
             };
             self.samples
                 .push((reached_fs, f64::from(u8::from(self.jumped))));
-            AnalogStep {
+            Ok(AnalogStep {
                 reached_fs,
                 crossings: if pending {
                     vec![Crossing {
@@ -1933,12 +1984,14 @@ mod tests {
                 },
                 jumps: Vec::new(),
                 right_limit_pending: pending,
-            }
+            })
         }
 
         fn add_breakpoint(&mut self, _: u64) {}
 
-        fn apply_outputs(&mut self, _: u64, _: &[Logic]) {}
+        fn apply_outputs(&mut self, _: u64, _: &[Logic]) -> AnalogResult<()> {
+            Ok(())
+        }
 
         fn comparator_levels(&self) -> Vec<Logic> {
             vec![self.level]

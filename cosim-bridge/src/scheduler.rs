@@ -111,7 +111,7 @@
 //! - **Termination.** Under contract sections 4.8 and 5.2, a digital
 //!   `$finish` ends the run after the current time step. The final outputs
 //!   still reach the analog engine. An analog failure ends the run with
-//!   the engine's diagnosis and the last fully committed tick, if any.
+//!   the engine's diagnosis and the last synchronized tick, if any.
 //! - **Initialisation.** Before the first advance, the coordinator brings
 //!   both engines to one consistent state at tick zero, in the order
 //!   [section 4.5 of the co-simulation
@@ -412,11 +412,6 @@ pub trait AnalogEngine {
     /// Return the solution to the tick and state of `checkpoint`. Registered
     /// breakpoints stay registered.
     fn restore(&mut self, checkpoint: Self::Checkpoint);
-
-    /// The coordinator aborted the run, possibly after a successful
-    /// advance whose landing it could not commit. Recorders use this
-    /// notification to prevent publication of the incomplete run.
-    fn run_failed(&mut self) {}
 }
 
 /// Coordinator limits and time base.
@@ -453,7 +448,7 @@ pub enum StopReason {
 /// What one [`Coordinator::run_to`] call did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunSummary {
-    /// Tick both engines are at on return.
+    /// Final analog tick. The digital engine settles only on its precision grid.
     pub final_fs: u64,
     /// Why the run stopped at this tick.
     pub stop_reason: StopReason,
@@ -474,7 +469,8 @@ pub struct RunSummary {
 pub enum Error {
     /// An analog operation failed before the tick could be committed.
     AnalogFailure {
-        /// Last fully settled tick, or `None` during initialisation.
+        /// Last tick at which both engines and their boundary updates were
+        /// committed, or `None` during initialisation.
         last_committed_fs: Option<u64>,
         /// The engine's diagnosis, verbatim.
         diagnosis: String,
@@ -633,7 +629,8 @@ impl std::error::Error for Error {}
 pub struct Coordinator {
     options: Options,
     now_fs: u64,
-    initialised: bool,
+    /// Last completed exchange, which can trail the analog cursor.
+    last_synchronized_fs: Option<u64>,
     stop_reason: StopReason,
     pending_breakpoints: BTreeSet<u64>,
     /// Output vector the analog side was last given.
@@ -656,7 +653,7 @@ impl Coordinator {
         Self {
             options,
             now_fs: 0,
-            initialised: false,
+            last_synchronized_fs: None,
             stop_reason: StopReason::StopTick,
             pending_breakpoints: BTreeSet::new(),
             outputs: Vec::new(),
@@ -680,9 +677,13 @@ impl Coordinator {
         self
     }
 
-    /// The last committed tick, or zero before initialisation.
+    /// The last committed analog landing, or zero before initialisation.
     pub fn now_fs(&self) -> u64 {
         self.now_fs
+    }
+
+    pub(crate) fn stop_reason(&self) -> StopReason {
+        self.stop_reason
     }
 
     /// Run both engines to `stop_fs`, never stepping either past the earliest
@@ -707,17 +708,6 @@ impl Coordinator {
         digital: &mut D,
         analog: &mut A,
         stop_fs: u64,
-        committed: impl FnMut(&mut D, &mut A) -> Result<(), E>,
-    ) -> Result<RunSummary, E> {
-        self.run(digital, analog, stop_fs, committed)
-            .inspect_err(|_| analog.run_failed())
-    }
-
-    fn run<D: DigitalEngine, A: AnalogEngine, E: From<Error>>(
-        &mut self,
-        digital: &mut D,
-        analog: &mut A,
-        stop_fs: u64,
         mut committed: impl FnMut(&mut D, &mut A) -> Result<(), E>,
     ) -> Result<RunSummary, E> {
         let mut summary = RunSummary {
@@ -730,18 +720,20 @@ impl Coordinator {
         if stop_fs <= self.now_fs || self.stop_reason == StopReason::DesignFinished {
             return Ok(summary);
         }
-        if !self.initialised {
-            summary.initial_solves = self.initialise(digital, analog)?;
-            self.initialised = true;
+        if self.last_synchronized_fs.is_none() {
+            let (solves, status) = self.initialise(digital, analog)?;
+            summary.initial_solves = solves;
+            self.complete_exchange(0, status);
             committed(digital, analog)?;
         }
         while self.now_fs < stop_fs && self.stop_reason != StopReason::DesignFinished {
             let horizon_fs = self.horizon_fs(digital, analog, stop_fs)?;
             let from_fs = self.now_fs;
+            let last_synchronized_fs = self.last_synchronized_fs;
             let checkpoint = analog.checkpoint();
             let passed = analog
                 .advance(from_fs, horizon_fs)
-                .map_err(analog_failure(Some(from_fs)))?;
+                .map_err(analog_failure(last_synchronized_fs))?;
             check_step(&passed, from_fs, horizon_fs, false)?;
             if passed.reached_fs == from_fs {
                 // A jump after the settle at from_fs: the engine returned
@@ -757,12 +749,12 @@ impl Coordinator {
                 committed(digital, analog)?;
                 continue;
             }
-            let step = land(analog, checkpoint, from_fs, passed)?;
+            let step = land(analog, checkpoint, from_fs, passed, last_synchronized_fs)?;
             let step = if step.right_limit_pending {
                 let tick_fs = step.reached_fs;
                 let done = analog
                     .advance(tick_fs, tick_fs)
-                    .map_err(analog_failure(Some(from_fs)))?;
+                    .map_err(analog_failure(last_synchronized_fs))?;
                 check_step(&done, tick_fs, tick_fs, true)?;
                 AnalogStep {
                     jumps: done.jumps,
@@ -792,7 +784,7 @@ impl Coordinator {
     }
 
     /// Bring both engines to one consistent state at tick zero and return
-    /// the number of initial-state solves it took, in the order
+    /// the solve count and settled digital status. Follow the order
     /// [section 4.5 of the co-simulation
     /// contract](https://github.com/2AMLogic/capsaicin/blob/7cce265/docs/specs/mixed-signal-cosim.md#45-initialisation-d8)
     /// fixes: the digital side settles tick zero on its own, its inputs at
@@ -807,13 +799,13 @@ impl Coordinator {
         &mut self,
         digital: &mut D,
         analog: &mut A,
-    ) -> Result<u32, Error> {
+    ) -> Result<(u32, DigitalStatus), Error> {
         let limit = self.options.max_initial_solves.get();
         if self.power_on.iter().any(|&level| level != Logic::X) {
             self.levels.clone_from(&self.power_on);
             digital.drive_inputs(0, &self.levels);
         }
-        self.run_digital(digital, analog, 0)?;
+        let mut status = self.run_digital(digital, analog, 0)?;
         let mut solves = 0;
         loop {
             self.outputs = digital.outputs();
@@ -823,17 +815,17 @@ impl Coordinator {
             solves += 1;
             // Even a finish at power-on needs the solved point for the
             // final output stamps. No new input batch follows a finish.
-            if self.stop_reason == StopReason::DesignFinished {
-                return Ok(solves);
+            if matches!(status, DigitalStatus::Finished { .. }) {
+                return Ok((solves, status));
             }
             let levels = analog.comparator_levels();
             if levels != self.levels {
                 self.levels = levels;
                 digital.drive_inputs(0, &self.levels);
-                self.run_digital(digital, analog, 0)?;
+                status = self.run_digital(digital, analog, 0)?;
             }
             if digital.outputs() == self.outputs {
-                return Ok(solves);
+                return Ok((solves, status));
             }
             if solves >= limit {
                 return Err(Error::InitialisationLimit { limit });
@@ -848,22 +840,21 @@ impl Coordinator {
         digital: &mut D,
         analog: &mut A,
         now_fs: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<DigitalStatus, Error> {
         let status = digital.run_until(now_fs, |at_fs| {
             if at_fs <= now_fs || self.pending_breakpoints.insert(at_fs) {
                 analog.add_breakpoint(at_fs);
             }
         });
-        if let DigitalStatus::Finished { tick_fs } = status {
-            if tick_fs != now_fs {
-                return Err(Error::FinishTickMismatch {
+        match status {
+            DigitalStatus::Finished { tick_fs } if tick_fs != now_fs => {
+                Err(Error::FinishTickMismatch {
                     expected_fs: now_fs,
                     tick_fs,
-                });
+                })
             }
-            self.stop_reason = StopReason::DesignFinished;
+            _ => Ok(status),
         }
-        Ok(())
     }
 
     fn horizon_fs<D: DigitalEngine, A: AnalogEngine>(
@@ -923,18 +914,26 @@ impl Coordinator {
                 digital.drive_inputs(now_fs, &self.levels);
             }
         }
-        self.run_digital(digital, analog, now_fs)?;
+        let status = self.run_digital(digital, analog, now_fs)?;
         let outputs = digital.outputs();
         if outputs != self.outputs {
             self.outputs = outputs;
             analog
                 .apply_outputs(now_fs, &self.outputs)
-                .map_err(analog_failure(Some(self.now_fs)))?;
+                .map_err(analog_failure(self.last_synchronized_fs))?;
             if self.pending_fs.is_none() && analog.comparator_levels() != self.levels {
                 self.pending_fs = Some(self.grid_after(now_fs));
             }
         }
+        self.complete_exchange(now_fs, status);
         Ok(())
+    }
+
+    fn complete_exchange(&mut self, tick_fs: u64, status: DigitalStatus) {
+        self.last_synchronized_fs = Some(tick_fs);
+        if matches!(status, DigitalStatus::Finished { .. }) {
+            self.stop_reason = StopReason::DesignFinished;
+        }
     }
 
     /// The first tick of the precision grid at or after `tick_fs`.
@@ -1061,6 +1060,7 @@ fn land<A: AnalogEngine>(
     checkpoint: Option<A::Checkpoint>,
     from_fs: u64,
     passed: AnalogStep,
+    last_synchronized_fs: Option<u64>,
 ) -> Result<AnalogStep, Error> {
     let Some(tick_fs) = landing_fs(&passed) else {
         return Ok(passed);
@@ -1077,7 +1077,7 @@ fn land<A: AnalogEngine>(
     analog.restore(checkpoint);
     let again = analog
         .advance(from_fs, tick_fs)
-        .map_err(analog_failure(Some(from_fs)))?;
+        .map_err(analog_failure(last_synchronized_fs))?;
     check_step(&again, from_fs, tick_fs, false)?;
     if again.reached_fs != tick_fs
         || again.crossings != passed.crossings
@@ -2809,6 +2809,30 @@ mod tests {
                 diagnosis: "solver stalled on 0..10".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn failures_after_an_off_grid_landing_report_the_last_exchange() {
+        for (from_fs, until_fs) in [(17, 20), (17, 18), (18, 18)] {
+            let mut digital = MockDigital::new(&[10, 20], toggled_output);
+            let mut analog = MockAnalog::new(1)
+                .with_crossings(&[(17, 0), (18, 0)])
+                .with_pending_at(&[18])
+                .speculative()
+                .checkpointable();
+            analog.fail_advance = Some((from_fs, until_fs));
+            let mut coordinator = Coordinator::new(ps(10));
+            assert_eq!(
+                coordinator.run_to(&mut digital, &mut analog, 20),
+                Err(Error::AnalogFailure {
+                    last_committed_fs: Some(10),
+                    diagnosis: format!("solver stalled on {from_fs}..{until_fs}"),
+                })
+            );
+            assert_eq!(coordinator.now_fs(), 17);
+            assert_eq!(digital.run, [0, 0, 10]);
+            assert_eq!(digital.driven, [(0, x())]);
+        }
     }
 
     #[test]

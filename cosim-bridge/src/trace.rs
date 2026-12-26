@@ -24,9 +24,10 @@
 //!   counts, written as JSON under a fixed, versioned schema.
 //! - **Recording.** [`RecordingDigital`] and [`RecordingAnalog`] wrap the two
 //!   engines of a [`Coordinator`](crate::scheduler::Coordinator) run and fill
-//!   the two traces in memory. [`write_bundle`]
-//!   then writes `trace.vcd`, `trace.raw` and `summary.json` into one
-//!   directory. [`StreamingBundle`] writes committed intervals during the run.
+//!   the two traces in memory. [`write_bundle`] uses the coordinator's
+//!   result with those traces or traces collected directly to write
+//!   `trace.vcd`, `trace.raw` and `summary.json` into one directory.
+//!   [`StreamingBundle`] writes committed intervals during the run.
 //!
 //! # Picosecond timestamps
 //!
@@ -73,7 +74,7 @@
 //! A design finish includes all changes of its last time step and the
 //! analog point at that tick, even at tick zero. A failed run publishes
 //! no bundle. [`StreamingBundle`] discards the staged output and
-//! [`RecordingAnalog`] marks its trace so [`write_bundle`] refuses it.
+//! [`write_bundle`] returns the scheduler error before staging any files.
 //! The traces remain available for inspection after a scheduler error.
 //!
 //! # Determinism
@@ -244,14 +245,12 @@ pub enum Error {
     },
     /// A change named a signal the trace does not hold.
     UnknownSignal(usize),
-    /// A streamed run stopped with a scheduler error.
+    /// The coordinator stopped with a scheduler error.
     Scheduler(crate::scheduler::Error),
-    /// The coordinator aborted this recording before it could be published.
-    FailedRun,
-    /// A trace contains data later than the design's finish.
-    AfterFinish {
-        /// Reported finish tick.
-        finish_fs: u64,
+    /// A trace extends beyond the reported end of the run.
+    TracePastEnd {
+        /// Reported final tick.
+        final_fs: u64,
         /// Last tick present in either trace.
         last_fs: u64,
     },
@@ -281,10 +280,9 @@ impl fmt::Display for Error {
             }
             Self::UnknownSignal(index) => write!(f, "the trace holds no signal {index}"),
             Self::Scheduler(error) => error.fmt(f),
-            Self::FailedRun => write!(f, "cannot publish a bundle from a failed run"),
-            Self::AfterFinish { finish_fs, last_fs } => write!(
+            Self::TracePastEnd { final_fs, last_fs } => write!(
                 f,
-                "trace extends to {last_fs} fs after the design finished at {finish_fs} fs"
+                "trace extends to {last_fs} fs after the run ended at {final_fs} fs"
             ),
             Self::Io(error) => write!(f, "trace bundle could not be written: {error}"),
         }
@@ -412,7 +410,6 @@ pub struct DigitalTrace {
     changes: Vec<(u64, usize)>,
     values: Vec<Logic>,
     last_fs: u64,
-    finish_fs: Option<u64>,
 }
 
 impl DigitalTrace {
@@ -643,7 +640,6 @@ pub struct AnalogTrace {
     rollbacks: u64,
     initial_solves: u64,
     now_fs: u64,
-    failed: bool,
 }
 
 impl AnalogTrace {
@@ -670,7 +666,6 @@ impl AnalogTrace {
             rollbacks: 0,
             initial_solves: 0,
             now_fs: 0,
-            failed: false,
         })
     }
 
@@ -1170,9 +1165,6 @@ impl<D: DigitalEngine + DigitalProbe> DigitalEngine for RecordingDigital<D> {
     fn run_until(&mut self, until_fs: u64, request_breakpoint: impl FnMut(u64)) -> DigitalStatus {
         let status = self.inner.run_until(until_fs, request_breakpoint);
         self.capture(until_fs);
-        if let DigitalStatus::Finished { tick_fs } = status {
-            self.trace.finish_fs = Some(tick_fs);
-        }
         status
     }
 
@@ -1297,11 +1289,6 @@ impl<A: AnalogEngine + AnalogProbe> AnalogEngine for RecordingAnalog<A> {
         self.inner.apply_outputs(at_fs, outputs)?;
         self.capture();
         Ok(())
-    }
-
-    fn run_failed(&mut self) {
-        self.trace.failed = true;
-        self.inner.run_failed();
     }
 
     fn comparator_levels(&self) -> Vec<Logic> {

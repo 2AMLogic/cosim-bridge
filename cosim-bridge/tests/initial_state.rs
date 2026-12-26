@@ -949,15 +949,13 @@ fn both_bundles_open_at_the_solved_point_and_count_the_solves() {
     };
 
     let (mut digital, mut analog) = engines();
-    Coordinator::new(Options::default())
-        .run_to(&mut digital, &mut analog, STOP_FS)
-        .unwrap();
+    let run = Coordinator::new(Options::default()).run_to(&mut digital, &mut analog, STOP_FS);
     let (_, digital) = digital.finish().unwrap();
     let (node, analog) = analog.finish().unwrap();
     assert_eq!(node.solved, [expected]);
     assert_eq!(kept_points(&analog).len(), 2);
     let batch_dir = bundle_dir("batch");
-    let written = write_bundle(&batch_dir, &digital, &analog, manifest, format).unwrap();
+    let written = write_bundle(&batch_dir, &digital, &analog, run, manifest, format).unwrap();
 
     let stream_dir = bundle_dir("stream");
     let (digital, analog) = engines();

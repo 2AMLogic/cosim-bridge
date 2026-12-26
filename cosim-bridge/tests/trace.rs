@@ -20,6 +20,7 @@ use cosim_bridge::trace::{
 };
 use std::collections::BTreeSet;
 use std::fs;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -154,6 +155,7 @@ impl DigitalProbe for Clock {
 struct Pin {
     driver: L2eDriver,
     fail_advance_at: Option<u64>,
+    fail_drive_at: Option<u64>,
     receiver: E2lReceiver,
     speculative: bool,
     time_fs: u64,
@@ -224,6 +226,7 @@ impl Pin {
         let mut pin = Self {
             driver,
             fail_advance_at: None,
+            fail_drive_at: None,
             receiver,
             speculative,
             time_fs: 0,
@@ -360,6 +363,9 @@ impl AnalogEngine for Pin {
 
     fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> AnalogResult<()> {
         assert_eq!(at_fs, self.time_fs);
+        if self.fail_drive_at == Some(at_fs) {
+            return Err("final drive refused".to_owned());
+        }
         let mut corners = Vec::new();
         self.driver
             .drive(at_fs, outputs[0], |tick_fs| corners.push(tick_fs))
@@ -460,7 +466,15 @@ fn bundle(run: &Run, name: &str, timescale: Timescale, raw_encoding: RawEncoding
         timescale,
         raw_encoding,
     };
-    let summary = write_bundle(&dir, &run.digital, &run.analog, MANIFEST, options).unwrap();
+    let summary = write_bundle(
+        &dir,
+        &run.digital,
+        &run.analog,
+        Ok(run.summary),
+        MANIFEST,
+        options,
+    )
+    .unwrap();
     let mut names: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -1121,7 +1135,8 @@ fn both_bundles_end_after_the_finishing_time_step() {
                 .unwrap();
             let (clock, digital) = digital.finish().unwrap();
             let (pin, analog) = analog.finish().unwrap();
-            let summary = write_bundle(&dir, &digital, &analog, MANIFEST, options).unwrap();
+            let summary =
+                write_bundle(&dir, &digital, &analog, Ok(run), MANIFEST, options).unwrap();
             (run, clock, pin, summary)
         };
 
@@ -1147,6 +1162,77 @@ fn both_bundles_end_after_the_finishing_time_step() {
         let raw = read_raw(&fs::read(dir.join(RAW_FILE)).unwrap());
         assert_eq!(raw.ticks().last(), Some(&HALF_PERIOD_FS));
     }
+}
+
+#[test]
+fn batch_publication_rejects_a_failed_finish_with_a_direct_analog_trace() {
+    let dir = bundle_dir("failed-finish-direct-analog");
+    let mut clock = Clock::new();
+    clock.finish_fs = Some(HALF_PERIOD_FS);
+    let mut digital = RecordingDigital::new(clock, &["drive"], &["sense"]).unwrap();
+    let mut pin = Pin::new(false);
+    pin.fail_drive_at = Some(HALF_PERIOD_FS);
+    // The ramp-end breakpoint lands before the first digital grid tick.
+    let mut coordinator = Coordinator::new(Options {
+        precision_fs: NonZeroU64::new(HALF_PERIOD_FS).unwrap(),
+        ..Options::default()
+    });
+    let run = coordinator.run_to(&mut digital, &mut pin, STOP_FS);
+    let expected = SchedulerError::AnalogFailure {
+        last_committed_fs: Some(0),
+        diagnosis: "final drive refused".to_owned(),
+    };
+    assert_eq!(run.as_ref().unwrap_err(), &expected);
+    assert_eq!(coordinator.now_fs(), T_RISE_FS);
+
+    let (_, digital) = digital.finish().unwrap();
+    let variables = pin.variables();
+    let variables: Vec<_> = variables
+        .iter()
+        .map(|(name, quantity)| (name.as_str(), *quantity))
+        .collect();
+    let mut analog = AnalogTrace::new(&variables).unwrap();
+    pin.drain_samples(|tick, values| analog.sample(tick, values).unwrap());
+    assert_eq!(digital.last_fs(), HALF_PERIOD_FS);
+    assert_eq!(analog.points().last().unwrap().0, HALF_PERIOD_FS);
+    assert!(matches!(
+        write_bundle(&dir, &digital, &analog, run, MANIFEST, BundleOptions::default()),
+        Err(TraceError::Scheduler(error)) if error == expected
+    ));
+    assert!(!dir.exists());
+}
+
+#[test]
+fn batch_publication_reports_a_finish_with_a_direct_digital_trace() {
+    let dir = bundle_dir("finish-direct-digital");
+    let mut clock = Clock::new();
+    clock.finish_fs = Some(HALF_PERIOD_FS);
+    let mut analog = RecordingAnalog::new(Pin::new(false)).unwrap();
+    let run = Coordinator::new(Options::default())
+        .run_to(&mut clock, &mut analog, STOP_FS)
+        .unwrap();
+    let mut digital = DigitalTrace::new();
+    let edges = digital.add_signal("edges", &[Logic::Zero; 2]).unwrap();
+    clock.drain_internal_events(|tick, _, value| digital.change(tick, edges, value).unwrap());
+    let (_, analog) = analog.finish().unwrap();
+
+    assert_eq!(run.stop_reason, StopReason::DesignFinished);
+    assert_eq!(digital.last_fs(), run.final_fs);
+    let summary = write_bundle(
+        &dir,
+        &digital,
+        &analog,
+        Ok(run),
+        MANIFEST,
+        BundleOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(summary.stop_reason, StopReason::DesignFinished);
+    assert_eq!(summary.final_fs, HALF_PERIOD_FS);
+    let json: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join(SUMMARY_FILE)).unwrap()).unwrap();
+    assert_eq!(json["stop_reason"], "design_finished");
+    assert_eq!(json["final_fs"], HALF_PERIOD_FS);
 }
 
 #[test]
@@ -1223,10 +1309,8 @@ fn neither_bundle_publishes_a_failed_solve_or_advance() {
                 );
                 assert!(stream.finish().is_err());
             } else {
-                assert_eq!(
-                    coordinator.run_to(&mut digital, &mut analog, STOP_FS),
-                    Err(expected)
-                );
+                let run = coordinator.run_to(&mut digital, &mut analog, STOP_FS);
+                assert_eq!(run.as_ref().unwrap_err(), &expected);
                 let (clock, digital) = digital.finish().unwrap();
                 let (pin, analog) = analog.finish().unwrap();
                 assert!(clock.toggles.is_empty());
@@ -1236,8 +1320,8 @@ fn neither_bundle_publishes_a_failed_solve_or_advance() {
                     assert_eq!(analog.points().last().unwrap().0, T_RISE_FS);
                 }
                 assert!(matches!(
-                    write_bundle(&dir, &digital, &analog, MANIFEST, options),
-                    Err(TraceError::FailedRun)
+                    write_bundle(&dir, &digital, &analog, run, MANIFEST, options),
+                    Err(TraceError::Scheduler(error)) if error == expected
                 ));
             }
             for name in [VCD_FILE, RAW_FILE, SUMMARY_FILE, ".cosim-bridge-staging"] {
@@ -1257,8 +1341,9 @@ fn a_rejected_landing_cannot_publish_its_sample_or_its_digital_changes() {
     let mut digital = RecordingDigital::new(clock, &["drive"], &["sense"]).unwrap();
     let mut analog = RecordingAnalog::new(Pin::new(false)).unwrap();
     let mut coordinator = Coordinator::new(Options::default());
+    let run = coordinator.run_to(&mut digital, &mut analog, STOP_FS);
     assert!(matches!(
-        coordinator.run_to(&mut digital, &mut analog, STOP_FS),
+        &run,
         Err(SchedulerError::FinishTickMismatch { .. })
     ));
     assert_eq!(coordinator.now_fs(), T_RISE_FS);
@@ -1267,8 +1352,17 @@ fn a_rejected_landing_cannot_publish_its_sample_or_its_digital_changes() {
     assert_eq!(digital.last_fs(), HALF_PERIOD_FS);
     assert_eq!(analog.now_fs(), HALF_PERIOD_FS);
     assert!(matches!(
-        write_bundle(&dir, &digital, &analog, MANIFEST, BundleOptions::default()),
-        Err(TraceError::FailedRun)
+        write_bundle(
+            &dir,
+            &digital,
+            &analog,
+            run,
+            MANIFEST,
+            BundleOptions::default()
+        ),
+        Err(TraceError::Scheduler(
+            SchedulerError::FinishTickMismatch { .. }
+        ))
     ));
     assert!(!dir.exists());
 }
@@ -1432,12 +1526,10 @@ fn both_bundles_keep_the_sample_produced_when_the_stop_tick_crossing_is_delivere
             let (_, engine, summary) = stream.finish().unwrap();
             (engine, summary)
         } else {
-            coordinator
-                .run_to(&mut digital, &mut analog, stop_fs)
-                .unwrap();
+            let run = coordinator.run_to(&mut digital, &mut analog, stop_fs);
             let (_, digital) = digital.finish().unwrap();
             let (engine, analog) = analog.finish().unwrap();
-            let summary = write_bundle(&dir, &digital, &analog, MANIFEST, options).unwrap();
+            let summary = write_bundle(&dir, &digital, &analog, run, MANIFEST, options).unwrap();
             (engine, summary)
         };
 
@@ -1452,16 +1544,42 @@ fn both_bundles_keep_the_sample_produced_when_the_stop_tick_crossing_is_delivere
     }
 }
 
+fn synthetic_run(final_fs: u64) -> RunSummary {
+    RunSummary {
+        final_fs,
+        stop_reason: StopReason::StopTick,
+        commits: 0,
+        crossings: 0,
+        initial_solves: 0,
+    }
+}
+
 #[test]
 fn the_end_tick_includes_samples_recorded_without_a_step() {
     let dir = bundle_dir("sample-end");
     let mut analog = AnalogTrace::new(&[]).unwrap();
     analog.sample(0, &[]).unwrap();
     analog.sample(12_345, &[]).unwrap();
+    assert!(matches!(
+        write_bundle(
+            &dir,
+            &DigitalTrace::new(),
+            &analog,
+            Ok(synthetic_run(12_344)),
+            MANIFEST,
+            BundleOptions::default(),
+        ),
+        Err(TraceError::TracePastEnd {
+            final_fs: 12_344,
+            last_fs: 12_345
+        })
+    ));
+    assert!(!dir.exists());
     let summary = write_bundle(
         &dir,
         &DigitalTrace::new(),
         &analog,
+        Ok(synthetic_run(12_345)),
         MANIFEST,
         BundleOptions::default(),
     )
@@ -1486,6 +1604,7 @@ fn unrepresentable_raw_times_preserve_the_previous_bundle() {
         &dir,
         &old.digital,
         &old.analog,
+        Ok(old.summary),
         MANIFEST,
         BundleOptions::default(),
     )
@@ -1512,6 +1631,7 @@ fn unrepresentable_raw_times_preserve_the_previous_bundle() {
                 &dir,
                 &DigitalTrace::new(),
                 &analog,
+                Ok(synthetic_run(*ticks.last().unwrap())),
                 b"new",
                 BundleOptions {
                     timescale: scale,
@@ -1536,6 +1656,7 @@ fn unrepresentable_raw_times_preserve_the_previous_bundle() {
         &dir,
         &DigitalTrace::new(),
         &analog,
+        Ok(synthetic_run(16_384_000_000_000_000_001)),
         b"new",
         BundleOptions {
             timescale: Timescale::Picosecond,
@@ -1551,7 +1672,15 @@ fn a_failed_replacement_restores_all_three_files() {
     let dir = bundle_dir("publish-failure");
     let old = simulate(false);
     let options = BundleOptions::default();
-    write_bundle(&dir, &old.digital, &old.analog, MANIFEST, options).unwrap();
+    write_bundle(
+        &dir,
+        &old.digital,
+        &old.analog,
+        Ok(old.summary),
+        MANIFEST,
+        options,
+    )
+    .unwrap();
     let files = || [VCD_FILE, RAW_FILE, SUMMARY_FILE].map(|name| fs::read(dir.join(name)).unwrap());
     let previous = files();
 
@@ -1562,7 +1691,16 @@ fn a_failed_replacement_restores_all_three_files() {
     fs::set_permissions(&raw, readonly).unwrap();
     let new_digital = DigitalTrace::new();
     let new_analog = AnalogTrace::new(&[]).unwrap();
-    let replace = || write_bundle(&dir, &new_digital, &new_analog, b"replacement", options);
+    let replace = || {
+        write_bundle(
+            &dir,
+            &new_digital,
+            &new_analog,
+            Ok(synthetic_run(0)),
+            b"replacement",
+            options,
+        )
+    };
     assert!(matches!(replace(), Err(cosim_bridge::trace::Error::Io(e))
         if e.kind() == std::io::ErrorKind::PermissionDenied));
     assert_eq!(files(), previous);

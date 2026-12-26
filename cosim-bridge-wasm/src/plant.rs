@@ -19,7 +19,7 @@ use cosim_bridge::boundary::{
 };
 use cosim_bridge::connect::bidir::Mode;
 use cosim_bridge::connect::e2l::{E2lReceiver, Sample};
-use cosim_bridge::connect::l2e::{Stamp, XPolicy};
+use cosim_bridge::connect::l2e::Stamp;
 use cosim_bridge::connect::Logic;
 use cosim_bridge::manifest::{Binding, Direction, E2lProfile, Limits, Manifest, Profile, Report};
 use cosim_bridge::scheduler::{
@@ -1093,7 +1093,6 @@ pub fn build_plant(
 
     let mut pin_timings: Vec<OutPinTiming> = Vec::new();
     let mut pin_is_bidir: Vec<bool> = Vec::new();
-    let mut pin_x_policy: Vec<XPolicy> = Vec::new();
     let mut pin_node_indices: Vec<usize> = Vec::new();
 
     for signal in boundary.outputs() {
@@ -1106,7 +1105,6 @@ pub fn build_plant(
                     t_fall_fs: p.t_fall_fs,
                 });
                 pin_is_bidir.push(false);
-                pin_x_policy.push(p.x_policy);
                 out_roles.push("l2e_out");
             }
             Profile::Bidir(p) => {
@@ -1123,7 +1121,6 @@ pub fn build_plant(
                     t_fall_fs: p.driver.t_fall_fs,
                 });
                 pin_is_bidir.push(true);
-                pin_x_policy.push(p.driver.x_policy);
                 out_roles.push("bidir_intent");
             }
             Profile::E2l(_) => unreachable!("an output is never a receiver"),
@@ -1197,21 +1194,13 @@ pub fn build_plant(
                     pin_idx: 0,
                     level: Logic::Zero,
                 });
-                if pin_x_policy[0] != XPolicy::Fault {
-                    out_events.push(ScheduledOut {
-                        tick_fs: t_x_edge,
-                        pin_idx: 0,
-                        level: Logic::X,
-                    });
-                } else {
-                    // Also trigger Fault if user explicitly switched x_policy to
-                    // `fault` to test runtime X-fault detection!
-                    out_events.push(ScheduledOut {
-                        tick_fs: t_x_edge,
-                        pin_idx: 0,
-                        level: Logic::X,
-                    });
-                }
+                // The X reaches the driver under every x_policy, including
+                // `fault`, to exercise runtime X-fault detection.
+                out_events.push(ScheduledOut {
+                    tick_fs: t_x_edge,
+                    pin_idx: 0,
+                    level: Logic::X,
+                });
                 out_events.push(ScheduledOut {
                     tick_fs: t_recover_edge,
                     pin_idx: 0,

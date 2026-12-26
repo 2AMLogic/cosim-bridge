@@ -421,7 +421,7 @@ impl Boundary {
         for (index, binding) in manifest.bindings.iter().enumerate() {
             binder.place(index, binding, manifest, &mut boundary);
         }
-        binder.unbound_inputs(ports);
+        binder.unbound_inputs();
         let report = Report::from_diagnostics(binder.diags, limits);
         if report.total > 0 {
             return Err(report);
@@ -754,13 +754,11 @@ impl Boundary {
 /// Places the bindings of a manifest while collecting what is wrong with
 /// them against the ports and nodes of a run.
 struct Binder<'a> {
+    /// The digital ports the design exposes, in the order the engine
+    /// indexes them.
+    ports: &'a [Port],
     /// Each port by name, at its first declaration.
-    ports: BTreeMap<&'a str, usize>,
-    /// Of the port at each index: what a binding of it needs to be, how it
-    /// is written, and its width.
-    claimed_by: Vec<Direction>,
-    directions: Vec<PortDirection>,
-    widths: Vec<u32>,
+    port_indices: BTreeMap<&'a str, usize>,
     /// Each node by name, at its first declaration.
     nodes: BTreeMap<&'a str, usize>,
     /// Each claimed digital bit, by port index and bit, and the binding that
@@ -775,13 +773,8 @@ struct Binder<'a> {
 impl<'a> Binder<'a> {
     fn new(ports: &'a [Port], nodes: &'a [impl AsRef<str>]) -> Self {
         let mut binder = Self {
-            ports: BTreeMap::new(),
-            claimed_by: ports
-                .iter()
-                .map(|port| port.direction.claimed_by())
-                .collect(),
-            directions: ports.iter().map(|port| port.direction).collect(),
-            widths: ports.iter().map(|port| port.width).collect(),
+            ports,
+            port_indices: BTreeMap::new(),
             nodes: BTreeMap::new(),
             claims: BTreeMap::new(),
             claimed_ports: BTreeSet::new(),
@@ -805,7 +798,7 @@ impl<'a> Binder<'a> {
                     "a port holds at least one bit",
                 );
             }
-            match binder.ports.entry(port.name.as_str()) {
+            match binder.port_indices.entry(port.name.as_str()) {
                 Entry::Vacant(entry) => {
                     entry.insert(index);
                 }
@@ -841,7 +834,7 @@ impl<'a> Binder<'a> {
         boundary: &mut Boundary,
     ) {
         let path = format!("bindings[{index}]");
-        let port = match self.ports.get(binding.digital_port.as_str()) {
+        let port = match self.port_indices.get(binding.digital_port.as_str()) {
             Some(&port) => Some(port),
             None => {
                 self.push(
@@ -853,7 +846,8 @@ impl<'a> Binder<'a> {
             }
         };
         let direction_ok = port.is_some_and(|port| {
-            let needed = self.claimed_by[port];
+            let direction = self.ports[port].direction;
+            let needed = direction.claimed_by();
             if binding.direction == needed {
                 return true;
             }
@@ -862,7 +856,7 @@ impl<'a> Binder<'a> {
                 &field(&path, "direction"),
                 format!(
                     "digital port `{}` is {}, which `{}` bindings claim, but this binding is `{}`",
-                    binding.digital_port, self.directions[port], needed, binding.direction
+                    binding.digital_port, direction, needed, binding.direction
                 ),
             );
             false
@@ -1001,7 +995,7 @@ impl<'a> Binder<'a> {
     /// The bit of the port each node of the binding is bound to, `None` for
     /// a binding without `bits`.
     fn bits(&mut self, path: &str, binding: &Binding, port: usize) -> Option<Vec<Option<u32>>> {
-        let width = u64::from(self.widths[port]);
+        let width = u64::from(self.ports[port].width);
         let Some(slice) = binding.bits else {
             if width > 1 {
                 self.push(
@@ -1211,9 +1205,9 @@ impl<'a> Binder<'a> {
     }
 
     /// Report every port the design reads that no binding claims.
-    fn unbound_inputs(&mut self, ports: &[Port]) {
-        for (index, port) in ports.iter().enumerate() {
-            if self.ports.get(port.name.as_str()) != Some(&index) {
+    fn unbound_inputs(&mut self) {
+        for (index, port) in self.ports.iter().enumerate() {
+            if self.port_indices.get(port.name.as_str()) != Some(&index) {
                 continue;
             }
             if !matches!(port.direction, PortDirection::Input | PortDirection::Inout)

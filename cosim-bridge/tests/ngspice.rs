@@ -70,12 +70,14 @@
 //!
 //! One crossing may leave no such pair: a feedback reversal cuts the
 //! trajectory off at the threshold, and an oracle a little behind never
-//! reaches it. Only where the drive heads to the armed threshold and the next
-//! drive change turns it back is the trajectory
-//! `Vs + (v - Vs) e^(-(t - t0) / tau)` extrapolated from its last point, and
-//! the crossing counted when that reaches the threshold within the time
-//! tolerance of the reversal. The stop tick is no reversal: a run that stops
-//! short of its threshold has not crossed it.
+//! reaches it. Only at a drive change the comparator itself causes (the
+//! relaxation oscillator's, from its enabling clock on), where the drive heads
+//! to the armed threshold and then turns back, is the oracle run again with the
+//! incoming drive held [`CONTINUATION_FS`] past the reversal. The crossing is
+//! counted only if that measured trajectory reaches the threshold within the
+//! time tolerance of the reversal. Nothing is extrapolated, so a circuit that
+//! levels off short of its threshold has not crossed it. Clocked reversals (PWM
+//! and SAR) and the stop tick count observed crossings alone.
 //!
 //! The bridge commits a crossing at the first tick at or after its time, so
 //! with a perfect oracle the placed time lies up to 1 fs below the bridge's
@@ -103,7 +105,7 @@
 
 mod common;
 
-use common::{Fixture, Run};
+use common::{Control, Fixture, Run};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::ErrorKind;
@@ -121,6 +123,9 @@ const RISE_FS: u64 = 1;
 const MAX_STEP_S: f64 = 1.0e-11;
 const VOLTAGE_TOLERANCE_V: f64 = 1.0e-5;
 const TIME_TOLERANCE_FS: f64 = 1_000.0;
+/// How far past a feedback reversal the oracle's continuation holds the
+/// incoming drive: beyond [`TIME_TOLERANCE_FS`].
+const CONTINUATION_FS: u64 = 2_000;
 /// A rawfile time point this close to a tick in seconds is on the tick: far
 /// above the rounding of a tick's time in seconds and far below the oracle's
 /// 0.1 fs steps after a breakpoint.
@@ -144,15 +149,26 @@ struct Segment {
     /// The source the drive change at `end_fs` turns to; none when the run
     /// stops there with the drive unchanged.
     next_v: Option<f64>,
+    /// Whether the comparator causes the drive change at `end_fs`.
+    feedback: bool,
 }
 
-/// The oracle deck: its text and what the comparison reads back from it.
-#[derive(Debug)]
+/// The oracle deck: the circuit and the drive history it replays.
+#[derive(Clone, Debug)]
 struct Deck {
-    text: String,
+    name: &'static str,
     tau_fs: f64,
+    capacitance_f: f64,
+    initial_v: f64,
     drives: Vec<(u64, f64)>,
+    /// The bridge's commit ticks, where the oracle must place a point.
+    ticks: Vec<u64>,
     stop_fs: u64,
+    /// From this tick on the comparator causes the drive changes; none when a
+    /// clock causes them all.
+    feedback_from_fs: Option<u64>,
+    /// Further circuit lines, by which a test makes the oracle's circuit differ.
+    extra: String,
 }
 
 impl Deck {
@@ -167,6 +183,30 @@ impl Deck {
             .collect();
         assert_eq!(drives[0].0, 0, "the first drive is the stamp at tick zero");
         assert!(drives.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        let ticks: BTreeSet<u64> = plant.samples.iter().map(|&(tick_fs, _)| tick_fs).collect();
+        Self {
+            name,
+            tau_fs: plant.tau_fs * capacitance_scale,
+            capacitance_f: plant.tau_fs / FS_PER_SECOND / RESISTANCE_OHM * capacitance_scale,
+            initial_v: plant.initial_voltage(),
+            drives,
+            ticks: ticks.into_iter().collect(),
+            stop_fs: fixture.stop_fs,
+            feedback_from_fs: (fixture.control == Control::Relaxation).then_some(fixture.clock_fs),
+            extra: String::new(),
+        }
+    }
+
+    /// This deck with the drive of segment `k` held past the reversal that
+    /// ends it, stopping [`CONTINUATION_FS`] after that.
+    fn continued(&self, k: usize) -> Self {
+        let mut deck = self.clone();
+        deck.stop_fs = self.drives[k + 1].0 + CONTINUATION_FS;
+        deck.drives.truncate(k + 1);
+        deck
+    }
+
+    fn text(&self) -> String {
         let pwl = |points: &[(f64, f64)]| {
             points
                 .iter()
@@ -176,40 +216,37 @@ impl Deck {
         };
         // The drive: the first code from tick zero, then a ramp out of the
         // code in force at every later tick.
-        let mut drive = vec![(0.0, drives[0].1)];
-        for &(tick_fs, volts) in &drives[1..] {
+        let mut drive = vec![(0.0, self.drives[0].1)];
+        for &(tick_fs, volts) in &self.drives[1..] {
             drive.push((seconds(tick_fs), drive.last().unwrap().1));
             drive.push((seconds(tick_fs + RISE_FS), volts));
         }
-        let ticks: BTreeSet<u64> = plant.samples.iter().map(|&(tick_fs, _)| tick_fs).collect();
-        let ticks: Vec<(f64, f64)> = ticks
-            .into_iter()
-            .map(|tick_fs| (seconds(tick_fs), 0.0))
+        let ticks: Vec<(f64, f64)> = self
+            .ticks
+            .iter()
+            .map(|&tick_fs| (seconds(tick_fs), 0.0))
             .collect();
-        let capacitance_f = plant.tau_fs / FS_PER_SECOND / RESISTANCE_OHM * capacitance_scale;
-        let text = format!(
-            "Switched RC fixture {name} replayed for the oracle\n\
+        format!(
+            "Switched RC fixture {} replayed for the oracle\n\
              V1 in 0 PWL({})\n\
              V2 ticks 0 PWL({})\n\
              R1 in nc {RESISTANCE_OHM:e}\n\
-             C1 nc 0 {capacitance_f:e} ic={}\n\
+             C1 nc 0 {:e} ic={}\n\
+             {}\
              .tran {MAX_STEP_S:e} {} 0 {MAX_STEP_S:e} uic\n\
              .control\n\
              set filetype=binary\n\
              run\n\
              .endc\n\
              .end\n",
+            self.name,
             pwl(&drive),
             pwl(&ticks),
-            plant.initial_voltage(),
-            seconds(fixture.stop_fs),
-        );
-        Self {
-            text,
-            tau_fs: plant.tau_fs * capacitance_scale,
-            drives,
-            stop_fs: fixture.stop_fs,
-        }
+            self.capacitance_f,
+            self.initial_v,
+            self.extra,
+            seconds(self.stop_fs),
+        )
     }
 
     /// The constant-source stretches of the drive, in order. A drive at the
@@ -225,6 +262,10 @@ impl Deck {
                 end_fs: self.drives.get(k + 1).map_or(self.stop_fs, |next| next.0),
                 source_v,
                 next_v: self.drives.get(k + 1).map(|next| next.1),
+                feedback: self.drives.get(k + 1).is_some_and(|next| {
+                    self.feedback_from_fs
+                        .is_some_and(|from_fs| next.0 >= from_fs)
+                }),
             })
             .collect()
     }
@@ -404,44 +445,49 @@ struct Crossing {
     rising: bool,
 }
 
-/// Where the trajectory `Vs + (v - Vs) e^(-(t - t0) / tau)` through
-/// `(time_s, volts)` reaches `threshold_v`, which the source lies beyond.
-fn place(time_s: f64, volts: f64, source_v: f64, threshold_v: f64, tau_s: f64) -> f64 {
-    time_s + tau_s * ((volts - source_v) / (threshold_v - source_v)).ln()
+/// The time in seconds at which the line from `before` to `after`, each a time
+/// and a voltage, takes `threshold_v`.
+fn interpolate(before: (f64, f64), after: (f64, f64), threshold_v: f64) -> f64 {
+    let fraction = (threshold_v - before.1) / (after.1 - before.1);
+    before.0 + fraction * (after.0 - before.0)
 }
 
-/// The crossings of `trace`, found from the trajectory's voltages alone against
+/// Whether the step from `before_v` to `after_v` trips a comparator armed to
+/// fall to, or else rise to, `threshold_v`.
+fn trips(falling: bool, before_v: f64, after_v: f64, threshold_v: f64) -> bool {
+    if falling {
+        before_v > threshold_v && after_v <= threshold_v
+    } else {
+        before_v < threshold_v && after_v >= threshold_v
+    }
+}
+
+/// The crossings of `trace`, found from measured voltages alone against
 /// thresholds `low` and `high`, armed as the bridge's comparator is: a trip arms
-/// the other threshold. The drive's `segments` only say where a reversal may
-/// have clipped a crossing.
+/// the other threshold. The drive's `segments` only say where a feedback
+/// reversal may have clipped a crossing, and `continuation` then gives the
+/// oracle's trajectory with segment `k`'s drive held past its end.
 fn oracle_crossings(
     trace: &Trace,
     segments: &[Segment],
-    tau_fs: f64,
     low: f64,
     high: f64,
+    mut continuation: impl FnMut(usize) -> Result<Raw, String>,
 ) -> Result<Vec<Crossing>, String> {
-    let tau_s = tau_fs / FS_PER_SECOND;
     let tolerance_s = TIME_TOLERANCE_FS / FS_PER_SECOND;
     let mut above = trace.above;
     let mut crossings = Vec::new();
     // The later point of the next pair to examine.
     let mut next = 1;
-    for segment in segments {
+    for (k, segment) in segments.iter().enumerate() {
         let end_s = seconds(segment.end_fs);
         while next < trace.len() && trace.times_s[next] <= end_s + TICK_MATCH_S {
-            let (before_v, after_v) = (trace.volts[next - 1], trace.volts[next]);
             let threshold_v = if above { low } else { high };
-            let reached = if above {
-                before_v > low && after_v <= low
-            } else {
-                before_v < high && after_v >= high
-            };
-            if reached {
-                let (before_s, after_s) = (trace.times_s[next - 1], trace.times_s[next]);
-                let fraction = (threshold_v - before_v) / (after_v - before_v);
+            let before = (trace.times_s[next - 1], trace.volts[next - 1]);
+            let after = (trace.times_s[next], trace.volts[next]);
+            if trips(above, before.1, after.1, threshold_v) {
                 crossings.push(Crossing {
-                    time_fs: (before_s + fraction * (after_s - before_s)) * FS_PER_SECOND,
+                    time_fs: interpolate(before, after, threshold_v) * FS_PER_SECOND,
                     rising: !above,
                 });
                 above = !above;
@@ -453,38 +499,42 @@ fn oracle_crossings(
                 .last_at_or_before(tick_fs)
                 .filter(|&i| (trace.times_s[i] - seconds(tick_fs)).abs() <= TICK_MATCH_S)
         };
-        let (Some(_), Some(last)) = (at(segment.start_fs), at(segment.end_fs)) else {
+        if at(segment.start_fs).is_none() || at(segment.end_fs).is_none() {
             return Err(format!(
                 "the oracle placed no time point at both ends of the drive \
                  from {} to {} fs",
                 segment.start_fs, segment.end_fs
             ));
-        };
+        }
         let entering = trace
             .last_at_or_before(segment.entry_fs)
             .ok_or("the oracle placed no point at a drive change")?;
-        let Some(next_v) = segment.next_v else {
+        let Some(next_v) = segment.next_v.filter(|_| segment.feedback) else {
             continue;
         };
-        // A clipped crossing: the drive headed to the armed threshold, turned
-        // back, and the trajectory would have reached it at the reversal.
+        // A clipped crossing: the drive headed to the armed threshold and the
+        // comparator's feedback turned it back.
         let threshold_v = if above { low } else { high };
-        let clipped = if above {
+        let headed = if above {
             segment.source_v < low && low < trace.volts[entering] && next_v > low
         } else {
             trace.volts[entering] < high && high < segment.source_v && next_v < high
         };
-        if !clipped {
+        if !headed {
             continue;
         }
-        let time_s = place(
-            trace.times_s[last],
-            trace.volts[last],
-            segment.source_v,
-            threshold_v,
-            tau_s,
-        );
-        if (time_s - end_s).abs() <= tolerance_s {
+        let held = continuation(k)?;
+        let reached_s = (1..held.len())
+            .filter(|&i| held.times_s[i] > seconds(segment.start_fs))
+            .find(|&i| trips(above, held.volts[i - 1], held.volts[i], threshold_v))
+            .map(|i| {
+                interpolate(
+                    (held.times_s[i - 1], held.volts[i - 1]),
+                    (held.times_s[i], held.volts[i]),
+                    threshold_v,
+                )
+            });
+        if let Some(time_s) = reached_s.filter(|time_s| (time_s - end_s).abs() <= tolerance_s) {
             crossings.push(Crossing {
                 time_fs: time_s * FS_PER_SECOND,
                 rising: !above,
@@ -539,7 +589,9 @@ fn compare(run: &Run, deck: &Deck, raw: &Raw) -> Result<Agreement, String> {
             if initial.1 { "above" } else { "below" }
         ));
     }
-    let oracle = oracle_crossings(&trace, &deck.segments(), deck.tau_fs, low, high)?;
+    let oracle = oracle_crossings(&trace, &deck.segments(), low, high, |k| {
+        run_oracle(deck.name, &deck.continued(k))
+    })?;
     let bridge = &controller.inputs[1..];
     let mut max_time_error_fs: f64 = 0.0;
     if oracle.len() != bridge.len() {
@@ -633,7 +685,7 @@ fn unique_dir(name: &str) -> PathBuf {
 /// Run the oracle on `deck` in its own directory and read its rawfile.
 fn run_oracle(name: &str, deck: &Deck) -> Result<Raw, String> {
     let dir = unique_dir(name);
-    fs::write(dir.join("oracle.cir"), &deck.text).unwrap();
+    fs::write(dir.join("oracle.cir"), deck.text()).unwrap();
     let log = File::create(dir.join("oracle.log")).unwrap();
     let status = run_bounded(
         Command::new("ngspice")
@@ -793,13 +845,11 @@ fn an_excursion_between_commits_fails_the_comparison() {
     let mut deck = Deck::new("pwm-excursion", &fixture, &run, 1.0);
     // The second source, 0 V throughout, puts a time point on every corner of
     // the pulse: not every ngspice build breaks its step at a current source's.
-    deck.text = deck.text.replace(
-        ".tran ",
-        "Iextra 0 nc PWL(0 0 4.999n 0 5.000n 1 5.020n 1 5.021n 0 5.029n 0 \
-         5.030n -0.997922719 5.050n -0.997922719 5.051n 0)\n\
-         Vcorners corners 0 PWL(0 0 4.999n 0 5.000n 0 5.020n 0 5.021n 0 5.029n 0 \
-         5.030n 0 5.050n 0 5.051n 0)\n.tran ",
-    );
+    deck.extra = "Iextra 0 nc PWL(0 0 4.999n 0 5.000n 1 5.020n 1 5.021n 0 5.029n 0 \
+                  5.030n -0.997922719 5.050n -0.997922719 5.051n 0)\n\
+                  Vcorners corners 0 PWL(0 0 4.999n 0 5.000n 0 5.020n 0 5.021n 0 5.029n 0 \
+                  5.030n 0 5.050n 0 5.051n 0)\n"
+        .to_owned();
     let raw = run_oracle("pwm-excursion", &deck).unwrap_or_else(|error| panic!("{error}"));
     let problem = compare(&run, &deck, &raw).expect_err("an excursion past a threshold agreed");
     assert_eq!(
@@ -820,6 +870,56 @@ fn a_run_stopped_short_of_its_threshold_has_no_crossing() {
     assert_eq!(agreement.crossings, 0);
 }
 
+/// A circuit that levels off 3 uV short of the upper threshold, within the
+/// voltage tolerance everywhere, never trips the comparator, although each
+/// feedback reversal finds it close enough for an ideal RC to have crossed.
+#[test]
+fn a_circuit_that_levels_off_short_of_its_threshold_fails_the_comparison() {
+    if !oracle_on_path() {
+        return;
+    }
+    let fixture = Fixture::relaxation();
+    let run = fixture.run(RISE_FS);
+    let mut deck = Deck::new("relaxation-clamped", &fixture, &run, 1.0);
+    // Time points every 5 fs around each reversal, so the clamp is resolved.
+    let corners: String = deck.drives[1..]
+        .iter()
+        .flat_map(|&(tick_fs, _)| (tick_fs - 300..=tick_fs + 300).step_by(5))
+        .map(|tick_fs| format!(" {:e} 0", seconds(tick_fs)))
+        .collect();
+    deck.extra = format!(
+        "Bclip nc 0 I=max(0,V(nc)-0.749997)*1000\n\
+         Vcorners corners 0 PWL(0 0{corners})\n"
+    );
+    let raw = run_oracle(deck.name, &deck).unwrap_or_else(|error| panic!("{error}"));
+    let problem = compare(&run, &deck, &raw).expect_err("a comparator that never trips agreed");
+    assert_eq!(
+        problem, "the oracle's trajectory crosses 0 times, the bridge's comparator 4",
+        "the disagreement is not the crossing count alone"
+    );
+}
+
+/// A clocked reversal clips nothing: a threshold just above the PWM filter's
+/// peak, which its drive would have reached 322 fs later, is never crossed.
+#[test]
+fn a_clocked_reversal_short_of_its_threshold_has_no_crossing() {
+    if !oracle_on_path() {
+        return;
+    }
+    let mut fixture = Fixture::pwm();
+    fixture.plant.high = 0.66407;
+    let agreement =
+        check("pwm-near-threshold", &fixture, 1.0).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(agreement.crossings, 0);
+}
+
+/// The child of the timeout case below; it does nothing unless asked for.
+#[test]
+#[ignore = "a child process of only_an_absent_executable_is_skipped"]
+fn a_child_that_outlives_its_probe() {
+    thread::sleep(Duration::from_secs(10));
+}
+
 #[test]
 fn only_an_absent_executable_is_skipped() {
     let probe = |program: &str, args: &[&str]| probe(program, args, Duration::from_millis(200));
@@ -830,13 +930,27 @@ fn only_an_absent_executable_is_skipped() {
     let error = probe(file.to_str().unwrap(), &[]).unwrap_err();
     assert!(error.contains("could not start"), "{error}");
     fs::remove_dir_all(&dir).unwrap();
-    let error = probe("false", &[]).unwrap_err();
+    // This test binary is a child that is there on every host.
+    let this = std::env::current_exe().unwrap();
+    let this = this.to_str().unwrap();
+    let error = probe(this, &["--no-such-option"]).unwrap_err();
     assert!(error.contains("exited with"), "{error}");
-    let error = probe("sleep", &["30"]).unwrap_err();
+    let child = [
+        "--exact",
+        "a_child_that_outlives_its_probe",
+        "--ignored",
+        "--nocapture",
+    ];
+    let error = probe(this, &child).unwrap_err();
     assert!(error.contains("did not answer"), "{error}");
 }
 
 const TAU_FS: f64 = 10_000_000.0;
+
+/// A continuation no case should ask for.
+fn not_continued(k: usize) -> Result<Raw, String> {
+    panic!("segment {k} was continued")
+}
 /// Where the discharge crosses 1/4 V: 10 ns ln 3.
 fn crossing_fs() -> f64 {
     10_000_000.0 * 3_f64.ln()
@@ -847,7 +961,7 @@ fn volts_after(tick_fs: u64, source_v: f64, start_v: f64) -> f64 {
 }
 
 /// A discharge from 3/4 V toward 0 V sampled every 10 ps and at the drive's
-/// end, where the drive turns back to 1 V: it crosses 1/4 V at 10 ns ln 3 = 10_986_122.9 fs.
+/// end, where feedback turns the drive back to 1 V: it crosses 1/4 V at 10 ns ln 3 = 10_986_122.9 fs.
 fn discharge(end_fs: u64) -> (Trace, Segment) {
     let mut ticks: Vec<u64> = (0..=end_fs).step_by(10_000).collect();
     if *ticks.last().unwrap() != end_fs {
@@ -869,34 +983,58 @@ fn discharge(end_fs: u64) -> (Trace, Segment) {
             end_fs,
             source_v: 0.0,
             next_v: Some(1.0),
+            feedback: true,
         },
     )
 }
 
+/// The discharge held to 2 ps past `end_fs`, levelling off at `floor_v`.
+fn held(end_fs: u64, floor_v: f64) -> Raw {
+    let (trace, _) = discharge(end_fs + CONTINUATION_FS);
+    Raw {
+        volts: trace.volts.iter().map(|&v| v.max(floor_v)).collect(),
+        times_s: trace.times_s,
+    }
+}
+
 #[test]
-fn a_crossing_the_trajectory_reaches_is_placed_from_the_point_before_it() {
+fn a_crossing_the_trajectory_reaches_is_placed_between_its_points() {
     let (trace, segment) = discharge(20_000_000);
-    let crossings = oracle_crossings(&trace, &[segment], TAU_FS, 0.25, 0.75).unwrap();
+    let crossings = oracle_crossings(&trace, &[segment], 0.25, 0.75, not_continued).unwrap();
     assert_eq!(crossings.len(), 1);
     assert!(!crossings[0].rising);
     assert!((crossings[0].time_fs - crossing_fs()).abs() < 2.0);
 }
 
 #[test]
-fn a_crossing_the_reversal_clips_is_placed_from_the_incoming_trajectory() {
+fn a_crossing_the_reversal_clips_is_placed_from_the_continuation() {
     // The drive reverses 123 fs before the discharge would cross: no point
-    // reaches the threshold, and the last one places the crossing.
+    // reaches the threshold until the drive is held.
     let (trace, segment) = discharge(10_986_000);
     assert!(trace.volts.iter().all(|&volts| volts > 0.25));
-    let crossings = oracle_crossings(&trace, &[segment], TAU_FS, 0.25, 0.75).unwrap();
+    let crossings = oracle_crossings(&trace, &[segment], 0.25, 0.75, |_| {
+        Ok(held(10_986_000, 0.0))
+    })
+    .unwrap();
     assert_eq!(crossings.len(), 1);
-    assert!((crossings[0].time_fs - crossing_fs()).abs() < 1.0e-6);
+    assert!((crossings[0].time_fs - crossing_fs()).abs() < 2.0);
+}
+
+#[test]
+fn a_continuation_that_levels_off_short_of_the_threshold_does_not_cross() {
+    let (trace, segment) = discharge(10_986_000);
+    let crossings = oracle_crossings(&trace, &[segment], 0.25, 0.75, |_| {
+        Ok(held(10_986_000, 0.250_001))
+    })
+    .unwrap();
+    assert!(crossings.is_empty());
 }
 
 #[test]
 fn a_trajectory_cut_off_long_before_its_threshold_does_not_cross() {
     let (trace, segment) = discharge(5_000_000);
-    let crossings = oracle_crossings(&trace, &[segment], TAU_FS, 0.25, 0.75).unwrap();
+    let crossings =
+        oracle_crossings(&trace, &[segment], 0.25, 0.75, |_| Ok(held(5_000_000, 0.0))).unwrap();
     assert!(crossings.is_empty());
 }
 
@@ -917,18 +1055,28 @@ fn a_trajectory_leaving_its_threshold_does_not_cross() {
         end_fs: 20_000_000,
         source_v: 1.0,
         next_v: Some(0.0),
+        feedback: true,
     };
-    let crossings = oracle_crossings(&trace, &[segment], TAU_FS, 0.25, 0.75).unwrap();
+    let crossings = oracle_crossings(&trace, &[segment], 0.25, 0.75, not_continued).unwrap();
     assert!(crossings.is_empty());
 }
 
 #[test]
-fn a_stop_is_not_a_reversal() {
-    // As close to the threshold as the clipped case, but the run ends there.
-    let (trace, mut segment) = discharge(10_986_000);
-    segment.next_v = None;
-    let crossings = oracle_crossings(&trace, &[segment], TAU_FS, 0.25, 0.75).unwrap();
-    assert!(crossings.is_empty());
+fn a_stop_or_a_clocked_change_is_not_a_clipping_reversal() {
+    // As close to the threshold as the clipped case.
+    let (trace, segment) = discharge(10_986_000);
+    let stop = Segment {
+        next_v: None,
+        ..segment
+    };
+    let clocked = Segment {
+        feedback: false,
+        ..segment
+    };
+    for segment in [stop, clocked] {
+        let crossings = oracle_crossings(&trace, &[segment], 0.25, 0.75, not_continued).unwrap();
+        assert!(crossings.is_empty());
+    }
 }
 
 #[test]
@@ -945,8 +1093,9 @@ fn an_excursion_the_drive_never_heads_for_is_two_crossings() {
         end_fs: 3_000,
         source_v: 1.0,
         next_v: None,
+        feedback: false,
     };
-    let crossings = oracle_crossings(&trace, &[segment], TAU_FS, 0.0, 1.0).unwrap();
+    let crossings = oracle_crossings(&trace, &[segment], 0.0, 1.0, not_continued).unwrap();
     let directions: Vec<bool> = crossings.iter().map(|crossing| crossing.rising).collect();
     assert_eq!(directions, [true, false]);
 }

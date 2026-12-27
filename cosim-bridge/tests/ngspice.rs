@@ -103,17 +103,18 @@
 //! missing oracle cannot pass silently. An `ngspice` that is there but cannot
 //! be launched, fails its probe or does not answer it in time fails either way.
 
+#[path = "common/oracle.rs"]
+mod oracle;
+
 mod common;
 
 use common::{Control, Fixture, Run};
+use oracle::{probe, run_bounded, unique_dir, LaunchError};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const FS_PER_SECOND: f64 = 1.0e15;
 const RESISTANCE_OHM: f64 = 1.0e3;
@@ -639,52 +640,9 @@ fn compare(run: &Run, deck: &Deck, raw: &Raw) -> Result<Agreement, String> {
     }
 }
 
-/// Why a bounded command gave no exit status.
-#[derive(Debug)]
-enum LaunchError {
-    Spawn(std::io::Error),
-    Timeout(Duration),
-}
-
-/// Run `command` to its end, killing it after `timeout`. Its output must not go
-/// to a pipe, which nothing here drains.
-fn run_bounded(command: &mut Command, timeout: Duration) -> Result<ExitStatus, LaunchError> {
-    let mut child = command.spawn().map_err(LaunchError::Spawn)?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return Ok(status);
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(LaunchError::Timeout(timeout));
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// A new directory under the test target directory that no other invocation,
-/// in this process or another, is using.
-fn unique_dir(name: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ngspice");
-    fs::create_dir_all(&root).unwrap();
-    loop {
-        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = root.join(format!("{name}-{}-{serial}", std::process::id()));
-        match fs::create_dir(&dir) {
-            Ok(()) => return dir,
-            // Left behind by an earlier process that had this one's id.
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => panic!("cannot create {}: {error}", dir.display()),
-        }
-    }
-}
-
 /// Run the oracle on `deck` in its own directory and read its rawfile.
 fn run_oracle(name: &str, deck: &Deck) -> Result<Raw, String> {
-    let dir = unique_dir(name);
+    let dir = unique_dir("ngspice", name);
     fs::write(dir.join("oracle.cir"), deck.text()).unwrap();
     let log = File::create(dir.join("oracle.log")).unwrap();
     let status = run_bounded(
@@ -720,40 +678,6 @@ fn check(
     let deck = Deck::new(name, fixture, &run, capacitance_scale);
     let raw = run_oracle(name, &deck)?;
     compare(&run, &deck, &raw)
-}
-
-/// What `program --version` printed, or none when no such executable exists.
-/// Every other way of failing to run it is an error.
-fn probe(program: &str, args: &[&str], timeout: Duration) -> Result<Option<String>, String> {
-    let dir = unique_dir("probe");
-    let log = File::create(dir.join("probe.log")).unwrap();
-    let outcome = run_bounded(
-        Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::null()),
-        timeout,
-    );
-    let banner = fs::read(dir.join("probe.log")).unwrap();
-    fs::remove_dir_all(&dir).unwrap();
-    // A script whose interpreter is missing also reports "not found".
-    let on_path = || {
-        std::env::var_os("PATH").is_some_and(|path| {
-            std::env::split_paths(&path).any(|entry| entry.join(program).is_file())
-        })
-    };
-    match outcome {
-        Ok(status) if status.success() => Ok(Some(String::from_utf8_lossy(&banner).into_owned())),
-        Ok(status) => Err(format!("{program} exited with {status} when probed")),
-        Err(LaunchError::Spawn(error)) if error.kind() == ErrorKind::NotFound && !on_path() => {
-            Ok(None)
-        }
-        Err(LaunchError::Spawn(error)) => Err(format!("{program} could not start: {error}")),
-        Err(LaunchError::Timeout(timeout)) => Err(format!(
-            "{program} did not answer its probe within {timeout:?}"
-        )),
-    }
 }
 
 /// Whether `ngspice` is on the path, printing its banner when it is. Without
@@ -924,7 +848,7 @@ fn a_child_that_outlives_its_probe() {
 fn only_an_absent_executable_is_skipped() {
     let probe = |program: &str, args: &[&str]| probe(program, args, Duration::from_millis(200));
     assert_eq!(probe("cosim-bridge-no-such-program", &[]), Ok(None));
-    let dir = unique_dir("not-executable");
+    let dir = unique_dir("ngspice", "not-executable");
     let file = dir.join("ngspice");
     fs::write(&file, "").unwrap();
     let error = probe(file.to_str().unwrap(), &[]).unwrap_err();

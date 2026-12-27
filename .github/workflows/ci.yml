@@ -51,23 +51,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain
-      - name: Install ngspice, the external oracle of the switched-RC checks
+      - name: Install the external oracles, ngspice and Icarus Verilog
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ngspice
-      - name: Show the oracle's version
-        run: ngspice --version
-      # The switched-RC comparisons against ngspice skip where it is not
-      # installed; here it is required, so a missing oracle fails the job.
-      - name: Test, with the ngspice comparisons required
+          sudo apt-get install -y --no-install-recommends ngspice iverilog
+      - name: Show the oracles' versions
+        run: |
+          ngspice --version
+          iverilog -V
+      # The comparisons against ngspice and Icarus Verilog skip where they
+      # are not installed; here they are required, so a missing oracle fails
+      # the job.
+      - name: Test, with the oracle comparisons required
         run: cargo test --workspace
         env:
           COSIM_BRIDGE_REQUIRE_NGSPICE: "1"
+          COSIM_BRIDGE_REQUIRE_IVERILOG: "1"
       - name: Show what the ngspice comparisons measured
         run: cargo test -p cosim-bridge --test ngspice -- --nocapture
         env:
           COSIM_BRIDGE_REQUIRE_NGSPICE: "1"
+      - name: Show what the Icarus Verilog comparison measured
+        run: cargo test -p cosim-bridge --test iverilog -- --nocapture
+        env:
+          COSIM_BRIDGE_REQUIRE_IVERILOG: "1"
 
   licence:
     name: licence gate

@@ -1,0 +1,791 @@
+//! Black-box check of the three switched-RC fixtures against `ngspice`, run
+//! as an external process on the drive history each fixture produced. The
+//! closed forms in `switched_rc.rs` validate the coordinator's timing and the
+//! in-test plant; replaying the same drive in a second simulator checks the
+//! plant voltages and crossing times independently of both.
+//!
+//! # The deck
+//!
+//! Each deck is the fixture's circuit with the oracle's own elements: the
+//! drive as a `PWL` voltage source, a resistance of 1 kOhm and a capacitor of
+//! `tau / R`, charged to the fixture's initial voltage by `ic` under `uic`, so
+//! that the oracle solves no operating point. The drive's levels, switching
+//! ticks and the stop tick are the bridge run's `drives` and `stop_fs`; its
+//! first code is a static stamp from tick zero, as in the bridge. The time
+//! constant is the bridge plant's, to a femtosecond.
+//!
+//! The fixtures step their source ideally, and a simulator's time point is
+//! ambiguous at a discontinuity: given a `PWL` with two points at the step's
+//! tick, `ngspice` takes the new value there, and the point it lands is off
+//! by `h (Vs_new - Vs_old) / (2 tau)` for the step `h` it arrives with, up to
+//! 3e-4 V in the PWM filter at a 10 ps step, on ngspice-42 and ngspice-47
+//! alike. The comparison therefore gives every drive change a linear ramp of
+//! [`RISE_FS`], one tick of the bridge's grid, and runs the bridge plant with
+//! the same ramp (`Fixture::run`): the ramp is present on both sides, and the
+//! bridge commits a sample at each ramp's end that the comparison checks too.
+//!
+//! # The run
+//!
+//! `ngspice -b -r oracle.raw oracle.cir` in a fresh directory under the test
+//! target directory, with stdout and stderr in `oracle.log`, under a timeout
+//! of [`TIMEOUT`]. The deck's control block forces the binary rawfile. A
+//! timeout, a nonzero exit or a missing or unusable rawfile fails the
+//! comparison whenever the executable is present.
+//!
+//! # Sampling and numerical error
+//!
+//! `.tran` caps the oracle's step at [`MAX_STEP_S`], 10 ps, about a
+//! thousandth of each fixture's time constant (9.1 ns to 14.4 ns), and keeps
+//! every time point. Two further devices place points where the bridge
+//! commits: the drive's `PWL` corners break the step at every ramp's start
+//! and end, and a second `PWL` source, 0 V throughout, has a corner at every
+//! commit tick, so the oracle lands exactly on each; the stop tick is
+//! `tstop`. The comparison reads the capacitor voltage at each of those ticks
+//! and fails if a tick has no point or more than one. Under `uic` the oracle
+//! writes no point at tick zero: its first point lies at its first step, so
+//! the tick-zero voltage is taken back along the segment's exponential from
+//! that point, which moves it by no more than that point's own error.
+//!
+//! On a step of `h` the trapezoidal rule lags the exponential by `h^3 /
+//! (12 tau^2)`, so after `T` a solution of steps no larger than `tmax` is off
+//! by at most `|Vs - v| (T / tau) (tmax / tau)^2 / 12` at a point `T` into
+//! the run and `|Vs - v|` from its source. The largest over the compared
+//! points is 2.4e-7 V, at the SAR fixture's last crossing. The comparison's
+//! voltage tolerance is [`VOLTAGE_TOLERANCE_V`], 1e-5 V, above that bound by
+//! a factor of forty.
+//!
+//! # Crossings
+//!
+//! The oracle's crossings are found from its voltages alone, against the
+//! fixture's thresholds and armed as the bridge's comparator is: a segment
+//! heads to its armed threshold when its source lies beyond that threshold
+//! from the voltage entering it. Within a segment the drive is constant and
+//! the trajectory is `Vs + (v - Vs) e^(-(t - t0) / tau)`, which places the
+//! crossing from the last point before the threshold: the placement is exact
+//! for the equation, so its error is the oracle's voltage error over the
+//! slope at the threshold, at most 1e-5 V over 0.25 V / 9.1 ns, 0.36 ps, in
+//! the shallowest case. A segment whose trajectory heads to its threshold but
+//! is cut off by the drive's reversal before any point reaches it has a
+//! clipped crossing when that exponential reaches the threshold within the
+//! time tolerance of the reversal, placed from its last point. The bridge
+//! commits a crossing at the first tick at or after its time, so with a
+//! perfect oracle the placed time lies up to 1 fs below the bridge's tick;
+//! the time tolerance is [`TIME_TOLERANCE_FS`], 1 ps. Count, order, direction
+//! and time of the post-initialization crossings must agree, the PWM filter
+//! having none, and the initial comparator state is compared on its own.
+//!
+//! # Versions
+//!
+//! The oracle is the `ngspice` on the path; its banner is printed with the
+//! observed errors. CI installs the Ubuntu 24.04 package, ngspice-42, and
+//! runs these comparisons under [`REQUIRE_NGSPICE`]. Observed on 2026-12-27
+//! with `cargo test -p cosim-bridge --test ngspice -- --nocapture`, on an
+//! 8-vCPU x86-64 host, with that package and with an ngspice-47 KLU build,
+//! both to the same three digits: the largest voltage error was 1.3e-8 V
+//! (PWM), 2.7e-8 V (relaxation) and 8.5e-8 V (SAR), and the largest
+//! crossing-time error 1.73 fs (relaxation) and 1.36 fs (SAR).
+//!
+//! # Without the oracle
+//!
+//! An ordinary run without `ngspice` on the path reports a skip. With
+//! `COSIM_BRIDGE_REQUIRE_NGSPICE` set, it fails instead, as CI does, so a
+//! missing oracle cannot pass silently.
+
+mod common;
+
+use common::{Fixture, Run};
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const FS_PER_SECOND: f64 = 1.0e15;
+const RESISTANCE_OHM: f64 = 1.0e3;
+/// The ramp a drive change is given, in the deck and in the bridge plant.
+const RISE_FS: u64 = 1;
+/// The oracle's largest time step, also its `.tran` step.
+const MAX_STEP_S: f64 = 1.0e-11;
+const VOLTAGE_TOLERANCE_V: f64 = 1.0e-5;
+const TIME_TOLERANCE_FS: f64 = 1_000.0;
+/// A rawfile time point this close to a tick in seconds is on the tick: far
+/// above the rounding of a tick's time in seconds and far below the oracle's
+/// 0.1 fs steps after a breakpoint.
+const TICK_MATCH_S: f64 = 1.0e-19;
+const TIMEOUT: Duration = Duration::from_secs(60);
+const REQUIRE_NGSPICE: &str = "COSIM_BRIDGE_REQUIRE_NGSPICE";
+
+fn seconds(tick_fs: u64) -> f64 {
+    tick_fs as f64 / FS_PER_SECOND
+}
+
+/// One constant-source stretch of the drive: the voltage entering it is the
+/// oracle's at `entry_fs`, the drive's own tick, and from `start_fs`, the end
+/// of the drive change, the source holds `source_v` until `end_fs`.
+#[derive(Clone, Copy, Debug)]
+struct Segment {
+    entry_fs: u64,
+    start_fs: u64,
+    end_fs: u64,
+    source_v: f64,
+}
+
+/// The oracle deck: its text and what the comparison reads back from it.
+#[derive(Debug)]
+struct Deck {
+    text: String,
+    tau_fs: f64,
+    drives: Vec<(u64, f64)>,
+    stop_fs: u64,
+}
+
+impl Deck {
+    /// The deck replaying `run` of `fixture`, with its capacitor scaled by
+    /// `capacitance_scale`: 1 for the fixture's own time constant.
+    fn new(name: &'static str, fixture: &Fixture, run: &Run, capacitance_scale: f64) -> Self {
+        let plant = &run.plant;
+        let drives: Vec<(u64, f64)> = plant
+            .drives
+            .iter()
+            .map(|&(tick_fs, code)| (tick_fs, f64::from(code)))
+            .collect();
+        assert_eq!(drives[0].0, 0, "the first drive is the stamp at tick zero");
+        assert!(drives.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        let pwl = |points: &[(f64, f64)]| {
+            points
+                .iter()
+                .map(|(time_s, volts)| format!("{time_s:e} {volts:e}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        // The drive: the first code from tick zero, then a ramp out of the
+        // code in force at every later tick.
+        let mut drive = vec![(0.0, drives[0].1)];
+        for &(tick_fs, volts) in &drives[1..] {
+            drive.push((seconds(tick_fs), drive.last().unwrap().1));
+            drive.push((seconds(tick_fs + RISE_FS), volts));
+        }
+        let ticks: BTreeSet<u64> = plant.samples.iter().map(|&(tick_fs, _)| tick_fs).collect();
+        let ticks: Vec<(f64, f64)> = ticks
+            .into_iter()
+            .map(|tick_fs| (seconds(tick_fs), 0.0))
+            .collect();
+        let capacitance_f = plant.tau_fs / FS_PER_SECOND / RESISTANCE_OHM * capacitance_scale;
+        let text = format!(
+            "Switched RC fixture {name} replayed for the oracle\n\
+             V1 in 0 PWL({})\n\
+             V2 ticks 0 PWL({})\n\
+             R1 in nc {RESISTANCE_OHM:e}\n\
+             C1 nc 0 {capacitance_f:e} ic={}\n\
+             .tran {MAX_STEP_S:e} {} 0 {MAX_STEP_S:e} uic\n\
+             .control\n\
+             set filetype=binary\n\
+             run\n\
+             .endc\n\
+             .end\n",
+            pwl(&drive),
+            pwl(&ticks),
+            plant.initial_voltage(),
+            seconds(fixture.stop_fs),
+        );
+        Self {
+            text,
+            tau_fs: plant.tau_fs * capacitance_scale,
+            drives,
+            stop_fs: fixture.stop_fs,
+        }
+    }
+
+    /// The constant-source stretches of the drive, in order. A drive at the
+    /// stop tick changes nothing the run observes and has none.
+    fn segments(&self) -> Vec<Segment> {
+        self.drives
+            .iter()
+            .enumerate()
+            .filter(|(_, (tick_fs, _))| *tick_fs < self.stop_fs)
+            .map(|(k, &(tick_fs, source_v))| Segment {
+                entry_fs: tick_fs,
+                start_fs: if k == 0 { 0 } else { tick_fs + RISE_FS },
+                end_fs: self.drives.get(k + 1).map_or(self.stop_fs, |next| next.0),
+                source_v,
+            })
+            .collect()
+    }
+}
+
+/// What the comparison reads from the oracle's rawfile: its time points in
+/// seconds and the capacitor voltage at each.
+#[derive(Debug)]
+struct Raw {
+    times_s: Vec<f64>,
+    volts: Vec<f64>,
+}
+
+impl Raw {
+    fn len(&self) -> usize {
+        self.times_s.len()
+    }
+
+    /// The capacitor voltage at `tick_fs`, which exactly one point must hold.
+    fn at_tick(&self, tick_fs: u64) -> Result<f64, String> {
+        let mut at_tick =
+            (0..self.len()).filter(|&i| (self.times_s[i] - seconds(tick_fs)).abs() <= TICK_MATCH_S);
+        let first = match at_tick.next() {
+            Some(i) => self.volts[i],
+            None => return Err(format!("the oracle placed no time point at {tick_fs} fs")),
+        };
+        match at_tick.next() {
+            None => Ok(first),
+            Some(_) => Err(format!("the oracle placed two time points at {tick_fs} fs")),
+        }
+    }
+}
+
+fn read_raw(bytes: &[u8]) -> Result<Raw, String> {
+    let marker = b"\nBinary:\n";
+    let malformed = |what: &str| format!("the rawfile is unusable: {what}");
+    let header_end = bytes
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .ok_or_else(|| malformed("it has no binary section"))?;
+    let header = std::str::from_utf8(&bytes[..header_end])
+        .map_err(|error| malformed(&format!("its header is not UTF-8 ({error})")))?;
+    let field = |key: &str| {
+        header
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .map(str::trim)
+    };
+    let plot = field("Plotname:").ok_or_else(|| malformed("it names no plot"))?;
+    if plot != "Transient Analysis" {
+        return Err(malformed(&format!("it holds a {plot} plot")));
+    }
+    match field("Flags:") {
+        Some("real") => {}
+        _ => return Err(malformed("its values are not real")),
+    }
+    let variables: usize = field("No. Variables:")
+        .ok_or_else(|| malformed("it names no variable count"))?
+        .parse()
+        .map_err(|_| malformed("its variable count is not a number"))?;
+    let points: usize = field("No. Points:")
+        .ok_or_else(|| malformed("it names no point count"))?
+        .parse()
+        .map_err(|_| malformed("its point count is not a number"))?;
+    let names: Vec<&str> = header
+        .split_once("Variables:\n")
+        .ok_or_else(|| malformed("it lists no variables"))?
+        .1
+        .lines()
+        .map(|line| line.split_whitespace().nth(1))
+        .collect::<Option<_>>()
+        .ok_or_else(|| malformed("a variable line has no name"))?;
+    if names.len() != variables {
+        return Err(malformed(&format!(
+            "it lists {} variables for a count of {variables}",
+            names.len()
+        )));
+    }
+    let time = names
+        .iter()
+        .position(|name| *name == "time")
+        .ok_or_else(|| malformed("it has no time"))?;
+    let node = names
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case("v(nc)"))
+        .ok_or_else(|| malformed("it has no v(nc)"))?;
+    let data = &bytes[header_end + marker.len()..];
+    let expected = 8 * variables * points;
+    if data.len() != expected {
+        return Err(malformed(&format!(
+            "it holds {} bytes of values, not {expected}",
+            data.len()
+        )));
+    }
+    let value = |point: usize, column: usize| {
+        let at = 8 * (point * variables + column);
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&data[at..at + 8]);
+        f64::from_le_bytes(bytes)
+    };
+    let mut raw = Raw {
+        times_s: (0..points).map(|point| value(point, time)).collect(),
+        volts: (0..points).map(|point| value(point, node)).collect(),
+    };
+    if raw.times_s.is_empty() || !raw.times_s[0].is_finite() {
+        return Err(malformed("it holds no time point"));
+    }
+    if raw.times_s.iter().any(|t| !t.is_finite()) || raw.volts.iter().any(|v| !v.is_finite()) {
+        return Err(malformed("a value is not finite"));
+    }
+    if raw.times_s.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(malformed("its time points do not increase"));
+    }
+    raw.times_s.shrink_to_fit();
+    raw.volts.shrink_to_fit();
+    Ok(raw)
+}
+
+/// The oracle's trajectory as the comparison reads it: the rawfile's points
+/// behind the tick-zero point that the rawfile omits, placed at tick zero.
+#[derive(Debug)]
+struct Trace {
+    times_s: Vec<f64>,
+    volts: Vec<f64>,
+    /// The comparator state the trajectory starts in.
+    above: bool,
+}
+
+impl Trace {
+    fn len(&self) -> usize {
+        self.times_s.len()
+    }
+
+    /// The oracle's trajectory under `uic`, which writes no point at tick
+    /// zero: the first point lies at the first step, from which the tick-zero
+    /// voltage comes back along the first segment's exponential.
+    fn from_raw(raw: &Raw, deck: &Deck, high: f64) -> Result<Self, String> {
+        let first = *deck
+            .segments()
+            .first()
+            .ok_or("the deck holds no drive to replay")?;
+        let (time_s, volts) = (raw.times_s[0], raw.volts[0]);
+        if time_s > seconds(first.end_fs) {
+            return Err(format!(
+                "the oracle's first point lies at {time_s:e} s, past the first drive change"
+            ));
+        }
+        let source_v = first.source_v;
+        let tau_s = deck.tau_fs / FS_PER_SECOND;
+        let initial_volts = source_v + (volts - source_v) * (time_s / tau_s).exp();
+        let mut times_s = Vec::with_capacity(raw.len() + 1);
+        let mut volts = Vec::with_capacity(raw.len() + 1);
+        times_s.push(0.0);
+        volts.push(initial_volts);
+        times_s.extend_from_slice(&raw.times_s);
+        volts.extend_from_slice(&raw.volts);
+        Ok(Self {
+            times_s,
+            volts,
+            above: initial_volts >= high,
+        })
+    }
+
+    /// The index of the last point at or before `tick_fs`.
+    fn last_at_or_before(&self, tick_fs: u64) -> Option<usize> {
+        (0..self.len())
+            .rev()
+            .find(|&i| self.times_s[i] <= seconds(tick_fs) + TICK_MATCH_S)
+    }
+}
+
+/// A crossing of the oracle's trajectory: its time in femtoseconds and
+/// whether it rises.
+#[derive(Clone, Copy, Debug)]
+struct Crossing {
+    time_fs: f64,
+    rising: bool,
+}
+
+/// Where the trajectory `Vs + (v - Vs) e^(-(t - t0) / tau)` through
+/// `(time_s, volts)` reaches `threshold_v`, which the source lies beyond.
+fn place(time_s: f64, volts: f64, source_v: f64, threshold_v: f64, tau_s: f64) -> f64 {
+    time_s + tau_s * ((volts - source_v) / (threshold_v - source_v)).ln()
+}
+
+/// The crossings of `trace` through the drive's `segments`, found from the
+/// trajectory's voltages alone against thresholds `low` and `high`, armed as
+/// the bridge's comparator is: a trip arms the other threshold.
+fn oracle_crossings(
+    trace: &Trace,
+    segments: &[Segment],
+    tau_fs: f64,
+    low: f64,
+    high: f64,
+) -> Result<Vec<Crossing>, String> {
+    let tau_s = tau_fs / FS_PER_SECOND;
+    let tolerance_s = TIME_TOLERANCE_FS / FS_PER_SECOND;
+    let mut above = trace.above;
+    let mut crossings = Vec::new();
+    for segment in segments {
+        let threshold_v = if above { low } else { high };
+        let reached = move |volts: f64| {
+            if above {
+                volts <= low
+            } else {
+                volts >= high
+            }
+        };
+        let (start_s, end_s) = (seconds(segment.start_fs), seconds(segment.end_fs));
+        let in_segment: Vec<usize> = (0..trace.len())
+            .filter(|&i| {
+                trace.times_s[i] >= start_s - TICK_MATCH_S
+                    && trace.times_s[i] <= end_s + TICK_MATCH_S
+            })
+            .collect();
+        let entering = trace
+            .last_at_or_before(segment.entry_fs)
+            .ok_or("the oracle placed no point at a drive change")?;
+        let last = match (in_segment.first(), in_segment.last()) {
+            (Some(&first), Some(&last))
+                if (trace.times_s[first] - start_s).abs() <= TICK_MATCH_S
+                    && (trace.times_s[last] - end_s).abs() <= TICK_MATCH_S =>
+            {
+                last
+            }
+            _ => {
+                return Err(format!(
+                    "the oracle placed no time point at both ends of the drive \
+                     from {} to {} fs",
+                    segment.start_fs, segment.end_fs
+                ));
+            }
+        };
+        // The segment heads to its armed threshold when its source lies
+        // beyond it from the voltage entering the segment.
+        let heading = if above {
+            segment.source_v < low && low < trace.volts[entering]
+        } else {
+            trace.volts[entering] < high && high < segment.source_v
+        };
+        if !heading {
+            continue;
+        }
+        let before = match in_segment.iter().position(|&i| reached(trace.volts[i])) {
+            // Reached within the drive change before the segment.
+            Some(0) => entering,
+            Some(k) => in_segment[k - 1],
+            // Not reached before the reversal: a clipped crossing only if
+            // the trajectory reaches the threshold at the reversal.
+            None => {
+                let time_s = place(
+                    trace.times_s[last],
+                    trace.volts[last],
+                    segment.source_v,
+                    threshold_v,
+                    tau_s,
+                );
+                if (time_s - end_s).abs() > tolerance_s {
+                    continue;
+                }
+                last
+            }
+        };
+        let time_s = place(
+            trace.times_s[before],
+            trace.volts[before],
+            segment.source_v,
+            threshold_v,
+            tau_s,
+        );
+        crossings.push(Crossing {
+            time_fs: time_s * FS_PER_SECOND,
+            rising: !above,
+        });
+        above = !above;
+    }
+    Ok(crossings)
+}
+
+/// How close the oracle came: the largest voltage error over the commit
+/// ticks and the largest crossing-time error, both within tolerance.
+#[derive(Debug)]
+struct Agreement {
+    ticks: usize,
+    max_voltage_error_v: f64,
+    crossings: usize,
+    max_time_error_fs: f64,
+}
+
+/// Compare the bridge run with the oracle's rawfile of its deck, listing
+/// every disagreement.
+fn compare(run: &Run, deck: &Deck, raw: &Raw) -> Result<Agreement, String> {
+    let plant = &run.plant;
+    let controller = &run.controller;
+    let (low, high) = (plant.low, plant.high);
+    let trace = Trace::from_raw(raw, deck, high)?;
+    let mut problems = Vec::new();
+    let mut max_voltage_error_v: f64 = 0.0;
+    let mut voltages = vec![(0, trace.volts[0], plant.initial_voltage())];
+    for &(tick_fs, volts) in &plant.samples[1..] {
+        match raw.at_tick(tick_fs) {
+            Ok(measured) => voltages.push((tick_fs, measured, volts)),
+            Err(problem) => problems.push(problem),
+        }
+    }
+    for (tick_fs, measured, expected) in voltages {
+        let error_v = (measured - expected).abs();
+        max_voltage_error_v = max_voltage_error_v.max(error_v);
+        if error_v > VOLTAGE_TOLERANCE_V {
+            problems.push(format!(
+                "at {tick_fs} fs the oracle's capacitor voltage is {measured:e} V, \
+                 the bridge's {expected:e} V: {error_v:e} V apart, over {VOLTAGE_TOLERANCE_V:e} V"
+            ));
+        }
+    }
+    let initial = controller.inputs[0];
+    if initial != (0, trace.above) {
+        problems.push(format!(
+            "the oracle starts {} its thresholds, the bridge's comparator {}",
+            if trace.above { "above" } else { "below" },
+            if initial.1 { "above" } else { "below" }
+        ));
+    }
+    let oracle = oracle_crossings(&trace, &deck.segments(), deck.tau_fs, low, high)?;
+    let bridge = &controller.inputs[1..];
+    let mut max_time_error_fs: f64 = 0.0;
+    if oracle.len() != bridge.len() {
+        problems.push(format!(
+            "the oracle's trajectory crosses {} times, the bridge's comparator {}",
+            oracle.len(),
+            bridge.len()
+        ));
+    }
+    if oracle
+        .windows(2)
+        .any(|pair| pair[0].time_fs >= pair[1].time_fs)
+    {
+        problems.push("the oracle's crossings are not in order".to_owned());
+    }
+    for (crossing, &(tick_fs, above)) in oracle.iter().zip(bridge) {
+        if crossing.rising != above {
+            problems.push(format!(
+                "the oracle's crossing at {:.3} fs {} while the bridge's comparator at \
+                 {tick_fs} fs goes {}",
+                crossing.time_fs,
+                if crossing.rising { "rises" } else { "falls" },
+                if above { "up" } else { "down" }
+            ));
+        }
+        let error_fs = (crossing.time_fs - tick_fs as f64).abs();
+        max_time_error_fs = max_time_error_fs.max(error_fs);
+        if error_fs > TIME_TOLERANCE_FS {
+            problems.push(format!(
+                "the oracle crosses at {:.3} fs, the bridge's comparator at {tick_fs} fs: \
+                 {error_fs:.3} fs apart, over {TIME_TOLERANCE_FS:e} fs",
+                crossing.time_fs
+            ));
+        }
+    }
+    if problems.is_empty() {
+        Ok(Agreement {
+            ticks: plant.samples.len(),
+            max_voltage_error_v,
+            crossings: oracle.len(),
+            max_time_error_fs,
+        })
+    } else {
+        Err(problems.join("\n"))
+    }
+}
+
+/// Run the oracle on `deck` in a fresh directory `dir` and read its rawfile.
+fn run_oracle(dir: &Path, deck: &Deck) -> Result<Raw, String> {
+    if dir.exists() {
+        fs::remove_dir_all(dir).unwrap();
+    }
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("oracle.cir"), &deck.text).unwrap();
+    let log = File::create(dir.join("oracle.log")).unwrap();
+    let mut child = Command::new("ngspice")
+        .args(["-b", "-r", "oracle.raw", "oracle.cir"])
+        .current_dir(dir)
+        .stdout(Stdio::from(log.try_clone().unwrap()))
+        .stderr(Stdio::from(log))
+        .spawn()
+        .map_err(|error| format!("ngspice could not start: {error}"))?;
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("ngspice did not finish within {TIMEOUT:?}"));
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let log = fs::read_to_string(dir.join("oracle.log")).unwrap_or_default();
+    if !status.success() {
+        return Err(format!("ngspice exited with {status}:\n{log}"));
+    }
+    let bytes = fs::read(dir.join("oracle.raw"))
+        .map_err(|error| format!("ngspice wrote no rawfile: {error}"))?;
+    read_raw(&bytes).map_err(|problem| format!("{problem}:\n{log}"))
+}
+
+/// Replay `run` of `fixture` through the oracle and compare.
+fn check(
+    name: &'static str,
+    fixture: &Fixture,
+    capacitance_scale: f64,
+) -> Result<Agreement, String> {
+    let run = fixture.run(RISE_FS);
+    let deck = Deck::new(name, fixture, &run, capacitance_scale);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("ngspice")
+        .join(name);
+    let raw = run_oracle(&dir, &deck)?;
+    compare(&run, &deck, &raw)
+}
+
+/// Whether `ngspice` is on the path, printing its banner when it is. Without
+/// it an ordinary run skips; under `COSIM_BRIDGE_REQUIRE_NGSPICE` it fails.
+fn oracle_on_path() -> bool {
+    let Ok(output) = Command::new("ngspice").arg("--version").output() else {
+        let message = "ngspice is not installed";
+        if std::env::var_os(REQUIRE_NGSPICE).is_some_and(|value| !value.is_empty()) {
+            panic!("{message}: {REQUIRE_NGSPICE} is set, so the oracle comparison cannot run");
+        }
+        eprintln!("skipped: {message}");
+        return false;
+    };
+    let banner = String::from_utf8_lossy(&output.stdout);
+    let version = banner
+        .lines()
+        .find(|line| line.contains("ngspice-"))
+        .unwrap_or("ngspice of an unknown version");
+    eprintln!("oracle: {version}");
+    true
+}
+
+fn report(name: &str, agreement: &Agreement) {
+    eprintln!(
+        "{name}: {} commit ticks within {:.1e} V, {} crossings within {:.3} fs",
+        agreement.ticks,
+        agreement.max_voltage_error_v,
+        agreement.crossings,
+        agreement.max_time_error_fs
+    );
+}
+
+#[test]
+fn pwm_filter_matches_ngspice() {
+    if !oracle_on_path() {
+        return;
+    }
+    let agreement = check("pwm", &Fixture::pwm(), 1.0).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(agreement.crossings, 0, "the PWM filter has no crossings");
+    report("PWM filter", &agreement);
+}
+
+#[test]
+fn relaxation_feedback_matches_ngspice() {
+    if !oracle_on_path() {
+        return;
+    }
+    let agreement =
+        check("relaxation", &Fixture::relaxation(), 1.0).unwrap_or_else(|error| panic!("{error}"));
+    report("relaxation oscillator", &agreement);
+}
+
+#[test]
+fn sar_trials_match_ngspice() {
+    if !oracle_on_path() {
+        return;
+    }
+    let agreement = check("sar", &Fixture::sar(), 1.0).unwrap_or_else(|error| panic!("{error}"));
+    report("SAR converter", &agreement);
+}
+
+/// The comparison has teeth: the same fixture against a deck whose time
+/// constant differs by one percent fails on the voltages.
+#[test]
+fn a_deck_with_another_time_constant_fails_the_comparison() {
+    if !oracle_on_path() {
+        return;
+    }
+    let problem = check("pwm-wrong-time-constant", &Fixture::pwm(), 1.01)
+        .expect_err("a deck with another time constant agreed with the fixture");
+    eprintln!("a deck with the time constant scaled by 1.01:\n{problem}");
+    assert!(
+        problem.contains("capacitor voltage"),
+        "the disagreement is not on the voltages:\n{problem}"
+    );
+}
+
+const TAU_FS: f64 = 10_000_000.0;
+/// Where the discharge crosses 1/4 V: 10 ns ln 3.
+fn crossing_fs() -> f64 {
+    10_000_000.0 * 3_f64.ln()
+}
+
+fn volts_after(tick_fs: u64, source_v: f64, start_v: f64) -> f64 {
+    source_v + (start_v - source_v) * (-(tick_fs as f64) / TAU_FS).exp()
+}
+
+/// A discharge from 3/4 V toward 0 V sampled every nanosecond and at the
+/// drive's end: it crosses 1/4 V at 10 ns ln 3 = 10_986_122.9 fs.
+fn discharge(end_fs: u64) -> (Trace, Segment) {
+    let mut ticks: Vec<u64> = (0..=end_fs).step_by(1_000_000).collect();
+    if *ticks.last().unwrap() != end_fs {
+        ticks.push(end_fs);
+    }
+    let trace = Trace {
+        times_s: ticks.iter().map(|&tick| seconds(tick)).collect(),
+        volts: ticks
+            .iter()
+            .map(|&tick| volts_after(tick, 0.0, 0.75))
+            .collect(),
+        above: true,
+    };
+    (
+        trace,
+        Segment {
+            entry_fs: 0,
+            start_fs: 0,
+            end_fs,
+            source_v: 0.0,
+        },
+    )
+}
+
+#[test]
+fn a_crossing_the_trajectory_reaches_is_placed_from_the_point_before_it() {
+    let (trace, segment) = discharge(20_000_000);
+    let crossings = oracle_crossings(&trace, &[segment], TAU_FS, 0.25, 0.75).unwrap();
+    assert_eq!(crossings.len(), 1);
+    assert!(!crossings[0].rising);
+    assert!((crossings[0].time_fs - crossing_fs()).abs() < 1.0e-6);
+}
+
+#[test]
+fn a_crossing_the_reversal_clips_is_placed_from_the_incoming_trajectory() {
+    // The drive reverses 123 fs before the discharge would cross: no point
+    // reaches the threshold, and the last one places the crossing.
+    let (trace, segment) = discharge(10_986_000);
+    assert!(trace.volts.iter().all(|&volts| volts > 0.25));
+    let crossings = oracle_crossings(&trace, &[segment], TAU_FS, 0.25, 0.75).unwrap();
+    assert_eq!(crossings.len(), 1);
+    assert!((crossings[0].time_fs - crossing_fs()).abs() < 1.0e-6);
+}
+
+#[test]
+fn a_trajectory_cut_off_long_before_its_threshold_does_not_cross() {
+    let (trace, segment) = discharge(5_000_000);
+    let crossings = oracle_crossings(&trace, &[segment], TAU_FS, 0.25, 0.75).unwrap();
+    assert!(crossings.is_empty());
+}
+
+#[test]
+fn a_trajectory_leaving_its_threshold_does_not_cross() {
+    let ticks: Vec<u64> = (0..=20_000_000).step_by(1_000_000).collect();
+    let trace = Trace {
+        times_s: ticks.iter().map(|&tick| seconds(tick)).collect(),
+        volts: ticks
+            .iter()
+            .map(|&tick| volts_after(tick, 1.0, 0.75))
+            .collect(),
+        above: true,
+    };
+    let segment = Segment {
+        entry_fs: 0,
+        start_fs: 0,
+        end_fs: 20_000_000,
+        source_v: 1.0,
+    };
+    let crossings = oracle_crossings(&trace, &[segment], TAU_FS, 0.25, 0.75).unwrap();
+    assert!(crossings.is_empty());
+}

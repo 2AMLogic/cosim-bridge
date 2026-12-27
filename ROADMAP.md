@@ -15,7 +15,7 @@ runs ([`README.md` §Correctness](README.md#correctness)). That is the target,
 not the present state: [Where it stands](#where-it-stands) records how much of
 it runs today.
 
-Status as of 2026-12-24, `main` @ `7ff6d12`, with the binder of #42 applied.
+Status as of 2026-12-27, `main` @ `a07947e`, with the ngspice check of #82 applied.
 This file orders the work. It is not the evidence: the plan of record is
 [`README.md`](README.md), the licence rules are in
 [`CONTRIBUTING.md`](CONTRIBUTING.md), and the proof that something works is the
@@ -33,7 +33,12 @@ The README plan has five items. Against them:
 - **Item 1, synchronization scheduler: done.** `cosim_bridge::scheduler` holds
   the `DigitalEngine` and `AnalogEngine` traits and a deterministic coordinator
   in integer femtosecond ticks (#7, closed), verified against three switched-RC
-  circuits with closed-form ticks and voltages (#9, closed). Since then:
+  circuits with closed-form ticks and voltages (#9, closed) and, since #82,
+  against black-box `ngspice` in CI
+  ([`cosim-bridge/tests/ngspice.rs`](cosim-bridge/tests/ngspice.rs)): each
+  fixture's drive history is replayed through a deck and the capacitor voltage
+  at every commit tick and every crossing time must agree. CI installs the
+  Ubuntu 24.04 package, ngspice-42, and fails without it. Since then:
   fractional crossing times round up (#29, closed), receiver timers wake the
   coordinator (#23, closed), a run starts from a consistent state at tick zero
   (#40, closed) and a tick settles once, with crossings delivered as one batch
@@ -66,16 +71,18 @@ Two things on `main` lag this state and should be read with care:
 
 - [`cosim-bridge/Cargo.toml`](cosim-bridge/Cargo.toml) still describes the
   crate as a placeholder with no functionality, at version `0.0.0`.
-- No test on `main` runs `ngspice` or Icarus Verilog, and CI does not install
-  them. The differential half of the README's correctness claim is not yet
-  exercised; the analytical half is. [`docs/specs/`](docs/specs/README.md)
+- The differential checks CI exercises are the three switched-RC fixtures
+  against `ngspice` (#82), and nothing else. The relaxation oscillator's
+  `ngspice` oracle is pinned to ngspice-47 and skips on CI's ngspice-42; the
+  rawfile read-back in `tests/trace.rs` runs on CI's `ngspice` but is not
+  required there; no test runs Icarus Verilog. [`docs/specs/`](docs/specs/README.md)
   holds no specification yet, and the `docs/sources.md` that
   `CONTRIBUTING.md` names does not exist.
 
 ## Now
 
-Nothing is in flight. #42, the binder, was the last open issue of plan item 3
-and closes with its pull request.
+Nothing is in flight. #82, the required `ngspice` comparison of the
+switched-RC fixtures in CI, closed with its pull request.
 
 ## Next
 
@@ -89,8 +96,9 @@ and closes with its pull request.
 
 ## Later
 
-Nothing is scheduled after plan item 4. The open questions below decide
-whether a differential gate against external oracles precedes it.
+Nothing is scheduled after plan item 4. The switched-RC comparison is the
+first required differential gate; open question 3 below decides whether the
+other oracles follow it before plan item 4.
 
 ## Blocked and waiting
 
@@ -118,6 +126,6 @@ Only what the repository already rules out:
 
 1. Settled for now: #1 closed on a conservative lockstep coordinator (#7), and checkpoint rollback stays optional for an engine that offers it. If the README's broader rollback goal is still wanted, it needs its own issue.
 2. Plan item 4 (adapters for `iapyx`, `capsaicin` and black-box external simulators) has no issue. Which adapter comes first, in-process or IPC?
-3. The README promises differential checks against black-box `ngspice` and Icarus Verilog, yet no test on `main` runs either and CI installs neither. At which plan item do those external oracles become a required gate, and should they run in CI?
+3. Partly settled by #82: CI installs `ngspice` and requires the three switched-RC comparisons against it. Still open: the README also promises differential checks against Icarus Verilog, no test runs it, and the relaxation oscillator's oracle stays pinned to ngspice-47 rather than CI's ngspice-42. At which plan item do those become required gates, and should the pin move to the version CI installs?
 4. `CLAUDE.md` refers to "CLI and library query/report surfaces", but the README plan describes a library only. Is a command-line front end planned, and if so where does it fall in the order?
 5. The crate is at version `0.0.0` and its manifest still calls it a placeholder release. What state of the plan constitutes a first published release?

@@ -42,6 +42,10 @@
 //! `COSIM_BRIDGE_REQUIRE_IVERILOG` is included in the missing-tool diagnostic.
 
 #[path = "common/oracle.rs"]
+#[allow(
+    dead_code,
+    reason = "the live adapter suite uses discovery and scratch directories"
+)]
 mod oracle;
 #[path = "common/oscillator.rs"]
 mod oscillator;
@@ -1086,7 +1090,7 @@ fn failures_are_typed_and_each_one_reaps_the_simulator() {
     // with the final outputs, when the design schedules it from a batch.
     let mut on_landing = one_bit_engine(
         "on_landing",
-        "`timescale 1ps/1ps\nmodule on_landing(output reg y, input a);\n    initial y = 1'b0;\n    always @(posedge a) begin #(1000) y = 1'b1; $finish; end\nendmodule\n",
+        "`timescale 1ps/1ps\nmodule on_landing(output reg y, input a);\n    initial y = 1'b0;\n    always @(posedge a) begin #(1000) y <= 1'b1; $finish; end\nendmodule\n",
     );
     let mut analog = Levels::new(vec![(NS, vec![Logic::One])], vec![Logic::Zero]);
     let summary = run_with(&mut on_landing, &mut analog, 3 * NS).unwrap();

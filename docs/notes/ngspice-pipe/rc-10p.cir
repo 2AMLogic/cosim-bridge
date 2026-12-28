@@ -1,0 +1,6 @@
+* One capacitor driven through a resistance: the issue's probe circuit.
+Vdrive in 0 0
+R1 in out 1k
+C1 out 0 1p ic=0
+.tran 10p 5n 0 10p uic
+.end

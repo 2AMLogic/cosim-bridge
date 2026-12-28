@@ -73,10 +73,20 @@ The README plan has five items. Against them:
   digital ports and analog nodes of a run in the same diagnostic form, and
   fixes the order and trace names of the two boundary vectors (#42). The
   parent issue #3 is closed.
-- **Item 4, simulator adapters: not started, and no issue exists.**
+- **Item 4, simulator adapters: one black-box adapter, the rest not started.**
+  Since #91, `cosim_bridge::ngspice` is an `AnalogEngine` over one external
+  `ngspice` child driven over pipes: a user's netlist takes the boundary
+  outputs as an ideal source, watched nodes become comparators with
+  hysteresis and trace variables, and every crossing lands at its tick, by
+  replaying the child to the interval's start and stopping it there
+  ([`docs/notes/ngspice-pipe-feasibility.md`](docs/notes/ngspice-pipe-feasibility.md)
+  records what the pinned release can and cannot do). CI requires
+  `cosim-bridge/tests/ngspice_engine.rs`: the three switched-RC fixtures
+  live against their closed forms, a transistor-level inverter in a ring
+  with a Rust buffer with a trace bundle, and the typed failures. No
+  adapter exists for `iapyx` or `capsaicin`, and no issue for them.
   `cosim-bridge-wasm` binds manifests to an in-crate test plant for the browser
-  workbench in [`site/`](site/); it is not an adapter for `iapyx` or
-  `capsaicin`.
+  workbench in [`site/`](site/); it is not one either.
 - **Item 5, trace multiplexer: done.** `cosim_bridge::trace` records a
   coordinator run and writes a `(trace.vcd, trace.raw, summary.json)` bundle
   under a versioned sidecar schema (#35, closed), taking its signal names from
@@ -96,14 +106,15 @@ Two things on `main` lag this state and should be read with care:
 
 ## Now
 
-Nothing is in flight. #82, the required `ngspice` comparison of the
-switched-RC fixtures in CI, closed with its pull request.
+#91, the `ngspice` child as the live analog engine, is in review with its
+pull request: the adapter, its required CI check and the feasibility note.
 
 ## Next
 
-- **Plan item 4, in-process and IPC adapters for `iapyx` and `capsaicin`, plus
-  black-box external simulator adapters.** The next item of the README plan.
-  It has no issue yet, and its scope and order are open question 2 below.
+- **Plan item 4, in-process and IPC adapters for `iapyx` and `capsaicin`.**
+  The rest of the README's fourth item, after the black-box `ngspice`
+  adapter of #91. It has no issue yet, and its scope and order are open
+  question 2 below.
   Interchange formats are to be coordinated with the sibling projects rather
   than invented here
   ([`CLAUDE.md` §Rules for this repo](CLAUDE.md#rules-for-this-repo),
@@ -141,7 +152,7 @@ Only what the repository already rules out:
 ## Open direction questions
 
 1. Settled for now: #1 closed on a conservative lockstep coordinator (#7), and checkpoint rollback stays optional for an engine that offers it. If the README's broader rollback goal is still wanted, it needs its own issue.
-2. Plan item 4 (adapters for `iapyx`, `capsaicin` and black-box external simulators) has no issue. Which adapter comes first, in-process or IPC?
+2. Plan item 4 (adapters for `iapyx` and `capsaicin`) has no issue; the black-box external simulator adapter is the `ngspice` one of #91. Which of the two comes first, in-process or IPC?
 3. Settled by #82, #85 and #88: CI builds the pinned ngspice-47 from its release tarball, installs `iverilog`, and requires the three switched-RC comparisons and the relaxation oscillator's against the former and the receiver comparison against the latter, so both oracles the README names run as required gates. #88 moved CI to the oscillator's pin, ngspice-47, rather than the pin to the distribution's ngspice-42, which chatters on that deck. Still open: whether the rawfile read-back in `tests/trace.rs` becomes required too.
 4. `CLAUDE.md` refers to "CLI and library query/report surfaces", but the README plan describes a library only. Is a command-line front end planned, and if so where does it fall in the order?
 5. The crate is at version `0.0.0` and its manifest still calls it a placeholder release. What state of the plan constitutes a first published release?

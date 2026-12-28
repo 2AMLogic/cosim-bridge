@@ -78,9 +78,9 @@ jobs:
         run: |
           ngspice --version
           iverilog -V
-      # The comparisons against ngspice and Icarus Verilog skip where they
-      # are not installed; here they are required, so a missing oracle fails
-      # the job.
+      # The comparisons against ngspice and Icarus Verilog, and the live
+      # ngspice engine, skip where the programs are not installed; here they
+      # are required, so a missing one fails the job.
       - name: Test, with the oracle comparisons required
         run: cargo test --workspace
         env:
@@ -92,6 +92,12 @@ jobs:
           COSIM_BRIDGE_REQUIRE_NGSPICE: "1"
       - name: Show what the relaxation oscillator's comparison measured
         run: cargo test -p cosim-bridge --test relaxation_oscillator ngspice_runs -- --nocapture
+        env:
+          COSIM_BRIDGE_REQUIRE_NGSPICE: "1"
+      # The live engine drives the pinned ngspice child over pipes, so its
+      # check fails without it.
+      - name: Show what the live ngspice engine measured
+        run: cargo test -p cosim-bridge --test ngspice_engine -- --nocapture
         env:
           COSIM_BRIDGE_REQUIRE_NGSPICE: "1"
       - name: Show what the Icarus Verilog comparison measured

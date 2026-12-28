@@ -88,12 +88,13 @@
 //! # Versions
 //!
 //! The oracle is the `ngspice` on the path; its banner is printed with the
-//! observed errors. CI installs the Ubuntu 24.04 package, ngspice-42, and
-//! runs these comparisons under [`REQUIRE_NGSPICE`]. Observed on 2026-12-27
-//! with `cargo test -p cosim-bridge --test ngspice -- --nocapture`, on an
-//! 8-vCPU x86-64 host, with that package and with an ngspice-47 KLU build,
-//! both to the same three digits: the largest voltage error was 1.3e-8 V
-//! (PWM), 2.7e-8 V (relaxation) and 8.5e-8 V (SAR), and the largest
+//! observed errors. CI builds ngspice-47 from its release tarball
+//! (`scripts/install-ngspice.sh`) and runs these comparisons under
+//! [`REQUIRE_NGSPICE`]. Observed on 2026-12-27 with `cargo test -p
+//! cosim-bridge --test ngspice -- --nocapture`, on an 8-vCPU x86-64 host,
+//! with the Ubuntu 24.04 package, ngspice-42, and with an ngspice-47 KLU
+//! build, both to the same three digits: the largest voltage error was
+//! 1.3e-8 V (PWM), 2.7e-8 V (relaxation) and 8.5e-8 V (SAR), and the largest
 //! crossing-time error 1.73 fs (relaxation) and 1.36 fs (SAR).
 //!
 //! # Without the oracle

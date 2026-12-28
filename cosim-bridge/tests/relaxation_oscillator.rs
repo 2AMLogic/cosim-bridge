@@ -39,6 +39,9 @@
 //! one maximum step late, and applies its delays exactly, so its period lies
 //! in the same interval with the maximum step in place of `P + 1 fs`.
 
+#[path = "common/oracle.rs"]
+mod oracle;
+
 use cosim_bridge::connect::e2l::{self, E2lReceiver, Sample, Threshold};
 use cosim_bridge::connect::l2e::{self, L2eDriver, XPolicy};
 use cosim_bridge::connect::Logic;
@@ -50,10 +53,12 @@ use cosim_bridge::trace::{
     AnalogProbe, AnalogTrace, DigitalProbe, DigitalTrace, Quantity, RawEncoding, RecordingAnalog,
     RecordingDigital, Timescale,
 };
+use oracle::probe;
 use std::fs;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 const FS_PER_SECOND: f64 = 1.0e15;
 const NS: u64 = 1_000_000;
@@ -560,37 +565,58 @@ fn oracle_transitions(dir: &Path, name: &str, tmax: &str) -> Vec<(f64, u8)> {
 
 /// The `ngspice` the contract pins, as its version banner names it.
 const PINNED_ORACLE: &str = "ngspice-47";
+const TIMEOUT: Duration = Duration::from_secs(60);
+const REQUIRE_NGSPICE: &str = "COSIM_BRIDGE_REQUIRE_NGSPICE";
 
-/// The version banner of the `ngspice` on the path, or `None` with a message
-/// when there is none or it is not the pinned release.
+/// The version banner of the `ngspice` on the path when it is the pinned
+/// release, or `None` with a message when there is none or it is another
+/// release. Under `COSIM_BRIDGE_REQUIRE_NGSPICE` either is a failure instead,
+/// as in CI, so the comparison cannot be skipped silently. An `ngspice` that
+/// is there but cannot be launched, fails its probe or does not answer it in
+/// time fails either way.
 fn pinned_ngspice() -> Option<String> {
-    let Ok(version) = Command::new("ngspice").arg("--version").output() else {
-        eprintln!("skipped: ngspice is not installed");
-        return None;
+    let probed =
+        probe("ngspice", &["--version"], TIMEOUT).unwrap_or_else(|error| panic!("{error}"));
+    let skip = match &probed {
+        None => "ngspice is not installed".to_owned(),
+        Some(banner) if banner.contains(PINNED_ORACLE) => {
+            eprintln!("ngspice version: {}", banner.trim());
+            return probed;
+        }
+        Some(banner) => format!(
+            "the ngspice on the path is not {PINNED_ORACLE}, the pinned oracle, but {}",
+            banner
+                .lines()
+                .find(|line| line.contains("ngspice-"))
+                .unwrap_or("an ngspice of an unknown version")
+                .trim_start_matches(['*', ' '])
+        ),
     };
-    let banner = String::from_utf8_lossy(&version.stdout).trim().to_owned();
-    eprintln!("ngspice version: {banner}");
-    if !banner.contains(PINNED_ORACLE) {
-        eprintln!("skipped: {PINNED_ORACLE}, the pinned oracle, is not the ngspice on the path");
-        return None;
+    if std::env::var_os(REQUIRE_NGSPICE).is_some_and(|value| !value.is_empty()) {
+        panic!("{skip}: {REQUIRE_NGSPICE} is set, so the comparison cannot run");
     }
-    Some(banner)
+    eprintln!("skipped: {skip}");
+    None
 }
 
-/// Black-box check against the pinned `ngspice`, skipped with a message where
-/// it is not installed, which includes CI, and where another release is. The
-/// oracle detects each threshold at its first analog point past it, up to
-/// one maximum step late, and applies its delays exactly, so its period is
-/// the closed form plus at most `(2 + 2 kappa)` maximum steps, and never
-/// less; the excess shrinks with the step.
+/// Black-box check against the pinned `ngspice`. An ordinary run without it
+/// skips with a message, as one with another release does; under
+/// `COSIM_BRIDGE_REQUIRE_NGSPICE` either fails instead, as in CI, which builds
+/// ngspice-47 from its release tarball (`scripts/install-ngspice.sh`), puts
+/// it on the path and requires this comparison. The oracle detects each
+/// threshold at its first analog point past it, up to one maximum step late,
+/// and applies its delays exactly, so its period is the closed form plus at
+/// most `(2 + 2 kappa)` maximum steps, and never less; the excess shrinks
+/// with the step.
 ///
 /// Observed on ngspice-47 (KLU build) on 2026-12-24, with
 /// `ngspice -b <deck>` and this deck: 819.272735 ns at a 10 ps maximum step
 /// and 819.258396 ns at 2 ps, from the first two rising edges of `rx`. The
-/// contract records the same two periods to a picosecond. The oracle's
-/// release matters: ngspice-42, also on that host, does not hold the
-/// hysteresis of this band on the deck and chatters every few nanoseconds,
-/// so the check does not run against it.
+/// contract records the same two periods to a picosecond, and the release
+/// tarball's own build, which CI installs, gave the same digits on 2026-12-28.
+/// The oracle's release matters: ngspice-42, also on that host, does not hold
+/// the hysteresis of this band on the deck and chatters every few
+/// nanoseconds, so the check does not run against it.
 #[test]
 fn ngspice_runs_the_same_oscillator_closer_to_the_closed_form_at_a_smaller_step() {
     if pinned_ngspice().is_none() {

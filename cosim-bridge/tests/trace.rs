@@ -6,6 +6,9 @@
 //! rawfile, the receiver's crossings from the node voltage in the rawfile,
 //! and the digital events from the VCD file.
 
+#[path = "common/oracle.rs"]
+mod oracle;
+
 use cosim_bridge::connect::e2l::{self, E2lReceiver, Sample, Threshold};
 use cosim_bridge::connect::l2e::{self, L2eDriver, XPolicy};
 use cosim_bridge::connect::Logic;
@@ -18,11 +21,13 @@ use cosim_bridge::trace::{
     DigitalTrace, Error as TraceError, Quantity, RawEncoding, RecordingAnalog, RecordingDigital,
     StreamingBundle, Summary, Timescale, RAW_FILE, SUMMARY_FILE, VCD_FILE,
 };
+use oracle::{probe, run_stage, unique_dir};
 use std::collections::BTreeSet;
 use std::fs;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 const V_DD: f64 = 1.8;
 const V_IL: f64 = 0.6;
@@ -1831,18 +1836,24 @@ fn streaming_finishes_in_the_original_relative_destination() {
     assert!(fs::read_dir(elsewhere).unwrap().next().is_none());
 }
 
+/// How long the read-back's `ngspice` may take, its probe included.
+const TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Black-box read-back: ngspice loads both rawfiles and writes them out
 /// again, and its copies must hold the points that were written. Skipped
-/// where ngspice is not installed, which includes CI.
+/// where ngspice is not installed, which includes CI. An `ngspice` that is
+/// there but cannot be launched, fails its probe or does not answer it in
+/// time fails the read-back instead. The run is bounded by [`TIMEOUT`].
 #[test]
 fn ngspice_reads_both_rawfile_encodings_when_it_is_installed() {
-    if Command::new("ngspice").arg("--version").output().is_err() {
+    let probed =
+        probe("ngspice", &["--version"], TIMEOUT).unwrap_or_else(|error| panic!("{error}"));
+    if probed.is_none() {
         eprintln!("skipped: ngspice is not installed");
         return;
     }
     let run = simulate(false);
-    let dir = bundle_dir("ngspice read-back");
-    fs::create_dir_all(&dir).unwrap();
+    let dir = unique_dir("trace", "ngspice-read-back");
     for (name, encoding) in [
         ("ascii.raw", RawEncoding::Ascii),
         ("binary.raw", RawEncoding::Binary),
@@ -1858,16 +1869,14 @@ fn ngspice_reads_both_rawfile_encodings_when_it_is_installed() {
          load binary.raw\nwrite binary.back.raw all\n.endc\n.end\n",
     )
     .unwrap();
-    let output = Command::new("ngspice")
-        .args(["-b", "readback.cir"])
-        .current_dir(&dir)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "ngspice failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    run_stage(
+        &dir,
+        "ngspice",
+        &["-b", "readback.cir"],
+        "ngspice.log",
+        TIMEOUT,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
     let expected = read_raw(&fs::read(dir.join("binary.raw")).unwrap());
     for name in ["ascii.back.raw", "binary.back.raw"] {
         let back = read_raw(&fs::read(dir.join(name)).unwrap());
@@ -1895,4 +1904,5 @@ fn ngspice_reads_both_rawfile_encodings_when_it_is_installed() {
             assert_eq!(read, wrote, "{variable} in {name}");
         }
     }
+    fs::remove_dir_all(&dir).unwrap();
 }

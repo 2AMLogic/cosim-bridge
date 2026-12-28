@@ -4,11 +4,9 @@
 //! # The circuits
 //!
 //! The three switched-RC fixtures of `common/mod.rs` (PWM filter,
-//! relaxation feedback and SAR converter) and a transistor-level CMOS
-//! inverter, each as a netlist the child solves live. The section 4.9
-//! relaxation oscillator of `relaxation_oscillator.rs` is not run live: its
-//! driver ramps over 1 ns, and this adapter's drive is an ideal step. The
-//! switched-RC
+//! relaxation feedback and SAR converter), the section 4.9 relaxation
+//! oscillator of `relaxation_oscillator.rs` and a transistor-level CMOS
+//! inverter, each as a netlist the child solves live. The switched-RC
 //! decks are a resistance of 1 kOhm into the fixture's capacitance, its
 //! initial capacitor voltage prescribed by `.ic` and solved as the
 //! operating point the engine's initialisation orders; the drive is an
@@ -486,6 +484,8 @@ fn tau_ln_ratio(threshold_v: f64) -> f64 {
 #[derive(Debug)]
 struct DelayedBuffer {
     delay_fs: u64,
+    /// Whether the output is the input's complement.
+    inverting: bool,
     input: Logic,
     output: Logic,
     pending: Option<(u64, Logic)>,
@@ -517,7 +517,11 @@ impl DigitalEngine for DelayedBuffer {
             panic!("expected one comparator level, got {inputs:?}");
         };
         self.driven.push((at_fs, *input));
-        self.input = *input;
+        self.input = match *input {
+            Logic::Zero if self.inverting => Logic::One,
+            Logic::One if self.inverting => Logic::Zero,
+            other => other,
+        };
         let scheduled = self.pending.map_or(self.output, |(_, level)| level);
         if self.input != scheduled {
             self.pending = Some((at_fs + self.delay_fs, self.input));
@@ -647,6 +651,7 @@ impl DelayedBuffer {
     fn delaying(delay_fs: u64) -> Self {
         Self {
             delay_fs,
+            inverting: false,
             input: Logic::X,
             output: Logic::X,
             pending: None,
@@ -868,5 +873,225 @@ fn a_timeout_carries_what_the_child_emitted() {
     };
     for emitted in ["banner", "trouble", "ngspice 1 -> "] {
         assert!(context.contains(emitted), "{error}");
+    }
+}
+
+/// Two thresholds crossed inside one tick, the child stopping past the
+/// first before it reaches the second: a linear ramp of 1 V over 1000 fs
+/// crosses 0.10015 V at 100.15 fs and 0.10075 V at 100.75 fs. Both land
+/// together at tick 101, on the solution of that tick.
+#[test]
+fn crossings_within_one_tick_land_together_on_the_solution_of_that_tick() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let mut engine = NgspiceEngine::spawn(
+        "ngspice",
+        "Ramp\nVtest out 0 PWL(0 0 1000f 1)\nVdrive d 0 0\nR1 d 0 1k",
+        drive(0.0),
+        vec![
+            comparator("out", 0.0, 0.10015),
+            comparator("out", 0.0, 0.10075),
+        ],
+        &["out".to_owned()],
+        Options {
+            max_step_fs: 1,
+            ..options(1_000)
+        },
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    engine.try_initialize(&[Logic::Zero]).unwrap();
+    let step = engine.try_advance(0, 900).unwrap();
+    assert_eq!(step.reached_fs, 101);
+    let crossed: Vec<usize> = step.crossings.iter().map(|c| c.comparator).collect();
+    assert_eq!(crossed, [0, 1]);
+    let landed = last_sample(&mut engine);
+    assert!((landed.volts[0] - 0.101).abs() < 1.0e-6, "{landed:?}");
+}
+
+/// A comparator that starts between its thresholds resolves at whichever it
+/// reaches first: here a discharge from 0.5 V reaches 0.25 V at
+/// `ln 2` time constants.
+#[test]
+fn an_unknown_comparator_resolves_on_a_falling_crossing() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let mut engine = NgspiceEngine::spawn(
+        "ngspice",
+        &deck(0.5, 1.0e-12),
+        drive(0.0),
+        vec![comparator("nc", 0.25, 0.75)],
+        &["nc".to_owned()],
+        options(5_000_000),
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    // The stamp is 0.5 V while the operating point is solved, then 0 V.
+    engine.try_initialize(&[Logic::Zero]).unwrap();
+    assert_eq!(engine.comparator_levels(), vec![Logic::X]);
+    let step = engine.try_advance(0, 2_000_000).unwrap();
+    assert_eq!(step.crossings.len(), 1);
+    assert_eq!(engine.comparator_levels(), vec![Logic::Zero]);
+    let crossing_fs = 1_000_000.0 * std::f64::consts::LN_2;
+    assert!(
+        (step.reached_fs as f64 - crossing_fs).abs() <= TIME_TOLERANCE_FS,
+        "{step:?}"
+    );
+}
+
+/// The first line is the title even when it reads as a comment, so no
+/// element after it is taken for the title.
+#[test]
+fn a_comment_like_title_leaves_every_element_in_the_circuit() {
+    if !pinned_ngspice() {
+        return;
+    }
+    for title in ["* Divider", "Divider", ""] {
+        let mut engine = NgspiceEngine::spawn(
+            "ngspice",
+            &format!("{title}\nR1 in out 1k\nR2 out 0 1k\nVdrive in 0 0"),
+            drive(0.0),
+            vec![],
+            &["out".to_owned()],
+            options(1_000_000),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        engine.try_initialize(&[Logic::One]).unwrap();
+        let initial = last_sample(&mut engine);
+        assert_eq!(initial.volts[0], 0.5, "title {title:?}");
+    }
+}
+
+/// A drive bound to a source the circuit does not have is an error at the
+/// first change, not a recorded stamp the circuit never saw.
+#[test]
+fn a_source_the_circuit_does_not_have_is_rejected() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let mut engine = NgspiceEngine::spawn(
+        "ngspice",
+        "Typo\nVdrive out 0 0\nR1 out 0 1k",
+        Drive {
+            source: "Vtypo".to_owned(),
+            ..drive(0.0)
+        },
+        vec![],
+        &["out".to_owned()],
+        options(1_000_000),
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let error = engine.try_initialize(&[Logic::One]).unwrap_err();
+    assert!(
+        matches!(&error, Error::DriveRejected { source, context }
+            if source == "Vtypo" && context.contains("vtypo")),
+        "{error}"
+    );
+}
+
+/// The timeout bounds the whole exchange: a child that never reads its
+/// input, and one that never stops writing, are both given up on.
+#[cfg(unix)]
+#[test]
+fn one_deadline_covers_the_whole_exchange() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Far more than a pipe holds, so that the write itself blocks.
+    let netlist = format!("Large\n{}", "R1 a 0 1k\n".repeat(100_000));
+    for (name, body) in [
+        ("deaf-ngspice.sh", "exec sleep 30"),
+        (
+            "chatty-ngspice.sh",
+            "while true; do echo noise || exit; sleep 0.05; done",
+        ),
+    ] {
+        let script = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let error = NgspiceEngine::spawn(
+            script.to_str().unwrap(),
+            &netlist,
+            drive(0.5),
+            vec![],
+            &[],
+            Options {
+                timeout: Duration::from_secs(1),
+                ..options(5_000_000)
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Timeout { .. }), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{name}");
+    }
+}
+
+/// The section 4.9 relaxation oscillator with the child as the live analog
+/// side. The receiver's thresholds are the comparator; its 1 ns delay and
+/// the inverter's are the digital side's 2 ns. The driver's 1 ns ramp is in
+/// the netlist: the ideal step of `Vdrive` is followed at a slew rate of
+/// 1 V/ns, a 1 mA limit into 1 pF, with a 1 ps tail over the last 1 mV.
+///
+/// The closed form of the period is `relaxation_oscillator.rs`'s. A ramp
+/// that starts `e` late lengthens a period by at most `(2 + 2 kappa) e`, so
+/// the run is held to that with the maximum step for `e`, as that file
+/// holds its oracle, plus 1 ps for the tail; the child may also land under
+/// the closed form by as much, its ramp being a numerical one.
+#[test]
+fn the_relaxation_oscillator_runs_live_in_ngspice() {
+    if !pinned_ngspice() {
+        return;
+    }
+    const STEP_FS: u64 = 5_000;
+    const STOP_FS: u64 = 3_000_000_000;
+    const NETLIST: &str = "\
+        Relaxation oscillator of contract 4.9, live\n\
+        Vdrive cmd 0 0\n\
+        Bslew 0 drv I = max(-1m, min(1m, v(cmd) - v(drv)))\n\
+        Cslew drv 0 1p\n\
+        Bbuffer n2 0 V = v(drv)\n\
+        R1 n2 n1 1k\n\
+        C1 n1 0 1n\n\
+        .ic v(n1)=0";
+    let engine = NgspiceEngine::spawn(
+        "ngspice",
+        NETLIST,
+        drive(0.5),
+        vec![comparator("n1", 0.4, 0.6)],
+        &["n1".to_owned(), "drv".to_owned()],
+        Options {
+            max_step_fs: STEP_FS,
+            ..options(STOP_FS)
+        },
+    )
+    .unwrap_or_else(|error| panic!("the child could not start: {error}"));
+    let mut analog = RecordingAnalog::new(engine).unwrap();
+    let mut inverter = DelayedBuffer {
+        inverting: true,
+        ..DelayedBuffer::delaying(2_000_000)
+    };
+    Coordinator::new(CoordinatorOptions::default())
+        .run_to(&mut inverter, &mut analog, STOP_FS)
+        .unwrap_or_else(|error| panic!("the live run failed: {error}"));
+    let (engine, _) = analog.finish().unwrap();
+    assert_eq!(engine.statistics().replay_mismatches, 0);
+
+    let at_ramp_start: f64 = 1.0 - 0.4 * (-2.0e-3_f64).exp();
+    let at_ramp_end = 1000.0 + (at_ramp_start - 1001.0) * (-1.0e-3_f64).exp();
+    let period_fs = 2.0 * (3.0 + 1000.0 * (at_ramp_end / 0.4).ln()) * 1.0e6;
+    let kappa = 0.4 * (-3.0e-3_f64).exp() / at_ramp_end;
+    let bound_fs = (2.0 + 2.0 * kappa) * STEP_FS as f64 + 1_000.0;
+
+    let rising: Vec<u64> = inverter
+        .edges
+        .iter()
+        .filter(|(_, level)| *level == Logic::One)
+        .map(|(tick_fs, _)| *tick_fs)
+        .collect();
+    assert!(rising.len() >= 4, "{rising:?}");
+    for pair in rising[1..].windows(2) {
+        let excess_fs = (pair[1] - pair[0]) as f64 - period_fs;
+        eprintln!("live oscillator: period excess {excess_fs:.1} fs, bound {bound_fs:.1} fs");
+        assert!(excess_fs.abs() <= bound_fs, "excess {excess_fs} fs");
     }
 }

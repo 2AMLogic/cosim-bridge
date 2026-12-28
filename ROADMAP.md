@@ -82,7 +82,8 @@ The README plan has five items. Against them:
   ([`docs/notes/ngspice-pipe-feasibility.md`](docs/notes/ngspice-pipe-feasibility.md)
   records what the pinned release can and cannot do). CI requires
   `cosim-bridge/tests/ngspice_engine.rs`: the three switched-RC fixtures
-  live against their closed forms, a transistor-level inverter in a ring
+  live against their closed forms, the section 4.9 relaxation oscillator
+  against its closed-form period, a transistor-level inverter in a ring
   with a Rust buffer with a trace bundle, and the typed failures. No
   adapter exists for `iapyx` or `capsaicin`, and no issue for them.
   `cosim-bridge-wasm` binds manifests to an in-crate test plant for the browser

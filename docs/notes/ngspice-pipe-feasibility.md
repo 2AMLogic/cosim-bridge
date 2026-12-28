@@ -100,7 +100,7 @@ back to its stamp of tick zero, `run` to the first committed tick, then
 each committed tick in turn, with the source changes made at each. That
 returns the child to the solution it had at the interval's start, bit for
 bit: in the live runs below, every replay reproduced the values read at the
-committed tick (`Statistics::replay_mismatches` is 0 over 16 replays). Then
+committed tick (`Statistics::replay_mismatches` is 0 in each). Then
 `stop when time = 1696148f`, the tick the closed form rounds up to, and
 `resume`:
 
@@ -155,21 +155,25 @@ numerical matter bounded by the step settings.
   no `uic`, so the circuit starts from the operating point the stamps of
   tick zero give, the order section 4.5 of the co-simulation contract
   fixes. A netlist prescribes its initial energy with `.ic`.
-- **The section 4.9 relaxation oscillator is not run live.** The deck of
+- **A driver ramp belongs in the netlist.** The section 4.9 relaxation
+  oscillator of
   [`relaxation_oscillator.rs`](../../cosim-bridge/tests/relaxation_oscillator.rs)
-  has a driver that ramps over 1 ns, which an ideal-step drive cannot
-  express, and its closed-form period includes that ramp. Shaping the ramp
-  inside the netlist from the engine's step was not tried. That deck is
-  still compared with its closed form by `ngspice` running it alone, with
-  its own bridge elements. The relaxation feedback that does run live is
-  the switched-RC fixture of `common/mod.rs`.
+  has a driver that ramps over 1 ns. Live, the netlist follows the engine's
+  ideal step at 1 V/ns (a behavioural current source limited to 1 mA into
+  1 pF, with a 1 ps tail over the last 1 mV). At a 5 ps maximum step each
+  measured period was 2.8 fs over the closed form's 819.2568 ns
+  (`the_relaxation_oscillator_runs_live_in_ngspice`, held to 17.6 ps).
+- **The drive is a plain DC source.** The engine reads the source back
+  after each change and fails with `DriveRejected` when the circuit has no
+  such source. A time function on that source (`PWL`, `PULSE`) would
+  override the value set, which the read-back does not show.
 - **Comparator chatter.** A comparator with no hysteresis (`low == high`)
   can re-arm on the threshold it has just landed on. A stop that then fires
   at the start point ends the run with `AnalogStoppedOutside`.
 - **A replay mismatch is counted, not fatal.** The engine goes on from the
   replayed state; `Statistics::replay_mismatches` is for the caller to check.
-- **Cost of a crossing.** Each crossing the proposal passes costs a replay
-  of the whole committed history, so a run with many crossings costs
+- **Cost of a crossing.** A crossing costs a replay of the whole committed
+  history unless the child already stands on its tick, so a run with many crossings costs
   quadratically in its length. The live tests take under a second each on
   this host; nothing here is a performance claim.
 - **One child, one engine.** Nothing is shared between engines, and a
@@ -182,8 +186,8 @@ numerical matter bounded by the step settings.
 The gate passes. The adapter is `cosim_bridge::ngspice`, checked by
 `cosim-bridge/tests/ngspice_engine.rs`: the three switched-RC fixtures live
 against their closed forms (9, 6 and 10 commit ticks within 3.5e-9 V,
-6.9e-9 V and 2.0e-8 V; every comparator change within 1 fs), a
-transistor-level CMOS inverter in a ring with a Rust buffer, run twice with
+6.9e-9 V and 2.0e-8 V; every comparator change within 1 fs), the section 4.9
+relaxation oscillator, a transistor-level CMOS inverter in a ring with a Rust buffer, run twice with
 the same event ticks and byte-identical traces, and the typed failures:
 a convergence failure carries the child's `Timestep too small`, an unknown
 watched or compared node carries the child's message about it, a killed

@@ -33,17 +33,19 @@
 //! 1. **A proposal.** `stop when time = until` and, for each comparator, a
 //!    stop on the threshold it is armed for; then `resume`. The child lands
 //!    at the horizon, or at its first point past a threshold.
-//! 2. **The landing.** When a comparator reached its threshold at a point
-//!    later than the tick its crossing rounds up to, the engine replays the
+//! 2. **The landing.** When a comparator reached its threshold and the
+//!    child is not exactly on the tick its crossing rounds up to (dated on
+//!    the child's unrounded times), the engine replays the
 //!    run to `from_fs`: the child's plots and stops are cleared, every
 //!    source is set back to its first stamp of tick zero, and the committed
 //!    landings are re-enacted, each pause at its own tick with every source
 //!    change made there, tick zero's included, so the child
 //!    returns to the solution it had at `from_fs`. Then `stop when time =
 //!    <tick>` and `resume` put the solution exactly at the crossing tick,
-//!    where the feedback is applied before the next advance.
+//!    where the feedback is applied before the next advance. Every
+//!    comparator that has reached its threshold there is reported with it.
 //!
-//! The replay costs the whole committed history per crossing, so the engine
+//! A replay costs the whole committed history, so the engine
 //! is conservative ([`AnalogEngine::checkpoint`] is `None`) and the
 //! coordinator never asks it to restore. A crossing is dated by linear
 //! interpolation between the two points around it, so its time carries that
@@ -94,9 +96,9 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Write};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const FS_PER_SECOND: f64 = 1.0e15;
 /// Lines of the child's standard error a diagnosis carries.
@@ -127,14 +129,16 @@ pub struct Options {
     /// The end of the child's analysis, in femtoseconds: no horizon may be
     /// proposed past it. At least one.
     pub stop_fs: u64,
-    /// Longest wait for the child to answer one exchange.
+    /// Longest one exchange may take, from the send of its commands to the
+    /// end of the child's answer.
     pub timeout: Duration,
 }
 
 /// How the one independent voltage source takes the digital outputs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Drive {
-    /// Name of the voltage source, as the netlist names it.
+    /// Name of the voltage source, as the netlist names it: a plain DC
+    /// source, with no time function that would override the value set.
     pub source: String,
     /// Volts per count of the outputs read as an unsigned code, most
     /// significant bit first: a binary DAC into an ideal source.
@@ -197,6 +201,14 @@ pub enum Error {
         until_fs: u64,
         /// The analysis end.
         stop_fs: u64,
+    },
+    /// The child did not take a source change: the netlist has no such
+    /// voltage source, or the source does not read the value back.
+    DriveRejected {
+        /// The source, as [`Drive::source`] names it.
+        source: String,
+        /// What the child said.
+        context: String,
     },
     /// The child did not answer an exchange in [`Options::timeout`].
     Timeout {
@@ -270,6 +282,12 @@ impl fmt::Display for Error {
                 f,
                 "the horizon {until_fs} fs lies past the child's analysis end at {stop_fs} fs"
             ),
+            Self::DriveRejected {
+                source: name,
+                context,
+            } => {
+                write!(f, "the child did not set the source {name}: {context}")
+            }
             Self::Timeout {
                 command,
                 timeout,
@@ -303,6 +321,34 @@ impl std::error::Error for Error {}
 /// ngspice-47 (module docs).
 pub fn min_interval_fs(max_step_fs: u64) -> u64 {
     (max_step_fs as f64 * 1.5e-4).ceil() as u64
+}
+
+/// A point of the child's solution at the time the child gave it, which
+/// after a threshold stop lies between ticks.
+#[derive(Clone, Debug)]
+struct Point {
+    /// The child's time in femtoseconds, on a tick when within
+    /// [`tick_tolerance_fs`] of one.
+    time_fs: f64,
+    /// One voltage per column.
+    volts: Vec<f64>,
+}
+
+impl Point {
+    /// The first tick at or after the point.
+    fn tick_fs(&self) -> u64 {
+        self.time_fs.ceil() as u64
+    }
+
+    fn is_at(&self, tick_fs: u64) -> bool {
+        self.time_fs == tick_fs as f64
+    }
+}
+
+/// How far a printed time may lie from a tick and still be on it: the
+/// rounding of the child's seconds, far below any interval it resolves.
+fn tick_tolerance_fs(time_fs: f64) -> f64 {
+    (time_fs * 1.0e-12).max(1.0e-3)
 }
 
 /// A solution point of the child: its tick and the voltages of the
@@ -341,8 +387,8 @@ impl PointIndex {
 pub struct Statistics {
     /// Exchanges with the child.
     pub exchanges: u64,
-    /// Replays to the committed tick: one per crossing the proposal
-    /// passed.
+    /// Replays to the committed tick: one per crossing the child was not
+    /// already standing on the tick of.
     pub replays: u64,
     /// Replays that did not reproduce the values read at the committed
     /// tick. Zero on a deterministic child.
@@ -364,35 +410,21 @@ struct ComparatorState {
 }
 
 impl ComparatorState {
-    /// The threshold the comparator is armed for and whether it rises to
-    /// it: a comparator at `1` waits to fall to `low`, anything else waits
-    /// to rise to `high`.
-    fn armed(&self) -> (f64, bool) {
-        match self.level {
-            Logic::One => (self.low, false),
-            _ => (self.high, true),
-        }
+    /// The thresholds the comparator is armed for, each with the level
+    /// reaching it gives: `1` waits to fall to `low`, `0` to rise to
+    /// `high`, and an unknown level, between the two, waits for either.
+    fn armed(&self) -> impl Iterator<Item = (f64, Logic)> {
+        let fall = (self.level != Logic::Zero).then_some((self.low, Logic::Zero));
+        let rise = (self.level != Logic::One).then_some((self.high, Logic::One));
+        rise.into_iter().chain(fall)
     }
 
-    fn reached(&self, volts: f64) -> bool {
-        let (threshold, rising) = self.armed();
-        if rising {
-            volts >= threshold
-        } else {
-            volts <= threshold
-        }
-    }
-
-    fn flipped(&self) -> Self {
-        Self {
-            low: self.low,
-            high: self.high,
-            level: if self.level == Logic::One {
-                Logic::Zero
-            } else {
-                Logic::One
-            },
-        }
+    /// The armed threshold `volts` has reached and the level it gives.
+    fn reached(&self, volts: f64) -> Option<(f64, Logic)> {
+        self.armed().find(|&(threshold, level)| match level {
+            Logic::One => volts >= threshold,
+            _ => volts <= threshold,
+        })
     }
 }
 
@@ -412,7 +444,9 @@ struct Landing {
 /// of the failing exchange and should be discarded.
 pub struct NgspiceEngine {
     child: Child,
-    stdin: ChildStdin,
+    /// Batches for the thread that owns the child's standard input, so
+    /// that a child which stops reading cannot block the engine.
+    input: Sender<Vec<u8>>,
     lines: Receiver<String>,
     /// The bytes of standard output after the last newline.
     partial: Arc<Mutex<Vec<u8>>>,
@@ -449,7 +483,7 @@ impl NgspiceEngine {
     /// Start `program`, load `netlist` into it, and bind it to the boundary.
     ///
     /// The netlist is the circuit alone: its first line is the title, as in
-    /// any SPICE deck, and it holds no analysis and no control block, which
+    /// any SPICE deck, and is not read as anything else. It holds no analysis and no control block, which
     /// the engine owns ([`Error::UnsupportedDeckLine`]). The drive names
     /// the voltage source that takes the outputs as one code; every
     /// comparator and watched node names a node. The nodes are checked
@@ -473,7 +507,8 @@ impl NgspiceEngine {
                 parameter: "volts_per_count and unknown_voltage",
             });
         }
-        if drive.source.trim().is_empty() {
+        let voltage_source = drive.source.starts_with(['v', 'V']);
+        if !voltage_source || drive.source.contains(char::is_whitespace) {
             return Err(Error::InvalidParameter {
                 parameter: "source",
             });
@@ -530,7 +565,7 @@ impl NgspiceEngine {
                 program: program.to_owned(),
                 message: error.to_string(),
             })?;
-        let stdin = child.stdin.take().expect("stdin is piped");
+        let input = spawn_writer(child.stdin.take().expect("stdin is piped"));
         let partial = Arc::new(Mutex::new(Vec::new()));
         let (sender, lines) = std::sync::mpsc::channel();
         spawn_reader(
@@ -556,7 +591,7 @@ impl NgspiceEngine {
         );
         let mut engine = Self {
             child,
-            stdin,
+            input,
             lines,
             partial,
             error_tail,
@@ -610,11 +645,10 @@ impl NgspiceEngine {
 
     fn close(&mut self, grace: Duration) -> io::Result<ExitStatus> {
         if self.child.try_wait()?.is_none() {
-            let _ = self.stdin.write_all(b"quit\n");
-            let _ = self.stdin.flush();
-            let deadline = std::time::Instant::now() + grace;
+            let _ = self.input.send(b"quit\n".to_vec());
+            let deadline = Instant::now() + grace;
             while self.child.try_wait()?.is_none() {
-                if std::time::Instant::now() >= deadline {
+                if Instant::now() >= deadline {
                     let _ = self.child.kill();
                     return self.child.wait();
                 }
@@ -629,8 +663,11 @@ impl NgspiceEngine {
     fn load(&mut self, netlist: &str) -> Result<(), Error> {
         let step = seconds(self.options.max_step_fs);
         let stop = seconds(self.options.stop_fs);
-        let mut batch = String::from("set numdgt=17\n");
-        for raw in netlist.lines() {
+        // The first line is the netlist's title, whatever it looks like.
+        // The engine sends its own in that place, so that no line after it
+        // is read as the title.
+        let mut batch = String::from("set numdgt=17\ncircbyline cosim-bridge netlist\n");
+        for raw in netlist.lines().skip(1) {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('*') || line.eq_ignore_ascii_case(".end") {
                 continue;
@@ -663,21 +700,22 @@ impl NgspiceEngine {
             .unwrap_or("")
             .to_owned();
         let since = *self.error_lines.lock().expect("error count");
-        let written = self
-            .stdin
-            .write_all(batch.as_bytes())
-            .and_then(|()| {
-                self.stdin
-                    .write_all(format!("echo {sentinel}\n").as_bytes())
-            })
-            .and_then(|()| self.stdin.flush());
-        if let Err(error) = written {
-            return Err(self.exited(&format!("its input closed: {error}"), since));
+        // One deadline covers the send and the whole answer.
+        let started = Instant::now();
+        let sent = format!("{batch}echo {sentinel}\n").into_bytes();
+        if self.input.send(sent).is_err() {
+            return Err(self.exited("its input closed", since));
         }
         self.statistics.exchanges += 1;
         let mut lines = Vec::new();
         loop {
-            match self.lines.recv_timeout(self.options.timeout) {
+            let remaining = self.options.timeout.saturating_sub(started.elapsed());
+            let received = if remaining.is_zero() {
+                Err(RecvTimeoutError::Timeout)
+            } else {
+                self.lines.recv_timeout(remaining)
+            };
+            match received {
                 Ok(line) => match strip_prompts(&line) {
                     answer if answer == sentinel => return Ok(lines),
                     answer => lines.push(answer.to_owned()),
@@ -769,7 +807,7 @@ impl NgspiceEngine {
 
     /// Print a point of every column and parse it. `None` when the child
     /// prints no time, because its vectors are empty.
-    fn read_point(&mut self, index: PointIndex) -> Result<Option<Sample>, Error> {
+    fn read_point(&mut self, index: PointIndex) -> Result<Option<Point>, Error> {
         let since = *self.error_lines.lock().expect("error count");
         let mut batch = match index {
             PointIndex::First => String::new(),
@@ -794,6 +832,31 @@ impl NgspiceEngine {
 
     fn alter(&self, volts: f64) -> String {
         format!("alter {} dc={volts:.17e}\n", self.drive.source)
+    }
+
+    /// Read the source back after a change, so that a change the child did
+    /// not take never enters the history.
+    fn verify_drive(&mut self, volts: f64, since: u64) -> Result<(), Error> {
+        let name = self.drive.source.to_ascii_lowercase();
+        let lines = self.exchange(&format!("print @{name}[dc]\n"))?;
+        let prefix = format!("@{name}[dc] = ");
+        let read = lines
+            .iter()
+            .filter_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix(&prefix)
+                    .map(str::to_owned)
+            })
+            .find_map(|value| value.trim().parse::<f64>().ok());
+        if read.is_some_and(|read| (read - volts).abs() <= 1.0e-12 * volts.abs()) {
+            return Ok(());
+        }
+        let stderr = self.output_naming(since, &name);
+        let said = lines[lines.len().saturating_sub(DIAGNOSIS_LINES)..].join("\n");
+        Err(Error::DriveRejected {
+            source: self.drive.source.clone(),
+            context: format!("asked for {volts} V\n{said}\n{stderr}"),
+        })
     }
 
     /// Make the source changes of a replayed landing.
@@ -856,7 +919,7 @@ impl NgspiceEngine {
         }
         let point = self.read_point(PointIndex::Last)?;
         match point {
-            Some(point) if point.tick_fs == self.now_fs => {
+            Some(point) if point.is_at(self.now_fs) => {
                 if point.volts != self.volts {
                     self.statistics.replay_mismatches += 1;
                 }
@@ -865,7 +928,7 @@ impl NgspiceEngine {
             Some(point) => Err(Error::Protocol {
                 message: format!(
                     "a replay to {} fs landed at {} fs",
-                    self.now_fs, point.tick_fs
+                    self.now_fs, point.time_fs
                 ),
             }),
             None => Err(self.solver_stopped()),
@@ -884,28 +947,40 @@ impl NgspiceEngine {
         classify(diagnosis.unwrap_or_else(|| "no output".to_owned()))
     }
 
-    /// Date each crossing of `reached` between `before` and `now`, and
-    /// return the earliest tick with the comparators that land there, in
-    /// index order.
+    /// Every comparator that has reached an armed threshold at `point`,
+    /// with that threshold and the level it gives.
+    fn reached(&self, point: &Point) -> Vec<(usize, f64, Logic)> {
+        self.comparators
+            .iter()
+            .zip(&self.comparator_columns)
+            .enumerate()
+            .filter_map(|(index, ((_, comparator), &column))| {
+                let (threshold, level) = comparator.reached(point.volts[column])?;
+                Some((index, threshold, level))
+            })
+            .collect()
+    }
+
+    /// Date each crossing of `reached` between `before` and `now`, on the
+    /// child's own times, and return the earliest tick with the
+    /// comparators that cross by it, in index order.
     fn landing(
         &self,
-        reached: &[usize],
-        before: &Sample,
-        now: &Sample,
+        reached: &[(usize, f64, Logic)],
+        before: &Point,
+        now: &Point,
         from_fs: u64,
-    ) -> Result<(u64, Vec<usize>), Error> {
+    ) -> Result<(u64, Vec<(usize, Logic)>), Error> {
         let mut ticks = Vec::with_capacity(reached.len());
-        for &index in reached {
-            let (_, comparator) = &self.comparators[index];
-            let (threshold, _) = comparator.armed();
+        for &(index, threshold, _) in reached {
             let column = self.comparator_columns[index];
-            let (t0, v0) = (before.tick_fs as f64, before.volts[column]);
-            let (t1, v1) = (now.tick_fs as f64, now.volts[column]);
+            let (t0, v0) = (before.time_fs, before.volts[column]);
+            let (t1, v1) = (now.time_fs, now.volts[column]);
             if v0 == v1 || !(v1 - v0).is_finite() {
                 return Err(Error::Protocol {
                     message: format!(
-                        "v({}) reads {v0} V at {} fs and {v1} V at {} fs around its crossing",
-                        self.comparators[index].0, before.tick_fs, now.tick_fs
+                        "v({}) reads {v0} V at {t0} fs and {v1} V at {t1} fs around its crossing",
+                        self.comparators[index].0
                     ),
                 });
             }
@@ -913,40 +988,46 @@ impl NgspiceEngine {
             let time_fs = t0 + fraction * (t1 - t0);
             // The first tick at or after the crossing, never the start
             // itself: a comparator at its threshold at the start is not a
-            // new crossing.
-            let tick_fs = commit_tick(time_fs).unwrap_or(from_fs.saturating_add(1));
-            ticks.push(tick_fs.max(from_fs.saturating_add(1)).min(now.tick_fs));
+            // new crossing. A crossing within the rounding of a tick is on
+            // it.
+            let tick_fs = commit_tick(time_fs - tick_tolerance_fs(time_fs).min(time_fs.max(0.0)))
+                .unwrap_or(from_fs.saturating_add(1));
+            ticks.push(tick_fs.max(from_fs.saturating_add(1)).min(now.tick_fs()));
         }
         let tick_fs = ticks.iter().copied().min().expect("a reached comparator");
         let set = reached
             .iter()
             .zip(ticks)
             .filter(|(_, tick)| *tick == tick_fs)
-            .map(|(&index, _)| index)
+            .map(|(&(index, _, level), _)| (index, level))
             .collect();
         Ok((tick_fs, set))
     }
 
     /// Take the levels of the crossing comparators over, and the point as
     /// the committed one.
-    fn commit(&mut self, point: Sample, crossings: &[usize]) -> AnalogStep {
-        for &index in crossings {
-            self.comparators[index].1 = self.comparators[index].1.flipped();
+    fn commit(&mut self, point: Point, crossings: &[(usize, Logic)]) -> AnalogStep {
+        for &(index, level) in crossings {
+            self.comparators[index].1.level = level;
         }
-        if self.history.last().map(|landing| landing.tick_fs) != Some(point.tick_fs) {
+        let tick_fs = point.tick_fs();
+        if self.history.last().map(|landing| landing.tick_fs) != Some(tick_fs) {
             self.history.push(Landing {
-                tick_fs: point.tick_fs,
+                tick_fs,
                 alters: Vec::new(),
             });
         }
-        self.now_fs = point.tick_fs;
+        self.now_fs = tick_fs;
         self.volts.clone_from(&point.volts);
-        self.fresh.push(point);
+        self.fresh.push(Sample {
+            tick_fs,
+            volts: point.volts,
+        });
         AnalogStep {
             reached_fs: self.now_fs,
             crossings: crossings
                 .iter()
-                .map(|&comparator| Crossing {
+                .map(|&(comparator, _)| Crossing {
                     tick_fs: self.now_fs,
                     comparator,
                 })
@@ -962,11 +1043,12 @@ impl NgspiceEngine {
     fn propose(&mut self, from_fs: u64, until_fs: u64) -> Result<AnalogStep, Error> {
         let mut batch = format!("delete all\nstop when time = {until_fs}f\n");
         for (node, comparator) in &self.comparators {
-            let (threshold, rising) = comparator.armed();
-            let relation = if rising { "ge" } else { "le" };
-            batch.push_str(&format!(
-                "stop when v({node}) {relation} {threshold:.17e}\n"
-            ));
+            for (threshold, level) in comparator.armed() {
+                let relation = if level == Logic::One { "ge" } else { "le" };
+                batch.push_str(&format!(
+                    "stop when v({node}) {relation} {threshold:.17e}\n"
+                ));
+            }
         }
         batch.push_str("resume\n");
         let since = *self.error_lines.lock().expect("error count");
@@ -974,25 +1056,17 @@ impl NgspiceEngine {
         let Some(now) = self.read_point(PointIndex::Last)? else {
             return Err(self.solver_stopped());
         };
-        if now.tick_fs > until_fs {
+        if now.time_fs > until_fs as f64 {
             return Err(Error::Protocol {
                 message: format!(
                     "asked to stop at {until_fs} fs, the child landed at {} fs",
-                    now.tick_fs
+                    now.time_fs
                 ),
             });
         }
-        let reached = self
-            .comparators
-            .iter()
-            .enumerate()
-            .filter(|(index, (_, comparator))| {
-                comparator.reached(now.volts[self.comparator_columns[*index]])
-            })
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
+        let reached = self.reached(&now);
         if reached.is_empty() {
-            return match now.tick_fs == until_fs {
+            return match now.is_at(until_fs) {
                 true => Ok(self.commit(now, &[])),
                 false => {
                     let diagnosis = nonempty(self.output_since(since))
@@ -1000,7 +1074,7 @@ impl NgspiceEngine {
                         .unwrap_or_else(|| "no output".to_owned());
                     Err(classify(format!(
                         "at {} fs before the horizon at {until_fs} fs: {diagnosis}",
-                        now.tick_fs
+                        now.time_fs
                     )))
                 }
             };
@@ -1010,8 +1084,8 @@ impl NgspiceEngine {
                 message: "the child has no point before its landing".to_owned(),
             });
         };
-        let (tick_fs, set) = self.landing(&reached, &before, &now, from_fs)?;
-        if tick_fs == now.tick_fs {
+        let (tick_fs, mut set) = self.landing(&reached, &before, &now, from_fs)?;
+        if now.is_at(tick_fs) {
             return Ok(self.commit(now, &set));
         }
         self.replay()?;
@@ -1020,16 +1094,44 @@ impl NgspiceEngine {
         let Some(exact) = self.read_point(PointIndex::Last)? else {
             return Err(self.solver_stopped());
         };
-        if exact.tick_fs != tick_fs {
+        if !exact.is_at(tick_fs) {
             return Err(Error::Protocol {
                 message: format!(
                     "asked to land at {tick_fs} fs, the child landed at {} fs",
-                    exact.tick_fs
+                    exact.time_fs
                 ),
             });
         }
+        // The child may have stopped past one threshold before it reached
+        // another that also crosses by this tick: the solution at the tick
+        // completes the set.
+        for (index, _, level) in self.reached(&exact) {
+            if !set.iter().any(|&(member, _)| member == index) {
+                set.push((index, level));
+            }
+        }
+        set.sort_by_key(|&(index, _)| index);
         Ok(self.commit(exact, &set))
     }
+}
+
+/// Write each batch to the child's standard input on a thread of its own.
+/// The thread ends, closing the pipe, when a write fails or the engine is
+/// dropped; a write blocked on a full pipe ends with the child.
+fn spawn_writer(mut stdin: ChildStdin) -> Sender<Vec<u8>> {
+    let (sender, batches) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        for batch in batches {
+            if stdin
+                .write_all(&batch)
+                .and_then(|()| stdin.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    sender
 }
 
 /// Read `stream` to its end on a thread of its own, handing each line to
@@ -1109,7 +1211,7 @@ fn classify(diagnosis: String) -> Error {
 
 /// Parse the lines of `print time[i] v(a)[i] ...`: a `name[i] = value` line
 /// per column. `None` when there is no time line: the child has no point.
-fn parse_point(lines: &[String], columns: &[String]) -> Result<Option<Sample>, Error> {
+fn parse_point(lines: &[String], columns: &[String]) -> Result<Option<Point>, Error> {
     let value = |name: &str| -> Result<Option<f64>, Error> {
         let found = lines
             .iter()
@@ -1132,11 +1234,14 @@ fn parse_point(lines: &[String], columns: &[String]) -> Result<Option<Sample>, E
     let Some(time_s) = value("time")? else {
         return Ok(None);
     };
-    let tick = (time_s * FS_PER_SECOND).round();
-    if !tick.is_finite() || time_s < 0.0 || tick >= u64::MAX as f64 {
+    let mut time_fs = time_s * FS_PER_SECOND;
+    if !time_fs.is_finite() || time_s < 0.0 || time_fs >= u64::MAX as f64 {
         return Err(Error::Protocol {
             message: format!("the child's time reads `{time_s}` s"),
         });
+    }
+    if (time_fs - time_fs.round()).abs() <= tick_tolerance_fs(time_fs) {
+        time_fs = time_fs.round();
     }
     let mut volts = Vec::with_capacity(columns.len());
     for column in columns {
@@ -1155,10 +1260,7 @@ fn parse_point(lines: &[String], columns: &[String]) -> Result<Option<Sample>, E
             }
         }
     }
-    Ok(Some(Sample {
-        tick_fs: tick as u64,
-        volts,
-    }))
+    Ok(Some(Point { time_fs, volts }))
 }
 
 impl Drop for NgspiceEngine {
@@ -1190,16 +1292,18 @@ impl NgspiceEngine {
             "{}destroy all\ndelete all\nstop after 1\nrun\n",
             self.alter(volts)
         );
+        let since = *self.error_lines.lock().expect("error count");
         self.exchange(&batch)?;
         let point = match self.read_point(PointIndex::First)? {
             Some(point) => point,
             None => return Err(self.solver_stopped()),
         };
-        if point.tick_fs != 0 {
+        self.verify_drive(volts, since)?;
+        if !point.is_at(0) {
             return Err(Error::Protocol {
                 message: format!(
                     "the initial point lies at {} fs, not at tick zero",
-                    point.tick_fs
+                    point.time_fs
                 ),
             });
         }
@@ -1221,7 +1325,10 @@ impl NgspiceEngine {
             tick_fs: 0,
             alters: vec![volts],
         }];
-        self.fresh.push(point);
+        self.fresh.push(Sample {
+            tick_fs: 0,
+            volts: point.volts,
+        });
         Ok(())
     }
 
@@ -1261,7 +1368,9 @@ impl NgspiceEngine {
         if self.drive.stamped == Some(volts) {
             return Ok(());
         }
+        let since = *self.error_lines.lock().expect("error count");
         self.exchange(&self.alter(volts))?;
+        self.verify_drive(volts, since)?;
         self.drive.stamped = Some(volts);
         self.history
             .last_mut()

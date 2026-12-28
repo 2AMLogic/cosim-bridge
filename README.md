@@ -32,6 +32,43 @@ drives an in-crate test plant for the browser workbench in [`site/`](site/).
 See [WORK_PLAN.md](WORK_PLAN.md) for the backlog snapshot and
 [WORK_LOG.md](WORK_LOG.md) for completed work.
 
+## Quick start
+
+The example is a relaxation oscillator closed through both simulators: a
+Verilog inverter charges and discharges a capacitor in a SPICE netlist, and a
+receiver with hysteresis on that capacitor switches the inverter.
+
+You need, on your `PATH`:
+
+- a Rust toolchain (`cargo`);
+- `ngspice` (CI uses ngspice 47; [`scripts/install-ngspice.sh`](scripts/install-ngspice.sh)
+  builds it from its release tarball);
+- Icarus Verilog (`iverilog` and `vvp`);
+- a C compiler, `cc` or the one `CC` names, which the Icarus adapter uses to
+  build the timing callback that `vvp` loads.
+
+From the repository root:
+
+```sh
+cargo run --example relaxation_oscillator
+```
+
+It writes `trace.vcd`, `trace.raw` and the run metadata `summary.json` to
+`target/relaxation_oscillator/` (or to a directory given after `--`), then
+compares the oscillator's period with its closed form,
+`2 R C ln 2` for thresholds at one and two thirds of the supply. It exits
+nonzero if the two differ by more than 0.5 %, or if a program is missing.
+
+To adapt it, copy the files in
+[`cosim-bridge/examples/relaxation_oscillator/`](cosim-bridge/examples/relaxation_oscillator):
+
+| File | Contents |
+| --- | --- |
+| `oscillator.v` | the digital design |
+| `plant.cir` | the analog netlist |
+| `manifest.toml` | which port meets which node, the drivers and receivers, the grid and stop time |
+| `main.rs` | binding, both engines, the coordinator, the trace bundle and the check |
+
 ## Why build this
 
 Mixed-signal blocks — PLLs, SAR and sigma-delta ADCs, USB/Ethernet/SerDes PHYs, switched-mode power converters, and digitally calibrated analog loops — fail most often at the digital/analog boundary (polarity inversions, register-map scaling, startup deadlocks, clock-domain handshakes). `cosim-bridge` provides a deterministic Rust time-synchronization kernel and parameterized connect modules (`L2E`, `E2L`, bidirectional Thevenin) without hand-stitched ad-hoc testbenches.

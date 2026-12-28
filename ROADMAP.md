@@ -116,15 +116,17 @@ The README plan has five items. Against them:
   (`NgspiceEngine::from_manifest`): every `l2e` bit of a
   [`Boundary`](cosim-bridge/src/boundary.rs) drives its node as a Thevenin
   source of its own, whose voltage and resistance follow the driver's stamp
-  for `0`, `1`, `x` and `z`; a driver with `t_rise` or `t_fall` is a
+  for `0`, `1`, `x` and `z`. A driver with `t_rise` or `t_fall` uses a
   behavioural source that follows the connect module's ramps, with a time
-  point on every ramp end, and `c_load` is a generated capacitor (#118).
-  Every `e2l` bit is a comparator with its
-  profile's fixed thresholds, reading low at equality where they are one.
-  What the child cannot take is refused before it starts, naming the
-  binding: reference nodes, supply-relative thresholds and `bidir`. Receiver timers (`t_glitch`, `t_x_grace`,
-  `delay`) run through the boundary's receivers, with their deadlines given
-  to the coordinator as wakeups (#115). The adapter takes a
+  point on every ramp end. A nonzero `c_load` adds a capacitor (#118).
+  Every `e2l` bit is a comparator with its profile's thresholds, reading
+  low at equality where they coincide. A receiver with a reference node
+  watches the difference, and a supply-relative threshold follows the
+  solved rail nets (#117, `cosim-bridge/tests/ngspice_moving.rs`).
+  The adapter refuses `bidir` bindings before starting the child.
+  Receiver timers (`t_glitch`, `t_x_grace`, `delay`) run through the
+  boundary's receivers, with their deadlines given to the coordinator as
+  wakeups (#115). The adapter takes a
   self-contained deck when it generates drivers and reserves their
   top-level names. CI requires the same file's manifest cases: two switched RC
   nodes through the coordinator with a descending and an ascending bit

@@ -87,6 +87,10 @@ jobs:
         env:
           COSIM_BRIDGE_REQUIRE_NGSPICE: "1"
           COSIM_BRIDGE_REQUIRE_IVERILOG: "1"
+      # `cargo test` builds an example and does not run it. This one exits
+      # nonzero when the run or its check of the period fails.
+      - name: Run the quick-start example
+        run: cargo run --example relaxation_oscillator
 
   licence:
     name: licence gate

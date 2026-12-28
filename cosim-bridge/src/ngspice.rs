@@ -109,15 +109,15 @@
 //! [`NgspiceEngine::from_manifest`] binds the other way round: the outputs
 //! are not a code into one source but the bits of a [`Boundary`] bound from
 //! a [`Manifest`], and every `l2e` bit drives its node as a Thevenin source
-//! of its own, a generated voltage source behind a generated series
-//! resistor, whose voltage and resistance follow the
+//! of its own. Its voltage and resistance follow the
 //! [`Stamp`](crate::connect::l2e::Stamp) the connect module gives for `0`,
 //! `1`, `x` and `z`: `0` and `1` through the driven resistances, `z` as
 //! `v_low` through the finite `r_off`, and `x` by the profile's policy,
 //! the midpoint of the driven stamps, the stamp that stands, or a typed
 //! fault. Two bits on one node both contribute, as the parallel sources
-//! they are. Every `e2l` bit is a comparator on its node with the fixed
-//! thresholds of its profile and the receiver's region rule
+//! they are. Every `e2l` bit is a comparator on its node, less its
+//! reference node where it has one, with the thresholds of its profile
+//! (module docs, moving inputs and thresholds) and the receiver's region rule
 //! ([`e2l`](crate::connect::e2l)): a comparator, whose thresholds are one,
 //! reads low at equality and rises only strictly above it, where the
 //! [`Comparator`] of the `Drive` path gives equality to the high side.
@@ -138,15 +138,13 @@
 //! be self-contained. External include and library directives in that
 //! deck return [`Error::UnsupportedDeckLine`] before the child starts.
 //!
-//! The supported subset of the manifest is what the adapter can make the
-//! child do: drivers with any ramps, load capacitance and `x_policy`; and
-//! receivers on single nodes with fixed thresholds, with any timers. A
-//! reference node, a supply-relative threshold, whose rails
-//! the netlist would have to prove fixed, or a `bidir` binding is
-//! refused with [`Error::UnsupportedBinding`] naming the binding and the
-//! setting, before the child starts. The fault policy fails at the stamp
-//! that drives `x`, at the initialisation or at a later update, with
-//! [`Error::UnknownLogic`] naming the binding, and applies nothing.
+//! Manifest drivers support ramps, load capacitance and every `x_policy`.
+//! Their `v_low` and `v_high` are fixed profile values. Receivers support
+//! fixed and supply-relative thresholds, reference nodes and timers.
+//! A `bidir` binding returns [`Error::UnsupportedBinding`] before the child
+//! starts, naming the binding and the setting. Under the fault policy, an
+//! `x` at initialisation or a later update returns [`Error::UnknownLogic`]
+//! naming the binding before any stamp in that batch is applied.
 //!
 //! The node list given to [`Boundary::bind`](crate::boundary::Boundary::bind)
 //! is given again to the engine and must be the same list in the same
@@ -185,6 +183,34 @@
 //! it, fails the advance with [`Error::IntervalTooShort`] and is never
 //! skipped or taken late. A maximum step of 5 ps or less rules that out.
 //!
+//! # Moving inputs and thresholds
+//!
+//! A receiver with a reference node watches `v(node) - v(reference)`, also
+//! when `node` is ground. A supply-relative threshold is `v_ss + alpha *
+//! (v_dd - v_ss)` of the solved voltages of its domain's `vdd_net` and
+//! `vss_net` at each point, never of the nominal voltage, so a moving rail
+//! alone can carry a steady input across it. A fixed threshold mixed with a
+//! relative one stays fixed, and the two make a comparator at any point
+//! where they coincide. The rail nets of such a receiver are sample columns:
+//! one that is not in the node list is appended after it, `gnd` as ground,
+//! and one the circuit does not have fails at the initialisation with
+//! [`Error::UnknownNode`]. Rails with `v_dd <= v_ss` fail with
+//! [`Error::InvalidRails`], and thresholds with `v_il > v_ih` with
+//! [`Error::InvalidThresholds`], at the initialisation or at the first such
+//! point before any crossing.
+//!
+//! The child's `stop when` compares one node with a constant, so these
+//! receivers set no stop. The child runs to the horizon (or to another
+//! receiver's stop), the engine reads every point after the committed tick,
+//! takes the first one at which any receiver reached a threshold, dates the
+//! crossing by linear interpolation of the watched voltage less the
+//! threshold, and replays to it. The netlist is not altered. The cost is
+//! that each such advance solves and reads its whole interval, however early
+//! the crossing. A solver failure past that crossing does not fail the
+//! advance. A netlist source's ramp is solved as the child steps it, so give
+//! the digital side an event, or the netlist a small maximum step, where a
+//! rail's corner matters (module docs, limits).
+//!
 //! # Receiver timers
 //!
 //! A receiver with `t_glitch`, `t_x_grace` (zero included) or `delay` shows
@@ -212,7 +238,7 @@
 //! not seen.
 
 use crate::boundary::{Boundary, Signal, Stamps, Supply};
-use crate::connect::e2l::Threshold;
+use crate::connect::e2l::{self, resolve_thresholds, Threshold};
 use crate::connect::l2e::{Stamp, XPolicy};
 use crate::connect::Logic;
 use crate::manifest::{Binding, E2lProfile, L2eProfile, Manifest, Profile};
@@ -347,6 +373,34 @@ pub enum Error {
         /// What it asks for.
         setting: &'static str,
     },
+    /// The solved rails of a receiver with a supply-relative threshold do
+    /// not satisfy `v_dd > v_ss`.
+    InvalidRails {
+        /// The binding, by its index in the manifest's document order.
+        binding: usize,
+        /// The digital port the binding names.
+        port: String,
+        /// The first tick at or after the point.
+        at_fs: u64,
+        /// The voltage of `vdd_net`.
+        v_dd: String,
+        /// The voltage of `vss_net`.
+        v_ss: String,
+    },
+    /// The thresholds resolved from the solved rails do not satisfy
+    /// `v_il <= v_ih`.
+    InvalidThresholds {
+        /// The binding, by its index in the manifest's document order.
+        binding: usize,
+        /// The digital port the binding names.
+        port: String,
+        /// The first tick at or after the point.
+        at_fs: u64,
+        /// The low threshold.
+        v_il: String,
+        /// The high threshold.
+        v_ih: String,
+    },
     /// A driver under the fault policy was driven `x`.
     UnknownLogic {
         /// The binding, by its index in the manifest's document order.
@@ -474,6 +528,28 @@ impl fmt::Display for Error {
                 f,
                 "bindings[{binding}] (`{port}`) asks for {setting}, which the ngspice adapter \
                  does not implement"
+            ),
+            Self::InvalidRails {
+                binding,
+                port,
+                at_fs,
+                v_dd,
+                v_ss,
+            } => write!(
+                f,
+                "bindings[{binding}] (`{port}`) has v_dd = {v_dd} V not above v_ss = {v_ss} V \
+                 at {at_fs} fs"
+            ),
+            Self::InvalidThresholds {
+                binding,
+                port,
+                at_fs,
+                v_il,
+                v_ih,
+            } => write!(
+                f,
+                "bindings[{binding}] (`{port}`) has v_il = {v_il} V above v_ih = {v_ih} V \
+                 at {at_fs} fs"
             ),
             Self::UnknownLogic { binding, port } => write!(
                 f,
@@ -689,9 +765,11 @@ struct CodeDrive {
 /// index of the output vector, a voltage source behind a series resistor.
 struct BitsDrive {
     boundary: Boundary,
+    /// The length of the boundary's node list: the leading sample columns.
+    node_count: usize,
     /// The rails of each supply domain at its nominal voltage, `v_ss` at
-    /// 0 V, in the manifest's order: thresholds are fixed on this path, so
-    /// they resolve whatever the rails are.
+    /// 0 V, in the manifest's order: what a receiver with fixed thresholds
+    /// is sampled with, whose levels do not depend on them.
     supplies: Vec<Supply>,
     /// One per output-vector index, in its order.
     pins: Vec<Pin>,
@@ -817,10 +895,28 @@ impl Pin {
 /// `r_off` a profile may have.
 const OFF_RESISTANCE_OHM: f64 = 1.0e9;
 
+/// The supply-relative side of a receiver: the profile's thresholds and the
+/// sample columns of its domain's rails.
+#[derive(Clone, Copy)]
+struct Relative {
+    v_il: Threshold,
+    v_ih: Threshold,
+    vdd: usize,
+    vss: usize,
+    /// The binding, by its index in the manifest's document order.
+    binding: usize,
+}
+
 #[derive(Clone, Copy)]
 struct ComparatorState {
     /// First sample column for this comparator's node.
     column: usize,
+    /// The column of the reference node, `None` against ground.
+    reference: Option<usize>,
+    /// `Some` where a threshold follows the rails: `low`, `high` and
+    /// `strict_rise` are then those of the point being judged
+    /// ([`NgspiceEngine::view`]).
+    relative: Option<Relative>,
     low: f64,
     high: f64,
     level: Logic,
@@ -875,35 +971,42 @@ struct Arm {
     threshold: f64,
     relation: Relation,
     level: Logic,
+    /// Whether the threshold is `high`, not `low`.
+    upper: bool,
 }
 
 impl ComparatorState {
+    /// Whether the watched voltage or a threshold moves with other nodes, so
+    /// that no `stop when` of the child can find its crossing.
+    fn is_moving(&self) -> bool {
+        self.reference.is_some() || self.relative.is_some()
+    }
+
     /// The thresholds the comparator is armed for. Without timers, `1` waits
     /// to fall to `low`, `0` to rise to `high`, and an unknown level, between
     /// the two, waits for either. With timers each region waits to be left,
     /// the band included.
     fn armed(&self) -> impl Iterator<Item = Arm> {
-        let arm = |threshold, relation, level| {
+        let arm = |upper, relation, level| {
             Some(Arm {
-                threshold,
+                threshold: if upper { self.high } else { self.low },
                 relation,
                 level,
+                upper,
             })
         };
         let rising = match self.strict_rise {
             true => Relation::Above,
             false => Relation::AtOrAbove,
         };
-        let rise = arm(self.high, rising, Logic::One);
-        let fall = arm(self.low, Relation::AtOrBelow, Logic::Zero);
+        let rise = arm(true, rising, Logic::One);
+        let fall = arm(false, Relation::AtOrBelow, Logic::Zero);
         let armed = match (self.shown.is_some(), self.level) {
             // A receiver without a band has no region but the other one.
             (true, Logic::Zero) if !self.strict_rise => {
-                [arm(self.low, Relation::Above, Logic::X), None]
+                [arm(false, Relation::Above, Logic::X), None]
             }
-            (true, Logic::One) if !self.strict_rise => {
-                [arm(self.high, Relation::Below, Logic::X), None]
-            }
+            (true, Logic::One) if !self.strict_rise => [arm(true, Relation::Below, Logic::X), None],
             (_, Logic::Zero) => [rise, None],
             (_, Logic::One) => [None, fall],
             _ => [rise, fall],
@@ -1062,6 +1165,8 @@ impl NgspiceEngine {
                     });
                 ComparatorState {
                     column,
+                    reference: None,
+                    relative: None,
                     low: comparator.low,
                     high: comparator.high,
                     level: Logic::X,
@@ -1095,7 +1200,9 @@ impl NgspiceEngine {
     /// same order, as [`Boundary::bind`](crate::boundary::Boundary::bind)
     /// was given: a [`Signal`](crate::boundary::Signal) names its node by
     /// its index in it, and every node is a sample column, its voltage at
-    /// its index. When the adapter generates drivers, it takes a
+    /// its index. A rail net of a supply-relative receiver that is not among
+    /// them is a further column (module docs, moving inputs and thresholds).
+    /// When the adapter generates drivers, it takes a
     /// self-contained netlist and reserves its generated top-level names.
     /// Unsupported bindings return [`Error::UnsupportedBinding`] before
     /// the child starts. The nodes are checked against the circuit at the
@@ -1118,11 +1225,11 @@ impl NgspiceEngine {
                     parameter: "manifest",
                 });
             };
-            if let Some(setting) = unsupported(binding, profile) {
+            if matches!(profile, Profile::Bidir(_)) {
                 return Err(Error::UnsupportedBinding {
                     binding: index,
                     port: binding.digital_port.clone(),
-                    setting,
+                    setting: "a `bidir` binding",
                 });
             }
         }
@@ -1158,9 +1265,6 @@ impl NgspiceEngine {
                 pin
             })
             .collect();
-        let checked_deck = (!pins.is_empty())
-            .then(|| manifest_deck(netlist, &pins, nodes))
-            .transpose()?;
         let supplies = manifest
             .supply_domains
             .iter()
@@ -1169,22 +1273,64 @@ impl NgspiceEngine {
                 v_ss: 0.0,
             })
             .collect::<Vec<_>>();
+        let mut columns = nodes
+            .iter()
+            .map(|node| node.as_ref().to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        // Rail nets the node list does not name, as the manifest spells them.
+        let mut rails: Vec<&str> = Vec::new();
         let mut comparators = Vec::with_capacity(inputs.len());
         for (input, signal) in inputs.iter().enumerate() {
-            let thresholds = boundary
-                .thresholds(input, supplies[signal.supply_domain])
-                .map_err(|error| Error::Protocol {
-                    message: format!("bindings' input {input} has no thresholds: {error}"),
-                })?;
+            let Some((binding, profile)) = receiver_of(manifest, signal) else {
+                return Err(Error::InvalidParameter {
+                    parameter: "manifest",
+                });
+            };
+            let supply_relative = |threshold| matches!(threshold, Threshold::SupplyRelative(_));
+            let relative = if supply_relative(profile.v_il) || supply_relative(profile.v_ih) {
+                let domain = &manifest.supply_domains[signal.supply_domain];
+                let mut column = |net| rail_column(net, &mut columns, &mut rails);
+                Some(Relative {
+                    v_il: profile.v_il,
+                    v_ih: profile.v_ih,
+                    vdd: column(&domain.vdd_net)?,
+                    vss: column(&domain.vss_net)?,
+                    binding,
+                })
+            } else {
+                None
+            };
+            // Relative thresholds are resolved at each point instead.
+            let (low, high) = match relative {
+                Some(_) => (0.0, 0.0),
+                None => {
+                    let fixed = boundary
+                        .thresholds(input, supplies[signal.supply_domain])
+                        .map_err(|error| Error::Protocol {
+                            message: format!("bindings' input {input} has no thresholds: {error}"),
+                        })?;
+                    (fixed.v_il, fixed.v_ih)
+                }
+            };
             comparators.push(ComparatorState {
                 column: signal.node,
-                low: thresholds.v_il,
-                high: thresholds.v_ih,
+                reference: signal.reference.filter(|&node| columns[node] != "0"),
+                relative,
+                low,
+                high,
                 level: Logic::X,
-                strict_rise: thresholds.is_comparator(),
-                shown: has_timers(manifest, signal).then_some(Logic::X),
+                strict_rise: low == high,
+                shown: has_timers(profile).then_some(Logic::X),
             });
         }
+        let named = nodes
+            .iter()
+            .map(AsRef::as_ref)
+            .chain(rails)
+            .collect::<Vec<_>>();
+        let checked_deck = (!pins.is_empty())
+            .then(|| manifest_deck(netlist, &pins, &named))
+            .transpose()?;
         let faults: Vec<Option<usize>> = outputs
             .iter()
             .map(|signal| {
@@ -1202,10 +1348,6 @@ impl NgspiceEngine {
                     })
             })
             .collect();
-        let columns = nodes
-            .iter()
-            .map(|node| node.as_ref().to_ascii_lowercase())
-            .collect::<Vec<_>>();
         let generated = pins
             .iter()
             .zip(outputs)
@@ -1217,6 +1359,7 @@ impl NgspiceEngine {
             &generated,
             Coupling::Bits(Box::new(BitsDrive {
                 boundary,
+                node_count: nodes.len(),
                 supplies,
                 pins,
                 faults,
@@ -1565,12 +1708,9 @@ impl NgspiceEngine {
         }
     }
 
-    /// Every comparator that changes level on the child's points after
-    /// `from_fs`, read back as far as `quiet_fs`, before which the proposal
-    /// met no threshold, with the level it is left at: hysteresis is followed point
-    /// by point, so that a threshold passed and left again before the
-    /// landing still counts.
-    fn transitions(&mut self, from_fs: u64, quiet_fs: f64) -> Result<Vec<(usize, Logic)>, Error> {
+    /// The child's points, read back from its last one until one satisfies
+    /// `far_enough`, in the order solved.
+    fn points_back_to(&mut self, far_enough: impl Fn(&Point) -> bool) -> Result<Vec<Point>, Error> {
         let mut end = self.point_count()?;
         let mut points = Vec::new();
         let mut size = 4;
@@ -1578,33 +1718,44 @@ impl NgspiceEngine {
             let start = end.saturating_sub(size);
             size = (2 * size).min(POINTS_PER_EXCHANGE);
             let chunk = self.read_points(start..end)?;
-            let far_enough = chunk
-                .first()
-                .is_some_and(|point| point.time_fs <= quiet_fs.max(from_fs as f64));
+            let done = chunk.first().is_some_and(&far_enough);
             points.splice(0..0, chunk);
-            if far_enough {
+            if done {
                 break;
             }
             end = start;
         }
+        Ok(points)
+    }
+
+    /// Every comparator that changes level on the child's points after
+    /// `from_fs`, read back as far as `quiet_fs`, before which the proposal
+    /// met no threshold, with the level it is left at: hysteresis is followed point
+    /// by point, so that a threshold passed and left again before the
+    /// landing still counts.
+    fn transitions(&mut self, from_fs: u64, quiet_fs: f64) -> Result<Vec<(usize, Logic)>, Error> {
+        let points = self.points_back_to(|point| point.time_fs <= quiet_fs.max(from_fs as f64))?;
         let mut changed = Vec::new();
         // A receiver with timers is judged by its voltage at the landing.
-        for (index, mut state) in self
+        for (index, comparator) in self
             .variable_comparators()
             .filter(|(_, comparator)| comparator.shown.is_none())
         {
+            let mut level = comparator.level;
             let mut crossed = false;
             for point in &points {
                 if point.time_fs <= from_fs as f64 || point.is_at(from_fs) {
                     continue;
                 }
-                if let Some(arm) = state.reached(point.volts[state.column]) {
-                    state.level = arm.level;
+                let (mut state, volts) = self.view(index, point)?;
+                state.level = level;
+                if let Some(arm) = state.reached(volts) {
+                    level = arm.level;
                     crossed = true;
                 }
             }
             if crossed {
-                changed.push((index, state.level));
+                changed.push((index, level));
             }
         }
         Ok(changed)
@@ -1766,23 +1917,75 @@ impl NgspiceEngine {
         classify(diagnosis.unwrap_or_else(|| "no output".to_owned()))
     }
 
-    /// Every comparator that has reached an armed threshold at `point`,
-    /// with that threshold and the level it gives.
-    fn reached(&self, point: &Point) -> Vec<(usize, Arm)> {
-        self.variable_comparators()
-            .filter_map(|(index, comparator)| {
-                Some((index, comparator.reached(point.volts[comparator.column])?))
-            })
-            .collect()
+    /// Comparator `index` as `point` has it, and the voltage it watches
+    /// there: the node less its reference, against thresholds resolved from
+    /// the rails of the point.
+    fn view(&self, index: usize, point: &Point) -> Result<(ComparatorState, f64), Error> {
+        let mut state = self.comparators[index];
+        let volts = point.volts[state.column]
+            - state
+                .reference
+                .map_or(0.0, |reference| point.volts[reference]);
+        let Some(relative) = state.relative else {
+            return Ok((state, volts));
+        };
+        let (v_dd, v_ss) = (point.volts[relative.vdd], point.volts[relative.vss]);
+        match resolve_thresholds(relative.v_il, relative.v_ih, v_dd, v_ss) {
+            Ok((low, high)) => {
+                state.low = low;
+                state.high = high;
+                state.strict_rise = low == high;
+                Ok((state, volts))
+            }
+            Err(error) => {
+                let binding = relative.binding;
+                let port = match &self.drive {
+                    Coupling::Code(_) => String::new(),
+                    Coupling::Bits(drive) => drive.boundary.inputs()[index].port.clone(),
+                };
+                let at_fs = point.tick_fs();
+                Err(match error {
+                    e2l::Error::InvalidSupply => Error::InvalidRails {
+                        binding,
+                        port,
+                        at_fs,
+                        v_dd: format!("{v_dd:e}"),
+                        v_ss: format!("{v_ss:e}"),
+                    },
+                    // Finite rails leave only the order to fail.
+                    _ => Error::InvalidThresholds {
+                        binding,
+                        port,
+                        at_fs,
+                        v_il: format!("{:e}", relative.v_il.resolve(v_dd, v_ss)),
+                        v_ih: format!("{:e}", relative.v_ih.resolve(v_dd, v_ss)),
+                    },
+                })
+            }
+        }
     }
 
-    /// Ground's receiver is initialized from 0 V and can never cross.
+    /// Every comparator that has reached an armed threshold at `point`,
+    /// with that threshold and the level it gives.
+    fn reached(&self, point: &Point) -> Result<Vec<(usize, Arm)>, Error> {
+        let mut reached = Vec::new();
+        for (index, _) in self.variable_comparators() {
+            let (state, volts) = self.view(index, point)?;
+            reached.extend(state.reached(volts).map(|arm| (index, arm)));
+        }
+        Ok(reached)
+    }
+
+    /// Ground's receiver is initialized from 0 V and can never cross, unless
+    /// a reference node or a rail moves under it.
     fn variable_comparators(&self) -> impl Iterator<Item = (usize, ComparatorState)> + '_ {
         self.comparators
             .iter()
             .copied()
             .enumerate()
-            .filter(|(_, comparator)| self.columns[comparator.column] != "0")
+            .filter(|(_, comparator)| {
+                self.columns[comparator.column] != "0" || comparator.is_moving()
+            })
     }
 
     /// Date each crossing of `reached` between `before` and `now`, on the
@@ -1797,19 +2000,22 @@ impl NgspiceEngine {
     ) -> Result<(u64, Vec<(usize, Logic)>), Error> {
         let mut ticks = Vec::with_capacity(reached.len());
         for &(index, arm) in reached {
-            let comparator = &self.comparators[index];
-            let column = comparator.column;
-            let (t0, v0) = (before.time_fs, before.volts[column]);
-            let (t1, v1) = (now.time_fs, now.volts[column]);
-            if v0 == v1 || !(v1 - v0).is_finite() {
+            let (then, v0) = self.view(index, before)?;
+            let (_, v1) = self.view(index, now)?;
+            let (t0, t1) = (before.time_fs, now.time_fs);
+            let threshold = if arm.upper { then.high } else { then.low };
+            // The change of the voltage relative to its threshold, which
+            // may move too.
+            let change = (v1 - v0) - (arm.threshold - threshold);
+            if change == 0.0 || !change.is_finite() {
                 return Err(Error::Protocol {
                     message: format!(
                         "v({}) reads {v0} V at {t0} fs and {v1} V at {t1} fs around its crossing",
-                        self.columns[column]
+                        self.columns[then.column]
                     ),
                 });
             }
-            let fraction = ((arm.threshold - v0) / (v1 - v0)).clamp(0.0, 1.0);
+            let fraction = ((threshold - v0) / change).clamp(0.0, 1.0);
             let time_fs = t0 + fraction * (t1 - t0);
             // The first tick at or after the crossing, never the start
             // itself: a comparator at its threshold at the start is not a
@@ -1848,20 +2054,29 @@ impl NgspiceEngine {
         crossings: &[(usize, Logic)],
     ) -> Result<AnalogStep, Error> {
         for &(index, level) in crossings {
-            let comparator = &mut self.comparators[index];
+            let (state, volts) = self.view(index, &point)?;
             // The solution can be further on than the threshold located.
-            let solved = comparator.region(point.volts[comparator.column]);
-            comparator.level = match comparator.shown.is_some() && solved != comparator.level {
+            let solved = state.region(volts);
+            self.comparators[index].level = match state.shown.is_some() && solved != level {
                 true => solved,
                 false => level,
             };
         }
-        if let Coupling::Bits(drive) = &mut self.drive {
-            for (input, comparator) in self.comparators.iter_mut().enumerate() {
-                if comparator.shown.is_some() {
-                    comparator.shown =
-                        Some(drive.sample(input, tick_fs, comparator.voltage_of_region())?);
-                }
+        for input in 0..self.comparators.len() {
+            if self.comparators[input].shown.is_none() {
+                continue;
+            }
+            let (state, _) = self.view(input, &point)?;
+            if let Coupling::Bits(drive) = &mut self.drive {
+                let supply = match state.relative {
+                    Some(relative) => Supply {
+                        v_dd: point.volts[relative.vdd],
+                        v_ss: point.volts[relative.vss],
+                    },
+                    None => drive.supplies[drive.boundary.inputs()[input].supply_domain],
+                };
+                let shown = drive.sample(input, tick_fs, state.voltage_of_region(), supply)?;
+                self.comparators[input].shown = Some(shown);
             }
         }
         if self.history.last().map(|landing| landing.tick_fs) != Some(tick_fs) {
@@ -1895,7 +2110,10 @@ impl NgspiceEngine {
     /// replayed to when the proposal passed it.
     fn propose(&mut self, from_fs: u64, until_fs: u64) -> Result<AnalogStep, Error> {
         let mut batch = format!("delete all\nstop when time = {until_fs}f\n");
-        for (_, comparator) in self.variable_comparators() {
+        for (_, comparator) in self
+            .variable_comparators()
+            .filter(|(_, comparator)| !comparator.is_moving())
+        {
             let node = &self.columns[comparator.column];
             for arm in comparator.armed() {
                 batch.push_str(&format!(
@@ -1924,7 +2142,33 @@ impl NgspiceEngine {
                 ),
             });
         }
-        let reached = self.reached(&now);
+        // Where the child stands on the point judged, it can be committed
+        // as it is. A moving comparator set no stop, so its crossing is the
+        // first one found on the points solved, which the child has passed.
+        let mut standing = true;
+        let mut earlier = None;
+        let mut now = now;
+        if self.variable_comparators().any(|(_, c)| c.is_moving()) {
+            let mut points = self
+                .points_back_to(|point| point.time_fs < from_fs as f64 || point.is_at(from_fs))?;
+            let mut first = None;
+            for (position, point) in points.iter().enumerate() {
+                if point.time_fs <= from_fs as f64 || point.is_at(from_fs) {
+                    continue;
+                }
+                if !self.reached(point)?.is_empty() {
+                    first = Some(position);
+                    break;
+                }
+            }
+            if let Some(position) = first {
+                standing = position + 1 == points.len();
+                points.truncate(position + 1);
+                now = points.pop().expect("the point found");
+                earlier = points.pop();
+            }
+        }
+        let reached = self.reached(&now)?;
         if reached.is_empty() {
             return match now.is_at(until_fs) {
                 true => self.commit(now, until_fs, &[]),
@@ -1939,9 +2183,10 @@ impl NgspiceEngine {
                 }
             };
         };
-        let before = match count {
-            0 | 1 => None,
-            _ => self.read_point(count - 2)?,
+        let before = match (earlier, count) {
+            (Some(point), _) => Some(point),
+            (None, 0 | 1) => None,
+            (None, _) => self.read_point(count - 2)?,
         };
         let Some(mut before) = before else {
             return Err(Error::Protocol {
@@ -1954,7 +2199,7 @@ impl NgspiceEngine {
         let mut lower_tick = from_fs;
         loop {
             let (tick_fs, mut set) = self.landing(&reached, &before, &now, lower_tick)?;
-            if now.is_at(tick_fs) {
+            if standing && now.is_at(tick_fs) {
                 return self.commit(now, tick_fs, &set);
             }
             let exact = self.replay_to(tick_fs)?;
@@ -1962,12 +2207,18 @@ impl NgspiceEngine {
             // change of a receiver with timers, needs evidence from the
             // replay: interpolation alone can predict a tick whose solved
             // voltage has not got there.
-            let solved = self.reached(&exact);
+            let solved = self.reached(&exact)?;
             if tick_fs < now.tick_fs() {
-                set.retain(|&(index, level)| {
-                    let comparator = &self.comparators[index];
-                    comparator.shown.is_none() && !(level == Logic::One && comparator.strict_rise)
-                });
+                let mut kept = Vec::with_capacity(set.len());
+                for (index, level) in set {
+                    let (comparator, _) = self.view(index, &exact)?;
+                    if comparator.shown.is_none()
+                        && !(level == Logic::One && comparator.strict_rise)
+                    {
+                        kept.push((index, level));
+                    }
+                }
+                set = kept;
             }
             for (index, arm) in solved {
                 let timed = self.comparators[index].shown.is_some();
@@ -2133,48 +2384,49 @@ fn check_options(options: &Options) -> Result<(), Error> {
     Ok(())
 }
 
-/// What the binding asks for that the manifest path does not implement, by
-/// the setting's name as the manifest spells it: a receiver's supply-relative threshold or reference
-/// node, or a `bidir` binding, whose pin is a driver and a receiver both.
-fn unsupported(binding: &Binding, profile: &Profile) -> Option<&'static str> {
-    match profile {
-        Profile::L2e(_) => None,
-        Profile::E2l(profile) => unsupported_receiver(profile)
-            .or((!binding.reference_nodes.is_empty()).then_some("a reference node")),
-        Profile::Bidir(_) => Some("a `bidir` binding"),
-    }
-}
-
-fn unsupported_receiver(profile: &E2lProfile) -> Option<&'static str> {
-    [
-        (
-            matches!(profile.v_il, Threshold::SupplyRelative(_)),
-            "a supply-relative `v_il`",
-        ),
-        (
-            matches!(profile.v_ih, Threshold::SupplyRelative(_)),
-            "a supply-relative `v_ih`",
-        ),
-    ]
-    .into_iter()
-    .find_map(|(asked, setting)| asked.then_some(setting))
-}
-
-/// Whether the receiver of `signal` sets a glitch filter, a grace window,
-/// even of zero, or a delay.
-fn has_timers(manifest: &Manifest, signal: &Signal) -> bool {
+/// The receiver binding of `signal`, by its index in the manifest, and its
+/// profile.
+fn receiver_of<'a>(manifest: &'a Manifest, signal: &Signal) -> Option<(usize, &'a E2lProfile)> {
     manifest
         .bindings
         .iter()
-        .filter(|binding| claims(binding, &signal.port, signal.bit))
-        .any(|binding| {
-            matches!(
-                manifest.profiles.get(&binding.profile),
-                Some(Profile::E2l(profile)) if profile.t_glitch_fs > 0
-                    || profile.t_x_grace_fs.is_some()
-                    || profile.delay_fs > 0
-            )
-        })
+        .enumerate()
+        .filter(|(_, binding)| claims(binding, &signal.port, signal.bit))
+        .find_map(
+            |(index, binding)| match manifest.profiles.get(&binding.profile) {
+                Some(Profile::E2l(profile)) => Some((index, profile)),
+                _ => None,
+            },
+        )
+}
+
+/// Whether the receiver sets a glitch filter, a grace window, even of zero,
+/// or a delay.
+fn has_timers(profile: &E2lProfile) -> bool {
+    profile.t_glitch_fs > 0 || profile.t_x_grace_fs.is_some() || profile.delay_fs > 0
+}
+
+/// The sample column of the rail `net`, appended to `columns`, and its
+/// spelling to `appended`, when no column holds it yet.
+fn rail_column<'a>(
+    net: &'a str,
+    columns: &mut Vec<String>,
+    appended: &mut Vec<&'a str>,
+) -> Result<usize, Error> {
+    if !is_name(net) {
+        return Err(Error::InvalidParameter { parameter: "rails" });
+    }
+    let mut name = net.to_ascii_lowercase();
+    // The child knows ground by this name too, but prints no vector for it.
+    if name == "gnd" {
+        name = "0".to_owned();
+    }
+    let found = columns.iter().position(|column| *column == name);
+    Ok(found.unwrap_or_else(|| {
+        columns.push(name);
+        appended.push(net);
+        columns.len() - 1
+    }))
 }
 
 /// Whether the binding claims the digital bit `bit` of `port`: the port
@@ -2546,20 +2798,20 @@ impl NgspiceEngine {
                 ),
             });
         }
-        match self.drive.levels(&point.volts)? {
-            Some(levels) => {
-                for (comparator, level) in self.comparators.iter_mut().zip(levels) {
-                    if comparator.shown.is_some() {
-                        comparator.shown = Some(level);
-                        comparator.level = comparator.region(point.volts[comparator.column]);
-                    } else {
-                        comparator.level = level;
-                    }
-                }
-            }
-            None => {
-                for comparator in &mut self.comparators {
-                    comparator.level = comparator.region(point.volts[comparator.column]);
+        // Invalid rails are reported before the boundary sees them.
+        let views = (0..self.comparators.len())
+            .map(|index| self.view(index, &point))
+            .collect::<Result<Vec<_>, _>>()?;
+        let levels = self.drive.levels(&point.volts, &self.comparators)?;
+        for (index, (comparator, (state, volts))) in
+            self.comparators.iter_mut().zip(views).enumerate()
+        {
+            let level = levels.as_ref().map(|levels| levels[index]);
+            match level {
+                Some(level) if comparator.shown.is_none() => comparator.level = level,
+                _ => {
+                    comparator.shown = level.filter(|_| comparator.shown.is_some());
+                    comparator.level = state.region(volts);
                 }
             }
         }
@@ -2695,15 +2947,31 @@ impl Coupling {
     /// input-vector order, as
     /// [`Boundary::initialize_inputs`](crate::boundary::Boundary::initialize_inputs)
     /// reads them; `None` on the code path, where the comparators read
-    /// their own regions.
-    fn levels(&mut self, volts: &[f64]) -> Result<Option<Vec<Logic>>, Error> {
+    /// their own regions. A domain with supply-relative `comparators` takes
+    /// its rails from the point.
+    fn levels(
+        &mut self,
+        volts: &[f64],
+        comparators: &[ComparatorState],
+    ) -> Result<Option<Vec<Logic>>, Error> {
         match self {
             Self::Code(_) => Ok(None),
-            Self::Bits(drive) => drive
-                .boundary
-                .initialize_inputs(volts, &drive.supplies)
-                .map(Some)
-                .map_err(BitsDrive::refused),
+            Self::Bits(drive) => {
+                let mut supplies = drive.supplies.clone();
+                for (signal, comparator) in drive.boundary.inputs().iter().zip(comparators) {
+                    if let Some(relative) = comparator.relative {
+                        supplies[signal.supply_domain] = Supply {
+                            v_dd: volts[relative.vdd],
+                            v_ss: volts[relative.vss],
+                        };
+                    }
+                }
+                drive
+                    .boundary
+                    .initialize_inputs(&volts[..drive.node_count], &supplies)
+                    .map(Some)
+                    .map_err(BitsDrive::refused)
+            }
         }
     }
 }
@@ -2740,9 +3008,14 @@ impl CodeDrive {
 
 impl BitsDrive {
     /// Sample the receiver of input `input` at `at_fs` with `v_in` and
-    /// return the level it shows.
-    fn sample(&mut self, input: usize, at_fs: u64, v_in: f64) -> Result<Logic, Error> {
-        let supply = self.supplies[self.boundary.inputs()[input].supply_domain];
+    /// `supply`, and return the level it shows.
+    fn sample(
+        &mut self,
+        input: usize,
+        at_fs: u64,
+        v_in: f64,
+        supply: Supply,
+    ) -> Result<Logic, Error> {
         self.boundary
             .sample_input(input, at_fs, v_in, supply)
             .map_err(Self::refused)

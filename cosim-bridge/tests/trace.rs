@@ -6,6 +6,9 @@
 //! rawfile, the receiver's crossings from the node voltage in the rawfile,
 //! and the digital events from the VCD file.
 
+// The required ngspice guard is not used here: the read-back skips without
+// the flag.
+#[allow(dead_code)]
 #[path = "common/oracle.rs"]
 mod oracle;
 

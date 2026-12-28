@@ -93,6 +93,8 @@
 //! cannot be launched, fails its probe or does not answer it in time fails
 //! either way.
 
+// The required ngspice guard is not used here: Icarus has its own.
+#[allow(dead_code)]
 #[path = "common/oracle.rs"]
 mod oracle;
 

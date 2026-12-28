@@ -90,7 +90,7 @@
 //! The oracle is the `ngspice` on the path; its banner is printed with the
 //! observed errors. CI builds ngspice-47 from its release tarball
 //! (`scripts/install-ngspice.sh`) and runs these comparisons under
-//! [`REQUIRE_NGSPICE`]. Observed on 2026-12-27 with `cargo test -p
+//! [`oracle::REQUIRE_NGSPICE`]. Observed on 2026-12-27 with `cargo test -p
 //! cosim-bridge --test ngspice -- --nocapture`, on an 8-vCPU x86-64 host,
 //! with the Ubuntu 24.04 package, ngspice-42, and with an ngspice-47 KLU
 //! build, both to the same three digits: the largest voltage error was
@@ -110,7 +110,7 @@ mod oracle;
 mod common;
 
 use common::{Control, Fixture, Run};
-use oracle::{probe, run_stage, unique_dir};
+use oracle::{probe, required_ngspice, run_stage, unique_dir};
 use std::collections::BTreeSet;
 use std::fs;
 use std::thread;
@@ -132,7 +132,6 @@ const CONTINUATION_FS: u64 = 2_000;
 /// 0.1 fs steps after a breakpoint.
 const TICK_MATCH_S: f64 = 1.0e-19;
 const TIMEOUT: Duration = Duration::from_secs(60);
-const REQUIRE_NGSPICE: &str = "COSIM_BRIDGE_REQUIRE_NGSPICE";
 
 fn seconds(tick_fs: u64) -> f64 {
     tick_fs as f64 / FS_PER_SECOND
@@ -677,22 +676,7 @@ fn check(
 /// Whether `ngspice` is on the path, printing its banner when it is. Without
 /// it an ordinary run skips; under `COSIM_BRIDGE_REQUIRE_NGSPICE` it fails.
 fn oracle_on_path() -> bool {
-    let probed =
-        probe("ngspice", &["--version"], TIMEOUT).unwrap_or_else(|error| panic!("{error}"));
-    let Some(banner) = probed else {
-        let message = "ngspice is not installed";
-        if std::env::var_os(REQUIRE_NGSPICE).is_some_and(|value| !value.is_empty()) {
-            panic!("{message}: {REQUIRE_NGSPICE} is set, so the oracle comparison cannot run");
-        }
-        eprintln!("skipped: {message}");
-        return false;
-    };
-    let version = banner
-        .lines()
-        .find(|line| line.contains("ngspice-"))
-        .unwrap_or("ngspice of an unknown version");
-    eprintln!("oracle: {version}");
-    true
+    required_ngspice(None, TIMEOUT, "the oracle comparison cannot run").is_some()
 }
 
 fn report(name: &str, agreement: &Agreement) {

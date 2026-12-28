@@ -15,9 +15,10 @@ runs ([`README.md` §Correctness](README.md#correctness)). That is the target,
 not the present state: [Where it stands](#where-it-stands) records how much of
 it runs today.
 
-Status as of 2026-12-28, `main` @ `20d99d3`, with the ngspice checks of #82,
-#88 and #110, the Icarus Verilog check of #85, the Icarus Verilog adapter of
-#90 and the `ngspice` adapter of #91 applied.
+Status as of 2026-12-28, `main` @ `c50a4bc`, with the `ngspice` checks of #82
+and #88, the Icarus Verilog check of #85, the Icarus Verilog adapter of #90,
+the `ngspice` adapter of #91, the two together of #108, and manifest binding
+for the `ngspice` adapter from #109 applied.
 This file orders the work. It is not the evidence: the plan of record is
 [`README.md`](README.md), the licence rules are in
 [`CONTRIBUTING.md`](CONTRIBUTING.md), and the proof that something works is the
@@ -111,6 +112,23 @@ The README plan has five items. Against them:
   live against their closed forms, the section 4.9 relaxation oscillator
   against its closed-form period, a transistor-level inverter in a ring
   with a Rust buffer with a trace bundle, and the typed failures.
+  Since #109, the engine also binds from a manifest
+  (`NgspiceEngine::from_manifest`): every `l2e` bit of a
+  [`Boundary`](cosim-bridge/src/boundary.rs) drives its node as a Thevenin
+  source of its own, whose voltage and resistance follow the driver's stamp
+  for `0`, `1`, `x` and `z`, and every `e2l` bit is a comparator with its
+  profile's fixed thresholds, reading low at equality where they are one.
+  What the child cannot take is refused before it starts, naming the
+  binding: ramps, load capacitance, reference nodes, supply-relative
+  thresholds, receiver timers and `bidir`. The adapter takes a
+  self-contained deck when it generates drivers and reserves their
+  top-level names. CI requires the same file's manifest cases: two switched RC
+  nodes through the coordinator with a descending and an ascending bit
+  slice, two drivers of unequal resistance on one node with a
+  crossing-triggered replay after both changed, a node released through its
+  finite off resistance, the three X policies, the reserved identifiers,
+  the unsupported settings and the low-at-equality rule, each against its
+  closed form.
   Since #108, the two external engines run together under the
   coordinator ([`cosim-bridge/tests/both_engines.rs`](cosim-bridge/tests/both_engines.rs),
   required in CI like the adapters' own files): a SAR converter's loop

@@ -47,10 +47,12 @@
 //!    tick is reported with it, even one that has left the threshold again.
 //!
 //! A verified time stop is committed at the tick that was asked for. A
-//! crossing is dated at the ceiling of its interpolated time, with no
-//! allowance below it. Where the child's `f64` time in seconds cannot
-//! resolve a tick (a crossing past about `5.6e14` fs, a horizon past `2^52`
-//! fs) the advance fails with [`Error::TimingPrecision`].
+//! crossing is dated at the ceiling of its interpolated time. A strict
+//! rise starts at the first tick strictly after the interpolated root. If
+//! that tick precedes the proposal's observed rise, replay must confirm
+//! the rise before committing it. Where the child's `f64` time in seconds
+//! cannot resolve a tick (a crossing past about `5.6e14` fs, a horizon
+//! past `2^52` fs) the advance fails with [`Error::TimingPrecision`].
 //!
 //! A replay costs the whole committed history, so the engine
 //! is conservative ([`AnalogEngine::checkpoint`] is `None`) and the
@@ -95,11 +97,64 @@
 //!   landed on, where the solution is within the solver's error of it. A
 //!   stop that then fires at the start point advances nothing, and the
 //!   coordinator ends the run with `AnalogStoppedOutside`.
+//!
+//! # The manifest path
+//!
+//! [`NgspiceEngine::from_manifest`] binds the other way round: the outputs
+//! are not a code into one source but the bits of a [`Boundary`] bound from
+//! a [`Manifest`], and every `l2e` bit drives its node as a Thevenin source
+//! of its own, a generated voltage source behind a generated series
+//! resistor, whose voltage and resistance follow the
+//! [`Stamp`](crate::connect::l2e::Stamp) the connect module gives for `0`,
+//! `1`, `x` and `z`: `0` and `1` through the driven resistances, `z` as
+//! `v_low` through the finite `r_off`, and `x` by the profile's policy,
+//! the midpoint of the driven stamps, the stamp that stands, or a typed
+//! fault. Two bits on one node both contribute, as the parallel sources
+//! they are. Every `e2l` bit is a comparator on its node with the fixed
+//! thresholds of its profile and the receiver's region rule
+//! ([`e2l`](crate::connect::e2l)): a comparator, whose thresholds are one,
+//! reads low at equality and rises only strictly above it, where the
+//! [`Comparator`] of the `Drive` path gives equality to the high side.
+//! Initialisation and updates go through the boundary, so they follow the
+//! binder's bit order. Every node of the list given to the engine is a
+//! sample column, its voltage at its index. SPICE ground (`0`) has a
+//! constant 0 V column.
+//!
+//! The generated identifiers are `Vcb<i>`, `Rcb<i>` and the internal node
+//! `cbn<i>`, `i` the index in the output vector. Their top-level element
+//! and node names are reserved case-insensitively, and a clash is refused
+//! with [`Error::ReservedIdentifier`]. A deck with generated drivers must
+//! be self-contained. External include and library directives in that
+//! deck return [`Error::UnsupportedDeckLine`] before the child starts.
+//!
+//! The supported subset of the manifest is what the adapter can make the
+//! child do: drivers without ramps (`t_rise = t_fall = 0`) and without load
+//! capacitance (`c_load = 0`: the capacitance belongs in the netlist), with
+//! any `x_policy`; and receivers on single nodes with fixed thresholds and
+//! no timer (`t_glitch = 0`, no `t_x_grace`, `delay = 0`). A ramp, a load
+//! capacitance, a reference node, a supply-relative threshold, whose rails
+//! the netlist would have to prove fixed, a timer or a `bidir` binding is
+//! refused with [`Error::UnsupportedBinding`] naming the binding and the
+//! setting, before the child starts. The fault policy fails at the stamp
+//! that drives `x`, at the initialisation or at a later update, with
+//! [`Error::UnknownLogic`] naming the binding, and applies nothing.
+//!
+//! The node list given to [`Boundary::bind`](crate::boundary::Boundary::bind)
+//! is given again to the engine and must be the same list in the same
+//! order, since a [`Signal`](crate::boundary::Signal) names its node by its
+//! index in it; its names follow the same character rule as the `Drive`
+//! path. The landing, the replay and the limits above are those of the
+//! `Drive` path, with every driver's voltage and resistance re-enacted at
+//! each landing of a replay.
 
+use crate::boundary::{Boundary, Stamps, Supply};
+use crate::connect::e2l::Threshold;
+use crate::connect::l2e::XPolicy;
 use crate::connect::Logic;
+use crate::manifest::{Binding, E2lProfile, Manifest, Profile};
 use crate::scheduler::{commit_tick, AnalogEngine, AnalogResult, AnalogStep, Crossing};
 use crate::trace::{AnalogProbe, Quantity};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{self, Write};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -156,16 +211,18 @@ pub struct Drive {
 
 /// A comparator with hysteresis on one node voltage: it shows `1` once the
 /// node has risen to `high` and `0` once it has fallen to `low`, and keeps
-/// its level in between.
+/// its level in between. Equality belongs to the high side; a receiver of
+/// [`NgspiceEngine::from_manifest`] gives it to the low side instead
+/// (module docs, the manifest path).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Comparator {
     /// Node watched, as `v(node)` names it in the netlist.
     pub node: String,
     /// Falling threshold in volts.
     pub low: f64,
-    /// Rising threshold in volts, at or above `low`: equal to it for a
-    /// comparator without hysteresis, which may stop a run by chattering on
-    /// its threshold (module docs, limits).
+    /// Rising threshold in volts, at or above `low`: a node at `high` has
+    /// risen. Equal to `low` for a comparator without hysteresis, which may
+    /// stop a run by chattering on its threshold (module docs, limits).
     pub high: f64,
 }
 
@@ -182,8 +239,8 @@ pub enum Error {
         /// What the operating system said.
         message: String,
     },
-    /// The netlist holds a line the engine owns: an analysis, or a control
-    /// block that would run commands of its own.
+    /// The netlist holds an analysis, control block, or an external
+    /// include or library directive alongside generated drivers.
     UnsupportedDeckLine {
         /// The line.
         line: String,
@@ -215,6 +272,31 @@ pub enum Error {
     UnsupportedCode {
         /// Bits from the most significant `1` down.
         bits: usize,
+    },
+    /// A binding asks for something the manifest path does not implement,
+    /// found before the child started (module docs, the manifest path).
+    UnsupportedBinding {
+        /// The binding, by its index in the manifest's document order.
+        binding: usize,
+        /// The digital port the binding names.
+        port: String,
+        /// What it asks for.
+        setting: &'static str,
+    },
+    /// A driver under the fault policy was driven `x`.
+    UnknownLogic {
+        /// The binding, by its index in the manifest's document order.
+        binding: usize,
+        /// The digital port the binding names.
+        port: String,
+    },
+    /// The netlist, or a node of the boundary, uses an identifier the
+    /// adapter generates for a driver.
+    ReservedIdentifier {
+        /// The identifier, as the adapter generates it.
+        identifier: String,
+        /// The netlist line that uses it, or the node of the boundary.
+        line: String,
     },
     /// A replay did not reproduce the committed solution, so the child is
     /// not deterministic on this netlist.
@@ -300,7 +382,7 @@ impl fmt::Display for Error {
         match self {
             Self::Spawn { program, message } => write!(f, "{program} could not start: {message}"),
             Self::UnsupportedDeckLine { line } => {
-                write!(f, "the netlist holds a line the engine owns: {line}")
+                write!(f, "the adapter cannot load this netlist line: {line}")
             }
             Self::InvalidParameter { parameter } => write!(f, "invalid parameter {parameter}"),
             Self::IntervalTooShort {
@@ -319,6 +401,24 @@ impl fmt::Display for Error {
             Self::UnsupportedCode { bits } => write!(
                 f,
                 "the drive cannot take an output code of {bits} significant bits"
+            ),
+            Self::UnsupportedBinding {
+                binding,
+                port,
+                setting,
+            } => write!(
+                f,
+                "bindings[{binding}] (`{port}`) asks for {setting}, which the ngspice adapter \
+                 does not implement"
+            ),
+            Self::UnknownLogic { binding, port } => write!(
+                f,
+                "bindings[{binding}] (`{port}`) drives x under the fault policy"
+            ),
+            Self::ReservedIdentifier { identifier, line } => write!(
+                f,
+                "the netlist uses `{identifier}`, which the adapter generates for its drivers: \
+                 {line}"
             ),
             Self::ReplayMismatch {
                 at_fs,
@@ -444,13 +544,88 @@ pub struct Statistics {
     pub replay_mismatches: u64,
 }
 
-struct DriveState {
+/// One source change made while the child stands paused.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Alter {
+    /// The driver changed, as an index into the drive's sources.
+    driver: usize,
+    /// The source's direct-current voltage.
+    voltage: f64,
+    /// The series resistor's resistance, for a Thevenin driver.
+    resistance: Option<f64>,
+}
+
+/// How the digital outputs reach the circuit.
+enum Coupling {
+    /// One ideal source takes the outputs as a code.
+    Code(CodeDrive),
+    /// One Thevenin source per output bit, through the bound boundary.
+    Bits(Box<BitsDrive>),
+}
+
+/// The one independent voltage source of the [`Drive`] API.
+struct CodeDrive {
     source: String,
     volts_per_count: f64,
     unknown_voltage: f64,
     /// Voltage applied since the last `alter`.
     stamped: Option<f64>,
 }
+
+/// The drivers of the manifest path: the bound boundary and, for each
+/// index of the output vector, a voltage source behind a series resistor.
+struct BitsDrive {
+    boundary: Boundary,
+    /// The rails of each supply domain at its nominal voltage, `v_ss` at
+    /// 0 V, in the manifest's order: thresholds are fixed on this path, so
+    /// they resolve whatever the rails are.
+    supplies: Vec<Supply>,
+    /// One per output-vector index, in its order.
+    pins: Vec<Pin>,
+    /// For each output-vector index, the binding driving it under the
+    /// fault policy, by its index in the manifest.
+    faults: Vec<Option<usize>>,
+}
+
+/// A generated Thevenin source: `source` from the internal node `node` to
+/// ground, `resistor` from `node` to the bound node.
+struct Pin {
+    source: String,
+    resistor: String,
+    node: String,
+    /// This driver's index among the stamps on its bound node.
+    stamp_index: usize,
+    /// Voltage and resistance applied since the last `alter`.
+    stamped: Option<(f64, f64)>,
+}
+
+impl Pin {
+    /// The driver of output-vector index `index`: `Vcb<i>` behind `Rcb<i>`
+    /// on `cbn<i>`.
+    fn new(index: usize, stamp_index: usize) -> Self {
+        Self {
+            source: format!("Vcb{index}"),
+            resistor: format!("Rcb{index}"),
+            node: format!("cbn{index}"),
+            stamp_index,
+            stamped: None,
+        }
+    }
+
+    /// The element lines of the driver, driving `node` through its
+    /// resistor: 0 V behind [`OFF_RESISTANCE_OHM`] until the first
+    /// initialisation sets the stamp, which it does before the first solve.
+    fn deck(&self, node: &str) -> String {
+        format!(
+            "{} {} 0 {:.17e}\n{} {} {} {:.17e}\n",
+            self.source, self.node, 0.0, self.resistor, self.node, node, OFF_RESISTANCE_OHM
+        )
+    }
+}
+
+/// The resistance the generated drivers start at in the deck: the least
+/// `r_off` a profile may have.
+const OFF_RESISTANCE_OHM: f64 = 1.0e9;
 
 #[derive(Clone, Copy)]
 struct ComparatorState {
@@ -459,6 +634,9 @@ struct ComparatorState {
     low: f64,
     high: f64,
     level: Logic,
+    /// Whether a rise is complete only strictly above `high`: a receiver
+    /// with equal thresholds, which reads low at equality.
+    strict_rise: bool,
 }
 
 impl ComparatorState {
@@ -471,29 +649,62 @@ impl ComparatorState {
         rise.into_iter().chain(fall)
     }
 
+    /// Whether `volts` has risen to `high`.
+    fn risen(&self, volts: f64) -> bool {
+        match self.strict_rise {
+            true => volts > self.high,
+            false => volts >= self.high,
+        }
+    }
+
     /// The armed threshold `volts` has reached and the level it gives.
     fn reached(&self, volts: f64) -> Option<(f64, Logic)> {
-        self.armed().find(|&(threshold, level)| match level {
-            Logic::One => volts >= threshold,
-            _ => volts <= threshold,
+        self.armed().find(|&(_, level)| match level {
+            Logic::One => self.risen(volts),
+            _ => volts <= self.low,
         })
+    }
+
+    /// The level at the operating point: the low region at or below `low`
+    /// and the high region at or above `high`, each owning its equality
+    /// where a comparator gives it to the low side, and `x` in between.
+    fn region(&self, volts: f64) -> Logic {
+        match self.strict_rise {
+            true if volts <= self.low => Logic::Zero,
+            true => Logic::One,
+            false if volts >= self.high => Logic::One,
+            false if volts <= self.low => Logic::Zero,
+            false => Logic::X,
+        }
+    }
+
+    /// The relation of the child's stop for an armed `level`: a rise is
+    /// `gt` where equality reads low, `ge` where it reads high.
+    fn relation(&self, level: Logic) -> &'static str {
+        match (level, self.strict_rise) {
+            (Logic::One, true) => "gt",
+            (Logic::One, false) => "ge",
+            _ => "le",
+        }
     }
 }
 
 /// One committed landing: the tick the engine stopped at and the source
-/// changes applied there, as voltages of the drive.
+/// changes applied there, one batch per exchange while it stood there.
 #[derive(Clone, Debug, PartialEq)]
 struct Landing {
     tick_fs: u64,
-    alters: Vec<f64>,
+    batches: Vec<Vec<Alter>>,
 }
 
 /// An [`AnalogEngine`] over one `ngspice` child.
 ///
-/// Create it with [`Self::spawn`]. The child holds one netlist and serves
-/// one engine; dropping the engine asks the child to quit, waits for it
-/// and kills it if it does not. After an error the engine holds the state
-/// of the failing exchange and should be discarded.
+/// Create it with [`Self::spawn`], for the outputs as a code into one
+/// source, or [`Self::from_manifest`], for the outputs and inputs of a
+/// bound manifest. The child holds one netlist and serves one engine;
+/// dropping the engine asks the child to quit, waits for it and kills it
+/// if it does not. After an error the engine holds the state of the failing
+/// exchange and should be discarded.
 pub struct NgspiceEngine {
     child: Child,
     /// Batches for the thread that owns the child's standard input, so
@@ -506,7 +717,7 @@ pub struct NgspiceEngine {
     error_lines: Arc<Mutex<u64>>,
     options: Options,
     min_interval_fs: u64,
-    drive: DriveState,
+    drive: Coupling,
     comparators: Vec<ComparatorState>,
     /// Columns of the sample: watched nodes, then compared nodes not watched.
     columns: Vec<String>,
@@ -548,11 +759,7 @@ impl NgspiceEngine {
         watched: &[String],
         options: Options,
     ) -> Result<Self, Error> {
-        if options.max_step_fs == 0 || options.stop_fs == 0 {
-            return Err(Error::InvalidParameter {
-                parameter: "max_step_fs and stop_fs",
-            });
-        }
+        check_options(&options)?;
         if !drive.volts_per_count.is_finite() || !drive.unknown_voltage.is_finite() {
             return Err(Error::InvalidParameter {
                 parameter: "volts_per_count and unknown_voltage",
@@ -599,10 +806,170 @@ impl NgspiceEngine {
                     low: comparator.low,
                     high: comparator.high,
                     level: Logic::X,
+                    strict_rise: false,
                 }
             })
             .collect();
+        Self::start(
+            program,
+            netlist,
+            "",
+            Coupling::Code(CodeDrive {
+                source: drive.source,
+                volts_per_count: drive.volts_per_count,
+                unknown_voltage: drive.unknown_voltage,
+                stamped: None,
+            }),
+            comparators,
+            columns,
+            options,
+        )
+    }
 
+    /// Start `program` on `netlist` with the outputs and inputs of a bound
+    /// manifest: [`Self::spawn`]'s child and landing, with the boundary's
+    /// drivers as one Thevenin source per `l2e` bit and its receivers as
+    /// the comparators (module docs, the manifest path).
+    ///
+    /// `boundary` is `manifest` bound with `nodes`, the same list in the
+    /// same order, as [`Boundary::bind`](crate::boundary::Boundary::bind)
+    /// was given: a [`Signal`](crate::boundary::Signal) names its node by
+    /// its index in it, and every node is a sample column, its voltage at
+    /// its index. When the adapter generates drivers, it takes a
+    /// self-contained netlist and reserves its generated top-level names.
+    /// Unsupported bindings return [`Error::UnsupportedBinding`] before
+    /// the child starts. The nodes are checked against the circuit at the
+    /// first initialisation, as on the other path.
+    pub fn from_manifest(
+        program: &str,
+        netlist: &str,
+        manifest: &Manifest,
+        boundary: Boundary,
+        nodes: &[impl AsRef<str>],
+        options: Options,
+    ) -> Result<Self, Error> {
+        check_options(&options)?;
+        if !nodes.iter().all(|node| is_name(node.as_ref())) {
+            return Err(Error::InvalidParameter { parameter: "nodes" });
+        }
+        for (index, binding) in manifest.bindings.iter().enumerate() {
+            let Some(profile) = manifest.profiles.get(&binding.profile) else {
+                return Err(Error::InvalidParameter {
+                    parameter: "manifest",
+                });
+            };
+            if let Some(setting) = unsupported(binding, profile) {
+                return Err(Error::UnsupportedBinding {
+                    binding: index,
+                    port: binding.digital_port.clone(),
+                    setting,
+                });
+            }
+        }
+        let outputs = boundary.outputs();
+        let inputs = boundary.inputs();
+        for signal in outputs.iter().chain(inputs) {
+            if signal.node >= nodes.len() {
+                return Err(Error::InvalidParameter { parameter: "nodes" });
+            }
+            if signal.supply_domain >= manifest.supply_domains.len() {
+                return Err(Error::InvalidParameter {
+                    parameter: "manifest",
+                });
+            }
+        }
+        // The boundary groups stamps by analog node in output-vector order.
+        let mut drivers_per_node = vec![0; nodes.len()];
+        let pins: Vec<Pin> = outputs
+            .iter()
+            .enumerate()
+            .map(|(index, signal)| {
+                let count = &mut drivers_per_node[signal.node];
+                let pin = Pin::new(index, *count);
+                *count += 1;
+                pin
+            })
+            .collect();
+        let checked_deck = (!pins.is_empty())
+            .then(|| manifest_deck(netlist, &pins, nodes))
+            .transpose()?;
+        let supplies = manifest
+            .supply_domains
+            .iter()
+            .map(|domain| Supply {
+                v_dd: domain.nominal_voltage,
+                v_ss: 0.0,
+            })
+            .collect::<Vec<_>>();
+        let mut comparators = Vec::with_capacity(inputs.len());
+        for (input, signal) in inputs.iter().enumerate() {
+            let thresholds = boundary
+                .thresholds(input, supplies[signal.supply_domain])
+                .map_err(|error| Error::Protocol {
+                    message: format!("bindings' input {input} has no thresholds: {error}"),
+                })?;
+            comparators.push(ComparatorState {
+                column: signal.node,
+                low: thresholds.v_il,
+                high: thresholds.v_ih,
+                level: Logic::X,
+                strict_rise: thresholds.is_comparator(),
+            });
+        }
+        let faults: Vec<Option<usize>> = outputs
+            .iter()
+            .map(|signal| {
+                manifest
+                    .bindings
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, binding)| claims(binding, &signal.port, signal.bit))
+                    .find_map(|(index, binding)| {
+                        matches!(
+                            manifest.profiles.get(&binding.profile),
+                            Some(Profile::L2e(profile)) if profile.x_policy == XPolicy::Fault
+                        )
+                        .then_some(index)
+                    })
+            })
+            .collect();
+        let columns = nodes
+            .iter()
+            .map(|node| node.as_ref().to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        let generated = pins
+            .iter()
+            .zip(outputs)
+            .map(|(pin, signal)| pin.deck(&columns[signal.node]))
+            .collect::<String>();
+        Self::start(
+            program,
+            checked_deck.as_deref().unwrap_or(netlist),
+            &generated,
+            Coupling::Bits(Box::new(BitsDrive {
+                boundary,
+                supplies,
+                pins,
+                faults,
+            })),
+            comparators,
+            columns,
+            options,
+        )
+    }
+
+    /// Start the child on `netlist`, followed by `generated` and the
+    /// engine's analysis, and load it.
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        program: &str,
+        netlist: &str,
+        generated: &str,
+        drive: Coupling,
+        comparators: Vec<ComparatorState>,
+        columns: Vec<String>,
+        options: Options,
+    ) -> Result<Self, Error> {
         let mut child = Command::new(program)
             .args(["-n", "-p"])
             .stdin(Stdio::piped())
@@ -646,12 +1013,7 @@ impl NgspiceEngine {
             error_lines,
             min_interval_fs: min_interval_fs(options.max_step_fs),
             options,
-            drive: DriveState {
-                source: drive.source,
-                volts_per_count: drive.volts_per_count,
-                unknown_voltage: drive.unknown_voltage,
-                stamped: None,
-            },
+            drive,
             comparators,
             columns,
             now_fs: 0,
@@ -662,7 +1024,7 @@ impl NgspiceEngine {
             statistics: Statistics::default(),
         };
         engine
-            .load(netlist)
+            .load(netlist, generated)
             .inspect_err(|_| {
                 let _ = engine.close(Duration::from_secs(1));
             })
@@ -705,9 +1067,10 @@ impl NgspiceEngine {
         self.child.wait()
     }
 
-    /// Load the circuit: the netlist's lines, the engine's analysis and
-    /// `.end`, as `circbyline` commands, with full-precision printing.
-    fn load(&mut self, netlist: &str) -> Result<(), Error> {
+    /// Load the circuit: the netlist's lines, `generated`, the engine's
+    /// analysis and `.end`, as `circbyline` commands, with full-precision
+    /// printing.
+    fn load(&mut self, netlist: &str, generated: &str) -> Result<(), Error> {
         let step = seconds(self.options.max_step_fs);
         let stop = seconds(self.options.stop_fs);
         // The first line is the netlist's title, whatever it looks like.
@@ -724,6 +1087,11 @@ impl NgspiceEngine {
                     line: line.to_owned(),
                 });
             }
+            batch.push_str("circbyline ");
+            batch.push_str(line);
+            batch.push('\n');
+        }
+        for line in generated.lines() {
             batch.push_str("circbyline ");
             batch.push_str(line);
             batch.push('\n');
@@ -896,7 +1264,9 @@ impl NgspiceEngine {
             // spoils its own line alone, and the others still answer.
             batch.push_str(&format!("print time[{index}]\n"));
             for column in &self.columns {
-                batch.push_str(&format!("print v({column})[{index}]\n"));
+                if column != "0" {
+                    batch.push_str(&format!("print v({column})[{index}]\n"));
+                }
             }
         }
         let lines = self.exchange(&batch)?;
@@ -949,7 +1319,7 @@ impl NgspiceEngine {
             end = start;
         }
         let mut changed = Vec::new();
-        for (index, mut state) in self.comparators.iter().copied().enumerate() {
+        for (index, mut state) in self.variable_comparators() {
             let mut crossed = false;
             for point in &points {
                 if point.time_fs <= from_fs as f64 || point.is_at(from_fs) {
@@ -967,90 +1337,146 @@ impl NgspiceEngine {
         Ok(changed)
     }
 
-    fn alter(&self, volts: f64) -> String {
-        format!("alter {} dc={volts:.17e}\n", self.drive.source)
-    }
-
-    /// Read the source back after a change, so that a change the child did
-    /// not take never enters the history.
-    fn verify_drive(&mut self, volts: f64, since: u64) -> Result<(), Error> {
-        let name = self.drive.source.to_ascii_lowercase();
-        let lines = self.exchange(&format!("print @{name}[dc]\n"))?;
-        let prefix = format!("@{name}[dc] = ");
-        let read = lines
-            .iter()
-            .filter_map(|line| {
-                line.to_ascii_lowercase()
-                    .strip_prefix(&prefix)
-                    .map(str::to_owned)
-            })
-            .find_map(|value| value.trim().parse::<f64>().ok());
-        if read.is_some_and(|read| (read - volts).abs() <= 1.0e-12 * volts.abs()) {
-            return Ok(());
+    /// The commands of `alters`: one `alter` per source, and per series
+    /// resistor where the driver has one.
+    fn alter(&self, alters: &[Alter]) -> String {
+        let mut batch = String::new();
+        for &Alter {
+            driver,
+            voltage,
+            resistance,
+        } in alters
+        {
+            match &self.drive {
+                Coupling::Code(drive) => {
+                    batch.push_str(&format!("alter {} dc={voltage:.17e}\n", drive.source));
+                }
+                Coupling::Bits(drive) => {
+                    batch.push_str(&format!(
+                        "alter {} dc={voltage:.17e}\n",
+                        drive.pins[driver].source
+                    ));
+                    if let Some(resistance) = resistance {
+                        batch.push_str(&format!(
+                            "alter {} resistance={resistance:.17e}\n",
+                            drive.pins[driver].resistor
+                        ));
+                    }
+                }
+            }
         }
-        let stderr = self.output_naming(since, &name);
-        let said = lines[lines.len().saturating_sub(DIAGNOSIS_LINES)..].join("\n");
-        Err(Error::DriveRejected {
-            source: self.drive.source.clone(),
-            context: format!("asked for {volts} V\n{said}\n{stderr}"),
-        })
+        batch
     }
 
-    /// Make the source changes of a replayed landing.
-    fn re_alter(&mut self, alters: &[f64]) -> Result<(), Error> {
+    /// Read every changed source back, and every changed resistance, so
+    /// that a change the child did not take never enters the history.
+    fn verify_drive(&mut self, alters: &[Alter], since: u64) -> Result<(), Error> {
         if alters.is_empty() {
             return Ok(());
         }
-        let batch = alters
+        // The child spells a device in lower case in its `@` answers, and
+        // finds no other spelling, so each is asked for that way.
+        let spelling: Vec<(String, String, Option<String>)> = alters
             .iter()
-            .map(|&volts| self.alter(volts))
-            .collect::<String>();
-        self.exchange(&batch)?;
+            .map(|alter| match &self.drive {
+                Coupling::Code(drive) => (
+                    drive.source.clone(),
+                    drive.source.to_ascii_lowercase(),
+                    None,
+                ),
+                Coupling::Bits(drive) => {
+                    let pin = &drive.pins[alter.driver];
+                    (
+                        pin.source.clone(),
+                        pin.source.to_ascii_lowercase(),
+                        Some(pin.resistor.to_ascii_lowercase()),
+                    )
+                }
+            })
+            .collect();
+        let mut batch = String::new();
+        for (_, source, resistor) in &spelling {
+            batch.push_str(&format!("print @{source}[dc]\n"));
+            if let Some(resistor) = resistor {
+                batch.push_str(&format!("print @{resistor}[resistance]\n"));
+            }
+        }
+        let lines = self.exchange(&batch)?;
+        let read = |name: &str, parameter: &str| -> Option<f64> {
+            let prefix = format!("@{name}[{parameter}] = ");
+            lines
+                .iter()
+                .filter_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix(&prefix)
+                        .map(str::to_owned)
+                })
+                .find_map(|value| value.trim().parse::<f64>().ok())
+        };
+        let taken = |read: Option<f64>, asked: f64| {
+            read.is_some_and(|read| (read - asked).abs() <= 1.0e-12 * asked.abs())
+        };
+        for (
+            Alter {
+                voltage,
+                resistance,
+                ..
+            },
+            (name, source, resistor),
+        ) in alters.iter().zip(&spelling)
+        {
+            let source_taken = taken(read(source, "dc"), *voltage);
+            let resistance_taken = match (resistor, resistance) {
+                (Some(resistor), Some(resistance)) => {
+                    taken(read(resistor, "resistance"), *resistance)
+                }
+                (None, None) => true,
+                _ => unreachable!("a pin's alter names its resistance, a code's does not"),
+            };
+            if source_taken && resistance_taken {
+                continue;
+            }
+            let stderr = self.output_naming(since, source);
+            let said = lines[lines.len().saturating_sub(DIAGNOSIS_LINES)..].join("\n");
+            return Err(Error::DriveRejected {
+                source: name.clone(),
+                context: format!(
+                    "asked for {voltage} V{}\n{said}\n{stderr}",
+                    resistance
+                        .map_or_else(String::new, |resistance| format!(" and {resistance} ohm"))
+                ),
+            });
+        }
         Ok(())
     }
 
-    /// The voltage the drive takes for `outputs`: `volts_per_count` times
-    /// the code they spell, most significant bit first, or
-    /// `unknown_voltage` while any of them is `x` or `z`. A code the voltage
-    /// cannot hold exactly is refused ([`Error::UnsupportedCode`]).
-    fn stamp(&self, outputs: &[Logic]) -> Result<f64, Error> {
-        if outputs
-            .iter()
-            .any(|level| matches!(level, Logic::X | Logic::Z))
-        {
-            return Ok(self.drive.unknown_voltage);
+    /// Make the source changes of replayed landings in one exchange.
+    fn re_alter(&mut self, batches: &[Vec<Alter>]) -> Result<(), Error> {
+        let alters: Vec<Alter> = batches.iter().flatten().copied().collect();
+        if alters.is_empty() {
+            return Ok(());
         }
-        let bits = outputs
-            .iter()
-            .position(|&level| level == Logic::One)
-            .map_or(0, |first| outputs.len() - first);
-        if bits > f64::MANTISSA_DIGITS as usize {
-            return Err(Error::UnsupportedCode { bits });
-        }
-        let code = outputs.iter().fold(0u64, |code, &level| {
-            2 * code + u64::from(level == Logic::One)
-        });
-        let volts = self.drive.volts_per_count * code as f64;
-        match volts.is_finite() {
-            true => Ok(volts),
-            false => Err(Error::UnsupportedCode { bits }),
-        }
+        self.exchange(&self.alter(&alters))?;
+        Ok(())
     }
 
     /// Bring the child back to the solution it had at `now_fs`, the last
     /// committed landing, by re-enacting the history from tick zero. The
-    /// first stamp of tick zero goes in before the `run`, so the operating
-    /// point is solved with it; every later one is made where it was, at
-    /// its landing.
+    /// first batch of tick zero goes in before the `run`, so the operating
+    /// point is solved with it; every later change is made where it was, at
+    /// its landing, every driver's voltage and resistance.
     fn replay(&mut self) -> Result<(), Error> {
         let history = self.history.clone();
-        let Some((&initial, later)) = history.first().and_then(|first| first.alters.split_first())
-        else {
+        let Some(first) = history.first() else {
             return Err(Error::Protocol {
                 message: "a replay before the initial state".to_owned(),
             });
         };
         self.statistics.replays += 1;
+        let (initial, later): (&[Alter], &[Vec<Alter>]) = match first.batches.split_first() {
+            Some((initial, later)) => (initial.as_slice(), later),
+            None => (&[], &[]),
+        };
         let batch = format!(
             "{}destroy all\ndelete all\nstop after 1\nrun\n",
             self.alter(initial)
@@ -1063,7 +1489,7 @@ impl NgspiceEngine {
                 landing.tick_fs
             );
             self.exchange(&resume)?;
-            self.re_alter(&landing.alters)?;
+            self.re_alter(&landing.batches)?;
         }
         let point = self.last_point()?;
         match point {
@@ -1109,14 +1535,21 @@ impl NgspiceEngine {
     /// Every comparator that has reached an armed threshold at `point`,
     /// with that threshold and the level it gives.
     fn reached(&self, point: &Point) -> Vec<(usize, f64, Logic)> {
-        self.comparators
-            .iter()
-            .enumerate()
+        self.variable_comparators()
             .filter_map(|(index, comparator)| {
                 let (threshold, level) = comparator.reached(point.volts[comparator.column])?;
                 Some((index, threshold, level))
             })
             .collect()
+    }
+
+    /// Ground's receiver is initialized from 0 V and can never cross.
+    fn variable_comparators(&self) -> impl Iterator<Item = (usize, ComparatorState)> + '_ {
+        self.comparators
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, comparator)| self.columns[comparator.column] != "0")
     }
 
     /// Date each crossing of `reached` between `before` and `now`, on the
@@ -1130,8 +1563,9 @@ impl NgspiceEngine {
         from_fs: u64,
     ) -> Result<(u64, Vec<(usize, Logic)>), Error> {
         let mut ticks = Vec::with_capacity(reached.len());
-        for &(index, threshold, _) in reached {
-            let column = self.comparators[index].column;
+        for &(index, threshold, level) in reached {
+            let comparator = &self.comparators[index];
+            let column = comparator.column;
             let (t0, v0) = (before.time_fs, before.volts[column]);
             let (t1, v1) = (now.time_fs, now.volts[column]);
             if v0 == v1 || !(v1 - v0).is_finite() {
@@ -1153,7 +1587,13 @@ impl NgspiceEngine {
                     at_fs: ceiling_tick(time_fs),
                 });
             }
-            let tick_fs = ceiling_tick(time_fs);
+            // A strict rise is still low at equality. Its first candidate
+            // tick is the first one strictly after the interpolated root.
+            let tick_fs = if comparator.strict_rise && level == Logic::One {
+                time_fs.floor() as u64 + 1
+            } else {
+                ceiling_tick(time_fs)
+            };
             ticks.push(tick_fs.max(from_fs.saturating_add(1)).min(now.tick_fs()));
         }
         let tick_fs = ticks.iter().copied().min().expect("a reached comparator");
@@ -1175,7 +1615,7 @@ impl NgspiceEngine {
         if self.history.last().map(|landing| landing.tick_fs) != Some(tick_fs) {
             self.history.push(Landing {
                 tick_fs,
-                alters: Vec::new(),
+                batches: Vec::new(),
             });
         }
         self.now_fs = tick_fs;
@@ -1203,12 +1643,12 @@ impl NgspiceEngine {
     /// replayed to when the proposal passed it.
     fn propose(&mut self, from_fs: u64, until_fs: u64) -> Result<AnalogStep, Error> {
         let mut batch = format!("delete all\nstop when time = {until_fs}f\n");
-        for comparator in &self.comparators {
+        for (_, comparator) in self.variable_comparators() {
             let node = &self.columns[comparator.column];
             for (threshold, level) in comparator.armed() {
-                let relation = if level == Logic::One { "ge" } else { "le" };
                 batch.push_str(&format!(
-                    "stop when v({node}) {relation} {threshold:.17e}\n"
+                    "stop when v({node}) {} {threshold:.17e}\n",
+                    comparator.relation(level)
                 ));
             }
         }
@@ -1250,21 +1690,55 @@ impl NgspiceEngine {
             0 | 1 => None,
             _ => self.read_point(count - 2)?,
         };
-        let Some(before) = before else {
+        let Some(mut before) = before else {
             return Err(Error::Protocol {
                 message: "the child has no point before its landing".to_owned(),
             });
         };
-        let (tick_fs, mut set) = self.landing(&reached, &before, &now, from_fs)?;
-        if now.is_at(tick_fs) {
-            return Ok(self.commit(now, tick_fs, &set));
+        // Leave a step of margin because replay may step differently near
+        // the stop. Use the original lookback when retrying a landing.
+        let quiet_fs = before.time_fs - self.options.max_step_fs as f64;
+        let mut lower_tick = from_fs;
+        loop {
+            let (tick_fs, mut set) = self.landing(&reached, &before, &now, lower_tick)?;
+            if now.is_at(tick_fs) {
+                return Ok(self.commit(now, tick_fs, &set));
+            }
+            let exact = self.replay_to(tick_fs)?;
+            // Before the proposal's observed point, a strict rise needs
+            // evidence from the replay. Interpolation alone can predict
+            // a tick whose solved voltage is still at or below equality.
+            if tick_fs < now.tick_fs() {
+                set.retain(|&(index, level)| {
+                    !(level == Logic::One && self.comparators[index].strict_rise)
+                });
+            }
+            // The replay can show additional crossings and can include a
+            // return across a threshold before the landing.
+            for (index, level) in self.transitions(from_fs, quiet_fs)? {
+                match set.iter_mut().find(|(member, _)| *member == index) {
+                    Some(member) => member.1 = level,
+                    None => set.push((index, level)),
+                }
+            }
+            if !set.is_empty() || tick_fs == until_fs {
+                set.sort_by_key(|&(index, _)| index);
+                return Ok(self.commit(exact, tick_fs, &set));
+            }
+            // No crossing by this tick. Refine the bracket against the
+            // original proposal point, without publishing a quiet stop.
+            before = exact;
+            lower_tick = tick_fs;
         }
+    }
+
+    /// Replay the committed history and verify the requested time stop.
+    fn replay_to(&mut self, tick_fs: u64) -> Result<Point, Error> {
         self.replay()?;
-        let resume = format!("delete all\nstop when time = {tick_fs}f\nresume\n");
-        self.exchange(&resume)?;
-        let Some(exact) = self.last_point()? else {
-            return Err(self.solver_stopped());
-        };
+        self.exchange(&format!(
+            "delete all\nstop when time = {tick_fs}f\nresume\n"
+        ))?;
+        let exact = self.last_point()?.ok_or_else(|| self.solver_stopped())?;
         if !exact.is_at(tick_fs) {
             return Err(Error::Protocol {
                 message: format!(
@@ -1273,19 +1747,7 @@ impl NgspiceEngine {
                 ),
             });
         }
-        // The child stopped at the first threshold it reached. Others may
-        // cross, and even cross back, between there and the tick: the points
-        // up to the tick complete the set and give the levels.
-        // A step of margin: the replay may step differently near its stop.
-        let quiet_fs = before.time_fs - self.options.max_step_fs as f64;
-        for (index, level) in self.transitions(from_fs, quiet_fs)? {
-            match set.iter_mut().find(|(member, _)| *member == index) {
-                Some(member) => member.1 = level,
-                None => set.push((index, level)),
-            }
-        }
-        set.sort_by_key(|&(index, _)| index);
-        Ok(self.commit(exact, tick_fs, &set))
+        Ok(exact)
     }
 }
 
@@ -1374,6 +1836,304 @@ fn is_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.#".contains(&byte))
 }
 
+fn check_options(options: &Options) -> Result<(), Error> {
+    if options.max_step_fs == 0 || options.stop_fs == 0 {
+        return Err(Error::InvalidParameter {
+            parameter: "max_step_fs and stop_fs",
+        });
+    }
+    Ok(())
+}
+
+/// What the binding asks for that the manifest path does not implement, by
+/// the setting's name as the manifest spells it: a driver's ramp or load
+/// capacitance, a receiver's supply-relative threshold, timer or reference
+/// node, or a `bidir` binding, whose pin is a driver and a receiver both.
+fn unsupported(binding: &Binding, profile: &Profile) -> Option<&'static str> {
+    match profile {
+        Profile::L2e(profile) => [
+            (profile.t_rise_fs > 0, "a rise ramp (`t_rise`)"),
+            (profile.t_fall_fs > 0, "a fall ramp (`t_fall`)"),
+            (profile.c_load != 0.0, "a load capacitance (`c_load`)"),
+        ]
+        .into_iter()
+        .find_map(|(asked, setting)| asked.then_some(setting)),
+        Profile::E2l(profile) => unsupported_receiver(profile)
+            .or((!binding.reference_nodes.is_empty()).then_some("a reference node")),
+        Profile::Bidir(_) => Some("a `bidir` binding"),
+    }
+}
+
+fn unsupported_receiver(profile: &E2lProfile) -> Option<&'static str> {
+    [
+        (
+            matches!(profile.v_il, Threshold::SupplyRelative(_)),
+            "a supply-relative `v_il`",
+        ),
+        (
+            matches!(profile.v_ih, Threshold::SupplyRelative(_)),
+            "a supply-relative `v_ih`",
+        ),
+        (profile.t_glitch_fs > 0, "a glitch filter (`t_glitch`)"),
+        (
+            profile.t_x_grace_fs.is_some(),
+            "an X grace window (`t_x_grace`)",
+        ),
+        (profile.delay_fs > 0, "a delay (`delay`)"),
+    ]
+    .into_iter()
+    .find_map(|(asked, setting)| asked.then_some(setting))
+}
+
+/// Whether the binding claims the digital bit `bit` of `port`: the port
+/// alone for a binding without `bits`, or bit `i` where its slice runs from
+/// `msb` to `lsb`, in either direction.
+fn claims(binding: &Binding, port: &str, bit: Option<u32>) -> bool {
+    if binding.digital_port != port {
+        return false;
+    }
+    match (binding.bits, bit) {
+        (None, None) => true,
+        (Some(slice), Some(bit)) => {
+            bit >= slice.msb.min(slice.lsb) && bit <= slice.msb.max(slice.lsb)
+        }
+        _ => false,
+    }
+}
+
+/// Validate the same cards that will be sent to the child. ngspice folds
+/// case and expands continuations and subcircuits before solving the deck.
+fn manifest_deck(netlist: &str, pins: &[Pin], nodes: &[impl AsRef<str>]) -> Result<String, Error> {
+    let node_name = |token: &str| {
+        pins.iter()
+            .map(|pin| pin.node.as_str())
+            .find(|name| name.eq_ignore_ascii_case(token))
+    };
+    let element_name = |token: &str| {
+        pins.iter()
+            .flat_map(|pin| [pin.source.as_str(), pin.resistor.as_str()])
+            .find(|name| name.eq_ignore_ascii_case(token))
+    };
+    for node in nodes {
+        if let Some(identifier) = node_name(node.as_ref()) {
+            return Err(Error::ReservedIdentifier {
+                identifier: identifier.to_owned(),
+                line: format!("analog node {}", node.as_ref()),
+            });
+        }
+    }
+
+    let mut cards: Vec<String> = Vec::new();
+    for raw in netlist.lines().skip(1) {
+        let line = raw.split(['$', ';']).next().unwrap_or("");
+        let line = line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('*') {
+            continue;
+        }
+        if let (Some(rest), Some(previous)) = (line.strip_prefix('+'), cards.last_mut()) {
+            previous.push(' ');
+            previous.push_str(rest.trim_start());
+        } else {
+            cards.push(line.to_owned());
+        }
+    }
+
+    let names: Vec<String> = cards.iter().map(|line| deck_names(line)).collect();
+    let models: BTreeSet<String> = names
+        .iter()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            if !fields.next()?.eq_ignore_ascii_case(".model") {
+                return None;
+            }
+            fields.next().map(str::to_ascii_lowercase)
+        })
+        .collect();
+    let mut depth = 0usize;
+    // The loader replaces the title. A blank first line still reserves it.
+    let mut deck = String::from("\n");
+    for (line, card) in cards.into_iter().zip(names) {
+        let keyword = card.split_whitespace().next().unwrap_or("");
+        let lower = keyword.to_ascii_lowercase();
+        // The child recognizes .inc and .lib by prefix. Check these even
+        // inside subcircuits, where an external deck could declare globals.
+        if lower.starts_with(".inc") || lower.starts_with(".lib") || is_owned_line(&card) {
+            return Err(Error::UnsupportedDeckLine { line });
+        }
+        let identifier = match lower.as_str() {
+            ".subckt" => {
+                depth += 1;
+                None
+            }
+            ".ends" => {
+                depth = depth.saturating_sub(1);
+                None
+            }
+            ".global" => card
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .skip(1)
+                .find_map(node_name),
+            _ if depth > 0 => None,
+            _ => {
+                let fields: Vec<&str> = card
+                    .split(|c: char| c.is_whitespace() || "(),[]".contains(c))
+                    .filter(|field| !field.is_empty())
+                    .collect();
+                reserved_on_card(&fields, &models, node_name, element_name)
+                    .or_else(|| reserved_reference(&card, node_name, element_name))
+            }
+        };
+        if let Some(identifier) = identifier {
+            return Err(Error::ReservedIdentifier {
+                identifier: identifier.to_owned(),
+                line,
+            });
+        }
+        deck.push_str(&line);
+        deck.push('\n');
+    }
+    Ok(deck)
+}
+
+/// Inspect the names seen after shell quoting and escapes are removed.
+/// Keep the original card for the child, including any quoted expressions.
+fn deck_names(card: &str) -> String {
+    let mut names = String::with_capacity(card.len());
+    let mut chars = card.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => names.extend(chars.next()),
+            '\'' | '"' => {}
+            _ => names.push(c),
+        }
+    }
+    names
+}
+
+/// Check declaration names and positional terminals. Parameter and model
+/// names can use the same spelling as an element or node.
+fn reserved_on_card<'a>(
+    fields: &[&str],
+    models: &BTreeSet<String>,
+    node_name: impl Fn(&str) -> Option<&'a str>,
+    element_name: impl Fn(&str) -> Option<&'a str>,
+) -> Option<&'a str> {
+    let (element, args) = fields.split_first()?;
+    if let Some(name) = element_name(element) {
+        return Some(name);
+    }
+    let kind = element.as_bytes().first()?.to_ascii_lowercase();
+    let terminals = match kind {
+        b'f' | b'h' | b'w' => {
+            let (start, count) = controlled_source_inputs(args);
+            if let Some(name) = args
+                .iter()
+                .skip(start)
+                .take(count)
+                .find_map(|arg| element_name(arg))
+            {
+                return Some(name);
+            }
+            2
+        }
+        b'e' | b'g' => {
+            let control = args.get(2).copied().unwrap_or("");
+            if control.contains('=')
+                || ["value", "table", "laplace", "vol", "cur"]
+                    .iter()
+                    .any(|keyword| control.eq_ignore_ascii_case(keyword))
+            {
+                2
+            } else {
+                // Each controlling voltage contributes a terminal pair.
+                let (start, count) = controlled_source_inputs(args);
+                start.saturating_add(count.saturating_mul(2))
+            }
+        }
+        b'r' | b'c' | b'l' | b'v' | b'i' | b'b' => 2,
+        b't' | b'o' | b's' => 4,
+        b'u' => 3,
+        // The model follows the terminals. For devices with optional
+        // terminals, locate it after the required terminals.
+        b'd' | b'j' | b'z' | b'q' | b'm' | b'p' | b'y' => {
+            let required = match kind {
+                b'd' => 2,
+                b'j' | b'z' | b'q' => 3,
+                b'm' => 4,
+                _ => 0,
+            };
+            args.iter()
+                .rposition(|arg| models.contains(&arg.to_ascii_lowercase()))
+                .filter(|index| *index >= required)
+                .unwrap_or(required)
+        }
+        // A subcircuit instance or code model ends its terminal list with
+        // the subcircuit or model name, before any named parameters.
+        b'x' | b'a' => args
+            .iter()
+            .enumerate()
+            .position(|(i, arg)| {
+                arg.contains('=')
+                    || arg.eq_ignore_ascii_case("params:")
+                    || args.get(i + 1).is_some_and(|next| next.starts_with('='))
+            })
+            .unwrap_or(args.len())
+            .saturating_sub(1),
+        b'.' if element.eq_ignore_ascii_case(".connect") => args.len(),
+        _ => 0,
+    };
+    // POLY's dimension and keyword are part of the control declaration,
+    // while code model terminals can have a leading inversion marker.
+    args.iter()
+        .take(terminals)
+        .find_map(|arg| node_name(arg.trim_start_matches('~')))
+}
+
+/// Position and number of controlling inputs, including the POLY form.
+fn controlled_source_inputs(args: &[&str]) -> (usize, usize) {
+    if args
+        .get(2)
+        .is_some_and(|arg| arg.eq_ignore_ascii_case("poly"))
+    {
+        (4, args.get(3).and_then(|n| n.parse().ok()).unwrap_or(0))
+    } else {
+        (2, 1)
+    }
+}
+
+/// Voltage expressions refer to nodes, while current expressions and
+/// device parameter lookups refer to elements.
+fn reserved_reference<'a>(
+    line: &str,
+    node_name: impl Fn(&str) -> Option<&'a str>,
+    element_name: impl Fn(&str) -> Option<&'a str>,
+) -> Option<&'a str> {
+    let separator = |c: char| !c.is_ascii_alphanumeric() && !"_.#".contains(c);
+    for (index, marker) in line.match_indices(['@', '(']) {
+        let tail = &line[index + 1..];
+        let name = if marker == "@" {
+            element_name(tail.split(separator).next().unwrap_or(""))
+        } else {
+            let function = line[..index].trim_end().rsplit(separator).next()?;
+            let Some((args, _)) = tail.split_once(')') else {
+                continue;
+            };
+            let mut args = args.split(|c: char| c.is_whitespace() || c == ',');
+            if function.eq_ignore_ascii_case("v") {
+                args.find_map(&node_name)
+            } else if function.eq_ignore_ascii_case("i") {
+                args.find_map(&element_name)
+            } else {
+                None
+            }
+        };
+        if name.is_some() {
+            return name;
+        }
+    }
+    None
+}
+
 fn seconds(tick_fs: u64) -> f64 {
     tick_fs as f64 / FS_PER_SECOND
 }
@@ -1424,6 +2184,11 @@ fn parse_point(lines: &[String], columns: &[String], index: usize) -> Result<Opt
     }
     let mut volts = Vec::with_capacity(columns.len());
     for column in columns {
+        if column == "0" {
+            // SPICE ground has no solution vector.
+            volts.push(0.0);
+            continue;
+        }
         match value(&format!("v({column})"))? {
             Some(volts_at_node) if volts_at_node.is_finite() => volts.push(volts_at_node),
             Some(volts_at_node) => {
@@ -1466,18 +2231,17 @@ impl AnalogProbe for NgspiceEngine {
 impl NgspiceEngine {
     /// [`AnalogEngine::initialize`] with its failure typed.
     pub fn try_initialize(&mut self, outputs: &[Logic]) -> Result<(), Error> {
-        let volts = self.stamp(outputs)?;
-        let batch = format!(
-            "{}destroy all\ndelete all\nstop after 1\nrun\n",
-            self.alter(volts)
-        );
+        let alters = self.drive.initialize(outputs)?;
         let since = *self.error_lines.lock().expect("error count");
-        self.exchange(&batch)?;
+        self.exchange(&format!(
+            "{}destroy all\ndelete all\nstop after 1\nrun\n",
+            self.alter(&alters)
+        ))?;
         let point = match self.read_point(0)? {
             Some(point) => point,
             None => return Err(self.solver_stopped()),
         };
-        self.verify_drive(volts, since)?;
+        self.verify_drive(&alters, since)?;
         if !point.is_at(0) {
             return Err(Error::Protocol {
                 message: format!(
@@ -1486,22 +2250,23 @@ impl NgspiceEngine {
                 ),
             });
         }
-        self.drive.stamped = Some(volts);
-        for comparator in &mut self.comparators {
-            let volts = point.volts[comparator.column];
-            comparator.level = if volts >= comparator.high {
-                Logic::One
-            } else if volts <= comparator.low {
-                Logic::Zero
-            } else {
-                Logic::X
-            };
+        match self.drive.levels(&point.volts)? {
+            Some(levels) => {
+                for (comparator, level) in self.comparators.iter_mut().zip(levels) {
+                    comparator.level = level;
+                }
+            }
+            None => {
+                for comparator in &mut self.comparators {
+                    comparator.level = comparator.region(point.volts[comparator.column]);
+                }
+            }
         }
         self.now_fs = 0;
         self.volts.clone_from(&point.volts);
         self.history = vec![Landing {
             tick_fs: 0,
-            alters: vec![volts],
+            batches: vec![alters],
         }];
         self.fresh.push(Sample {
             tick_fs: 0,
@@ -1551,20 +2316,177 @@ impl NgspiceEngine {
                 at_fs,
             });
         }
-        let volts = self.stamp(outputs)?;
-        if self.drive.stamped == Some(volts) {
+        let alters = self.drive.apply(at_fs, outputs)?;
+        if alters.is_empty() {
             return Ok(());
         }
         let since = *self.error_lines.lock().expect("error count");
-        self.exchange(&self.alter(volts))?;
-        self.verify_drive(volts, since)?;
-        self.drive.stamped = Some(volts);
+        self.exchange(&self.alter(&alters))?;
+        self.verify_drive(&alters, since)?;
         self.history
             .last_mut()
             .expect("the history holds the initial state")
-            .alters
-            .push(volts);
+            .batches
+            .push(alters);
         Ok(())
+    }
+}
+
+impl Coupling {
+    /// The changes the first stamps of `outputs` ask for, as
+    /// [`L2eDriver::initialize`](crate::connect::l2e::L2eDriver::initialize)
+    /// applies them on the manifest path.
+    fn initialize(&mut self, outputs: &[Logic]) -> Result<Vec<Alter>, Error> {
+        match self {
+            Self::Code(drive) => drive.stamp(outputs).map(|volts| {
+                drive.stamped = Some(volts);
+                vec![Alter {
+                    driver: 0,
+                    voltage: volts,
+                    resistance: None,
+                }]
+            }),
+            Self::Bits(drive) => {
+                drive.check_faults(outputs)?;
+                let stamps = drive
+                    .boundary
+                    .initialize_outputs(outputs)
+                    .map_err(BitsDrive::refused)?;
+                Ok(drive.changes(&stamps, true))
+            }
+        }
+    }
+
+    /// The changes the drivers take for `outputs` at `at_fs`, those whose
+    /// stamp moves: none when every stamp is the one applied.
+    fn apply(&mut self, at_fs: u64, outputs: &[Logic]) -> Result<Vec<Alter>, Error> {
+        match self {
+            Self::Code(drive) => {
+                let volts = drive.stamp(outputs)?;
+                if drive.stamped == Some(volts) {
+                    return Ok(Vec::new());
+                }
+                drive.stamped = Some(volts);
+                Ok(vec![Alter {
+                    driver: 0,
+                    voltage: volts,
+                    resistance: None,
+                }])
+            }
+            Self::Bits(drive) => {
+                drive.check_faults(outputs)?;
+                let driven = drive
+                    .boundary
+                    .apply_outputs(at_fs, outputs)
+                    .map_err(BitsDrive::refused)?;
+                if driven.breakpoints.iter().any(|&tick_fs| tick_fs > at_fs) {
+                    return Err(Error::Protocol {
+                        message: "a driver asked for a time point beyond its tick".to_owned(),
+                    });
+                }
+                Ok(drive.changes(&driven.stamps, false))
+            }
+        }
+    }
+
+    /// The levels of the inputs at the solved point of tick zero, in
+    /// input-vector order, as
+    /// [`Boundary::initialize_inputs`](crate::boundary::Boundary::initialize_inputs)
+    /// reads them; `None` on the code path, where the comparators read
+    /// their own regions.
+    fn levels(&mut self, volts: &[f64]) -> Result<Option<Vec<Logic>>, Error> {
+        match self {
+            Self::Code(_) => Ok(None),
+            Self::Bits(drive) => drive
+                .boundary
+                .initialize_inputs(volts, &drive.supplies)
+                .map(Some)
+                .map_err(BitsDrive::refused),
+        }
+    }
+}
+
+impl CodeDrive {
+    /// The voltage the drive takes for `outputs`: `volts_per_count` times
+    /// the code they spell, most significant bit first, or
+    /// `unknown_voltage` while any of them is `x` or `z`. A code the voltage
+    /// cannot hold exactly is refused ([`Error::UnsupportedCode`]).
+    fn stamp(&self, outputs: &[Logic]) -> Result<f64, Error> {
+        if outputs
+            .iter()
+            .any(|level| matches!(level, Logic::X | Logic::Z))
+        {
+            return Ok(self.unknown_voltage);
+        }
+        let bits = outputs
+            .iter()
+            .position(|&level| level == Logic::One)
+            .map_or(0, |first| outputs.len() - first);
+        if bits > f64::MANTISSA_DIGITS as usize {
+            return Err(Error::UnsupportedCode { bits });
+        }
+        let code = outputs.iter().fold(0u64, |code, &level| {
+            2 * code + u64::from(level == Logic::One)
+        });
+        let volts = self.volts_per_count * code as f64;
+        match volts.is_finite() {
+            true => Ok(volts),
+            false => Err(Error::UnsupportedCode { bits }),
+        }
+    }
+}
+
+impl BitsDrive {
+    /// Report remaining boundary errors, such as a caller passing an
+    /// output vector of the wrong width. `check_faults` reports a driver's
+    /// `x` under the fault policy with its binding before this point.
+    fn refused(error: crate::boundary::Error) -> Error {
+        Error::Protocol {
+            message: format!("the boundary refused the operation: {error}"),
+        }
+    }
+
+    /// The first output driven `x` under the fault policy, as the typed
+    /// fault naming its binding.
+    fn check_faults(&self, outputs: &[Logic]) -> Result<(), Error> {
+        self.faults
+            .iter()
+            .zip(self.boundary.outputs())
+            .zip(outputs)
+            .find_map(|((fault, signal), &level)| {
+                fault
+                    .filter(|_| level == Logic::X)
+                    .map(|binding| Error::UnknownLogic {
+                        binding,
+                        port: signal.port.clone(),
+                    })
+            })
+            .map_or(Ok(()), Err)
+    }
+
+    /// The changes the stamps ask for, next to the ones applied: every
+    /// driver at `all`, as at tick zero, and otherwise those whose voltage
+    /// or resistance moves.
+    fn changes(&mut self, stamps: &Stamps, all: bool) -> Vec<Alter> {
+        let mut alters = Vec::new();
+        let outputs = self.boundary.outputs();
+        for (index, (signal, pin)) in outputs.iter().zip(&mut self.pins).enumerate() {
+            let stamp = stamps
+                .on(signal.node)
+                .get(pin.stamp_index)
+                .expect("the boundary gives every driver its stamp");
+            let applied = (stamp.voltage, stamp.conductance.recip());
+            if !all && pin.stamped == Some(applied) {
+                continue;
+            }
+            pin.stamped = Some(applied);
+            alters.push(Alter {
+                driver: index,
+                voltage: applied.0,
+                resistance: Some(applied.1),
+            });
+        }
+        alters
     }
 }
 

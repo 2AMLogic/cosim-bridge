@@ -181,6 +181,68 @@ numerical matter bounded by the step settings.
   child's answers are read only up to a sentinel it echoes after each
   batch, so a child that hangs is caught by the timeout, never waited on
   for ever.
+- **The manifest path takes a subset.** Below.
+
+## The manifest path
+
+`NgspiceEngine::from_manifest` binds the child to a
+[`Boundary`](../../cosim-bridge/src/boundary.rs) instead of to one source
+(issue #109). Every `l2e` bit of the output vector is a Thevenin source of
+its own: a generated voltage source `Vcb<i>` from an internal node `cbn<i>`
+to ground behind a generated series resistor `Rcb<i>` from `cbn<i>` to the
+bound node, so two bits on one node are the parallel sources they should
+be. The first initialisation sets every source and resistance to its
+driver's stamp before the first solve, and each update `alter`s the ones
+whose stamp moved and reads them back: `0` and `1` through the driven
+resistances, `z` as `v_low` through the finite `r_off`, and `x` by the
+profile's policy. Every `e2l` bit is a `stop when` on its node at its
+profile's fixed thresholds, with a comparator's rise `gt` where the
+`Drive` path's is `ge`, since a receiver with one threshold reads low at
+equality. A strict rise lands strictly after the interpolated equality
+time, with replay checking the rise when the candidate tick precedes the
+proposal's observed rise. A replay re-enacts every landing's voltage and
+resistance changes. Ground (`0`) has a constant 0 V sample column and can
+serve as a receiver input.
+
+That a resistance takes a new value while the child stands paused was the
+issue's probe, on this release: `alter Rdrive resistance=2k` between a
+pause at 1.003 ns and the resume to 2.007 ns gave `v(out) = 0.39468119491778381 V`
+against the closed form's `0.39468118935377583 V`, where keeping 1 kOhm
+gives `0.6335891662542239 V`. Through the engine, at a 5 ps maximum step
+(`cargo test -p cosim-bridge --test ngspice_engine -- --nocapture`, the
+same host and release as above):
+
+| Case | Voltages | Crossings | Replays |
+|---|---|---|---|
+| Two switched RC nodes, time constants 2 ns and 3 ns with the driver's 1 kOhm, on at 1 ns and off at 4 ns and 6 ns, a comparator on one and a band receiver on the other, through the coordinator | 9 trace points, capacitors and pins, within 1.6e-7 V | 4 input batches within 2.6 fs | 4, none mismatching |
+| Two drivers of 1 kOhm and 3 kOhm on one node with 1 pF, through `0`, `1`, `z` and a mid-rail `x` on each | every sample within 9.6e-7 V | the rise at 2604352 fs against 2604350.9 fs, after both drivers had changed; the fall at 5096630 fs against 5096627.0 fs, after four changes | 2, none mismatching |
+| A node released through 1 GOhm into 0.1 fF, a time constant of 100 ns, from a driver of 100 MOhm | 0.818730753 V at 21 ns against 0.818730753 V, `exp(-0.2)`; 0.005517 V at 71 ns after a drive to 0 V, against 0.005517 V | 11536052 fs against 11536051.6 fs | 1, none mismatching |
+
+The X policies read as the driver's own numbers through a 1 kOhm load: a
+mid-rail `x` on a driver of 1 kOhm and 3 kOhm is the midpoint of the
+conductances, 1.5 kOhm, and gives 0.2 V where `1` gives 0.25 V; a held `x`
+keeps the voltage it had; an `x` under the fault policy is a typed fault
+naming the binding, at the initialisation and at a later update, and
+nothing else in the vector is applied.
+
+What the path does not implement is refused before the child starts with
+`UnsupportedBinding`, naming the binding, its port and the setting:
+`c_load` other than zero (the capacitance belongs in the netlist), a ramp
+(`t_rise` or `t_fall` other than zero), a reference node, a
+supply-relative threshold (the rails would have to be proven fixed in the
+netlist), `t_glitch`, `t_x_grace` or `delay`, and a `bidir` binding, whose
+pin is a driver and a receiver both. The generated identifiers are
+reserved. A case-insensitive clash with a top-level element named
+`Vcb<i>` or `Rcb<i>`, or a top-level node named `cbn<i>`, returns
+`ReservedIdentifier`. Identifiers in other namespaces, subcircuit-local
+names and comments can use those spellings. When the adapter generates
+drivers, it takes a self-contained deck and refuses external `.include`
+and `.lib` directives with `UnsupportedDeckLine`. The node list given to
+`Boundary::bind` is given again to the engine and must
+be the same list in the same order, since the boundary names a node by its
+index in it, and the manifest's parser refuses two `l2e` bindings on one
+node (`DuplicateL2eDriver`), so the two-driver case is a manifest built by
+hand.
 
 ## Verdict
 
@@ -193,4 +255,5 @@ the same event ticks and byte-identical traces, and the typed failures:
 a convergence failure carries the child's `Timestep too small`, an unknown
 watched or compared node carries the child's message about it, a killed
 child is reported with its exit status and no diagnostic, and the child is
-reaped after each.
+reaped after each. Since #109 the same file checks the manifest path
+against the closed forms, as the table above records.

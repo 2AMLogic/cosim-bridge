@@ -97,11 +97,21 @@
 //!   landed on, where the solution is within the solver's error of it. A
 //!   stop that then fires at the start point advances nothing, and the
 //!   coordinator ends the run with `AnalogStoppedOutside`.
-//! - A time source of the netlist, such as a `PWL` stimulus, gets no time
-//!   point at its corners once the run has been paused and resumed: the
-//!   child steps across a corner, up to one maximum step, and solves and
-//!   interpolates the ramp as that step sees it. A horizon at a corner, as a
-//!   digital event gives it, places the point there.
+//! - A child paused at its first solved point, as this engine's is at tick
+//!   zero, places no time point at the first corner after tick zero of a
+//!   netlist `PWL` or `PULSE` source: it steps across it, up to one maximum
+//!   step, and loses any corner of that source it passes with it. Corners it
+//!   reaches after a later point are kept. The engine therefore reads each
+//!   independent `v` and `i` source's first corner from the child's expanded
+//!   listing of the deck, which has parameters, subcircuits and includes
+//!   already resolved, and pauses there on its way, one extra pause per
+//!   distinct corner and none per later period. Such a pause commits
+//!   nothing. A corner less than [`min_interval_fs`] after another pause is
+//!   placed that long after it, and one less than that before a horizon or a
+//!   landing has its point there, so either is off by less than that
+//!   interval. Other time functions (`EXP`, `SIN`, `SFFM`, `AM` and the
+//!   like), behavioural sources that read `time` and delay lines are not
+//!   covered: the engine adds no stop for them.
 //!
 //! # The manifest path
 //!
@@ -819,6 +829,9 @@ pub struct NgspiceEngine {
     min_interval_fs: u64,
     drive: Coupling,
     comparators: Vec<ComparatorState>,
+    /// The first corner after tick zero of each netlist `PWL` or `PULSE`
+    /// source, in femtoseconds, ascending (module docs, limits).
+    corners_fs: Vec<f64>,
     /// Columns of the sample: watched nodes, then compared nodes not watched.
     columns: Vec<String>,
     now_fs: u64,
@@ -1117,6 +1130,7 @@ impl NgspiceEngine {
             options,
             drive,
             comparators,
+            corners_fs: Vec::new(),
             columns,
             now_fs: 0,
             volts: Vec::new(),
@@ -1201,7 +1215,45 @@ impl NgspiceEngine {
         batch.push_str(&format!(
             "circbyline .tran {step:.17e} {stop:.17e} 0 {step:.17e}\ncircbyline .end\n"
         ));
-        self.exchange(&batch)?;
+        batch.push_str("listing expand\n");
+        let listing = self.exchange(&batch)?;
+        self.corners_fs = first_corners(&listing, self.options.max_step_fs, self.options.stop_fs);
+        Ok(())
+    }
+
+    /// The times in femtoseconds at which the child has to pause between
+    /// `from_fs`, where it stands, and `until_fs`, where it is to stop next,
+    /// so that it has a point at each source's first corner (module docs,
+    /// limits). Consecutive pauses, `until_fs` included, are at least
+    /// [`min_interval_fs`] apart, since the child drops a closer one. A
+    /// function of the interval alone, so that a replay pauses as the run it
+    /// re-enacts did.
+    fn corner_stops(&self, from_fs: u64, until_fs: u64) -> Vec<f64> {
+        let gap = self.min_interval_fs as f64;
+        let mut at = from_fs as f64;
+        let mut stops = Vec::new();
+        for &corner in &self.corners_fs {
+            if corner <= at + readback_tolerance_fs(at) {
+                continue;
+            }
+            let stop = corner.max(at + gap);
+            if stop + gap > until_fs as f64 {
+                break;
+            }
+            stops.push(stop);
+            at = stop;
+        }
+        stops
+    }
+
+    /// Resume the paused child from `from_fs` to a time stop at `tick_fs`,
+    /// through the corner stops between them, with no threshold stops.
+    fn resume_to(&mut self, from_fs: u64, tick_fs: u64) -> Result<(), Error> {
+        let mut stops = self.corner_stops(from_fs, tick_fs);
+        stops.push(tick_fs as f64);
+        for stop in stops {
+            self.exchange(&format!("delete all\nstop when time = {stop}f\nresume\n"))?;
+        }
         Ok(())
     }
 
@@ -1589,13 +1641,11 @@ impl NgspiceEngine {
         );
         self.exchange(&batch)?;
         self.re_alter(later)?;
+        let mut from_fs = first.tick_fs;
         for landing in &history[1..] {
-            let resume = format!(
-                "delete all\nstop when time = {}f\nresume\n",
-                landing.tick_fs
-            );
-            self.exchange(&resume)?;
+            self.resume_to(from_fs, landing.tick_fs)?;
             self.re_alter(&landing.batches)?;
+            from_fs = landing.tick_fs;
         }
         let point = self.last_point()?;
         match point {
@@ -1766,50 +1816,60 @@ impl NgspiceEngine {
     /// the horizon, or the first crossing's tick, which the child is
     /// replayed to when the proposal passed it.
     fn propose(&mut self, from_fs: u64, until_fs: u64) -> Result<AnalogStep, Error> {
-        let mut batch = format!("delete all\nstop when time = {until_fs}f\n");
+        let mut thresholds = String::new();
         for (_, comparator) in self.variable_comparators() {
             let node = &self.columns[comparator.column];
             for arm in comparator.armed() {
-                batch.push_str(&format!(
+                thresholds.push_str(&format!(
                     "stop when v({node}) {} {:.17e}\n",
                     arm.relation.stop_word(),
                     arm.threshold
                 ));
             }
         }
-        batch.push_str("resume\n");
-        let since = *self.error_lines.lock().expect("error count");
-        self.exchange(&batch)?;
-        let count = self.point_count()?;
-        let now = match count {
-            0 => None,
-            _ => self.read_point(count - 1)?,
-        };
-        let Some(now) = now else {
-            return Err(self.solver_stopped());
-        };
-        if now.tick_fs() > until_fs {
-            return Err(Error::Protocol {
-                message: format!(
-                    "asked to stop at {until_fs} fs, the child landed at {} fs",
-                    now.time_fs
-                ),
-            });
-        }
-        let reached = self.reached(&now);
-        if reached.is_empty() {
-            return match now.is_at(until_fs) {
-                true => self.commit(now, until_fs, &[]),
-                false => {
-                    let diagnosis = nonempty(self.output_since(since))
-                        .or_else(|| nonempty(self.output_tail(DIAGNOSIS_LINES)))
-                        .unwrap_or_else(|| "no output".to_owned());
-                    Err(classify(format!(
-                        "at {} fs before the horizon at {until_fs} fs: {diagnosis}",
-                        now.time_fs
-                    )))
-                }
+        // The corner pauses, then the horizon. A threshold ends the walk at
+        // whichever leg reaches it.
+        let mut stops = self.corner_stops(from_fs, until_fs);
+        stops.push(until_fs as f64);
+        let mut stops = stops.into_iter();
+        let (count, now, reached) = loop {
+            let stop = stops.next().expect("the walk ends at the horizon");
+            let since = *self.error_lines.lock().expect("error count");
+            self.exchange(&format!(
+                "delete all\nstop when time = {stop}f\n{thresholds}resume\n"
+            ))?;
+            let count = self.point_count()?;
+            let now = match count {
+                0 => None,
+                _ => self.read_point(count - 1)?,
             };
+            let Some(now) = now else {
+                return Err(self.solver_stopped());
+            };
+            if now.tick_fs() > until_fs {
+                return Err(Error::Protocol {
+                    message: format!(
+                        "asked to stop at {until_fs} fs, the child landed at {} fs",
+                        now.time_fs
+                    ),
+                });
+            }
+            let reached = self.reached(&now);
+            if !reached.is_empty() {
+                break (count, now, reached);
+            }
+            if (now.time_fs - stop).abs() > readback_tolerance_fs(stop) {
+                let diagnosis = nonempty(self.output_since(since))
+                    .or_else(|| nonempty(self.output_tail(DIAGNOSIS_LINES)))
+                    .unwrap_or_else(|| "no output".to_owned());
+                return Err(classify(format!(
+                    "at {} fs before the horizon at {until_fs} fs: {diagnosis}",
+                    now.time_fs
+                )));
+            }
+            if stops.len() == 0 {
+                return self.commit(now, until_fs, &[]);
+            }
         };
         let before = match count {
             0 | 1 => None,
@@ -1869,9 +1929,7 @@ impl NgspiceEngine {
     /// Replay the committed history and verify the requested time stop.
     fn replay_to(&mut self, tick_fs: u64) -> Result<Point, Error> {
         self.replay()?;
-        self.exchange(&format!(
-            "delete all\nstop when time = {tick_fs}f\nresume\n"
-        ))?;
+        self.resume_to(self.now_fs, tick_fs)?;
         let exact = self.last_point()?.ok_or_else(|| self.solver_stopped())?;
         if !exact.is_at(tick_fs) {
             return Err(Error::Protocol {
@@ -2277,6 +2335,101 @@ fn reserved_reference<'a>(
         }
     }
     None
+}
+
+/// The first corner after tick zero of each independent `PWL` or `PULSE`
+/// source in the child's `listing expand`, in femtoseconds, ascending and
+/// distinct. `tstep_fs` and `tstop_fs` are the analysis line's, which a
+/// `PULSE` takes for the ramps and the durations it leaves out or zero.
+fn first_corners(listing: &[String], tstep_fs: u64, tstop_fs: u64) -> Vec<f64> {
+    let mut corners: Vec<f64> = listing
+        .iter()
+        .filter_map(|line| {
+            // `     5 : v1 a 0 pulse(...)`
+            let (number, card) = line.split_once(" : ")?;
+            number.trim().parse::<u64>().ok()?;
+            first_corner(card, tstep_fs as f64, tstop_fs as f64)
+        })
+        .collect();
+    corners.sort_by(f64::total_cmp);
+    corners.dedup();
+    corners
+}
+
+/// The first corner after tick zero of the source on `card`, if it is a `v`
+/// or `i` element with a `PWL` or `PULSE` function.
+fn first_corner(card: &str, tstep_fs: f64, tstop_fs: f64) -> Option<f64> {
+    let fields: Vec<String> = card
+        .split(|c: char| c.is_whitespace() || "(),=".contains(c))
+        .filter(|field| !field.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if !fields.first()?.starts_with(['v', 'i']) {
+        return None;
+    }
+    // Past the name and the two nodes, which may be spelled like a function.
+    let start = 3 + fields
+        .get(3..)?
+        .iter()
+        .position(|field| field == "pwl" || field == "pulse")?;
+    let values: Vec<f64> = fields[start + 1..]
+        .iter()
+        .map_while(|field| femtoseconds(field))
+        .collect();
+    if fields[start] == "pwl" {
+        // Time and value pairs, all shifted by `td`.
+        let delay = fields
+            .windows(2)
+            .find(|pair| pair[0] == "td")
+            .and_then(|pair| femtoseconds(&pair[1]))
+            .unwrap_or(0.0);
+        return values
+            .iter()
+            .step_by(2)
+            .take(values.len() / 2)
+            .map(|&at| at + delay)
+            .find(|&at| at > 0.0);
+    }
+    // `v1 v2 td tr tf pw per`
+    let given = |index: usize, default: f64| {
+        values
+            .get(index)
+            .copied()
+            .filter(|&value| value > 0.0)
+            .unwrap_or(default)
+    };
+    let delay = values.get(2).copied().unwrap_or(0.0);
+    let (rise, fall) = (given(3, tstep_fs), given(4, tstep_fs));
+    let (width, period) = (given(5, tstop_fs), given(6, tstop_fs));
+    [0.0, rise, rise + width, rise + width + fall, period]
+        .into_iter()
+        .map(|offset| delay + offset)
+        .find(|&at| at > 0.0)
+}
+
+/// A SPICE number of seconds, such as `1.5ns` or `2.3e-10`, in femtoseconds.
+/// Scaled from the suffix straight to femtoseconds, so that a whole number
+/// of them stays whole.
+fn femtoseconds(text: &str) -> Option<f64> {
+    let (number, suffix) = (1..=text.len())
+        .rev()
+        .filter(|&end| text.is_char_boundary(end))
+        .find_map(|end| Some((text[..end].parse::<f64>().ok()?, &text[end..])))?;
+    let scale = match suffix.as_bytes().first() {
+        _ if suffix.starts_with("meg") => 1e21,
+        _ if suffix.starts_with("mil") => 25.4e9,
+        Some(b't') => 1e27,
+        Some(b'g') => 1e24,
+        Some(b'k') => 1e18,
+        Some(b'm') => 1e12,
+        Some(b'u') => 1e9,
+        Some(b'n') => 1e6,
+        Some(b'p') => 1e3,
+        Some(b'f') => 1.0,
+        Some(b'a') => 1e-3,
+        _ => 1e15,
+    };
+    Some(number * scale).filter(|value| value.is_finite())
 }
 
 fn seconds(tick_fs: u64) -> f64 {
@@ -2696,7 +2849,31 @@ impl AnalogEngine for NgspiceEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_prompts;
+    use super::{first_corners, strip_prompts};
+
+    #[test]
+    fn each_source_gives_its_first_corner_after_tick_zero() {
+        let corners = |card: &str| first_corners(&[format!("     5 : {card}")], 100_000, 2_000_000);
+        for (card, expected) in [
+            ("v1 a 0 pwl(0 0 230p 0 630p 1)", vec![230_000.0]),
+            ("v.x1.v1 a 0 dc 0 pwl ( 1.5ns 0 2ns 1 )", vec![1_500_000.0]),
+            ("i1 a 0 pwl(0,0 2.3e-10 0) r=0 td=5p", vec![5_000.0]),
+            ("v1 a 0 pwl 0 0 1u 1", vec![1e9]),
+            (
+                "v1 pulse 0 pulse(0 1 230p 1p 1p 100p 400p)",
+                vec![230_000.0],
+            ),
+            ("v1 a 0 pulse(0 1 0 1p)", vec![1_000.0]),
+            ("v1 a 0 pulse(0 1)", vec![100_000.0]),
+            ("v1 a 0 pulse(0 1 -30p 1p 1p 100p 400p)", vec![71_000.0]),
+            ("v1 a 0 dc 1", vec![]),
+            ("v1 a 0 sin(0 1 1g)", vec![]),
+            ("b1 a 0 v=pwl(time, 0, 0, 1n, 1)", vec![]),
+            ("r1 pwl 0 1k", vec![]),
+        ] {
+            assert_eq!(corners(card), expected, "{card}");
+        }
+    }
 
     #[test]
     fn prompts_are_stripped_from_an_answer_and_not_from_its_echo() {

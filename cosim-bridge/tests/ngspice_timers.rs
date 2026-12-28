@@ -8,11 +8,11 @@
 //! 1000 fs between rails chosen so that no threshold is reached on a whole
 //! tick, which keeps the expected ticks clear of floating-point rounding.
 //!
-//! The digital side here has no events. The engine places a point at each
-//! source's first corner and the child keeps the later ones (`src/ngspice.rs`,
-//! limits), so the ramps it solves are the ones written.
+//! The digital side here has no events. The engine requests a solved point
+//! at each source's first corner and the child keeps the later ones
+//! (`src/ngspice.rs`, limits), so the ramps it solves are the ones written.
 //!
-//! The last case filters the source through an RC and compares with an
+//! One case filters the source through an RC and compares with an
 //! independent batch run of the same circuit, whose recorded waveform is
 //! given to the same receivers (tolerance [`LIVE_TOLERANCE_FS`]).
 
@@ -607,7 +607,7 @@ fn a_crossing_just_after_the_first_corner_of_a_source_is_dated_on_its_ramp() {
         ),
     ] {
         let statistics = crossings_at(&netlist, &[230_501, 330_500], 1);
-        // Replayed across the corner pause, with no mismatch.
+        // Replay traverses the same source corner on the way to each crossing.
         assert!(statistics.replays >= 2, "{statistics:?}");
     }
 }
@@ -652,6 +652,7 @@ fn a_first_corner_close_to_a_stop_neither_fails_nor_loses_the_stop() {
         (230 * PS, &[230 * PS + 5]),
         (230 * PS, &[230 * PS + 20]),
         (230 * PS, &[230 * PS - 5, 230 * PS + 10]),
+        (230 * PS, &[229_986, 230_017]),
     ];
     for &(corner, horizons) in cases {
         for offset in [0, 7] {
@@ -669,8 +670,8 @@ fn a_first_corner_close_to_a_stop_neither_fails_nor_loses_the_stop() {
             }
             let step = analog.try_advance(analog.now_fs(), 2_000 * PS).unwrap();
             let expected = corner + 501;
-            // A corner that shares another stop's point is off by less
-            // than the 15 fs between them.
+            // The bridge can share a nearby horizon's point with a corner.
+            // Check the resulting crossing within one minimum interval.
             assert!(
                 step.reached_fs.abs_diff(expected) <= 15,
                 "{corner} {horizons:?} +{offset}: {} fs",
@@ -680,21 +681,14 @@ fn a_first_corner_close_to_a_stop_neither_fails_nor_loses_the_stop() {
     }
 }
 
-#[test]
-fn the_code_drive_path_places_the_first_corner_too() {
-    if !pinned_ngspice() {
-        return;
-    }
-    let netlist = "drive\nV1 n 0 PWL(0 0 230p 0 231p 3)\nR1 n 0 1k\nVd d 0 0\nRd d 0 1k";
+/// A code-driven engine with a separate, grounded DC drive. Only the
+/// waveform on node `n` contributes to its crossings.
+fn code_engine(circuit: &str, comparators: Vec<Comparator>) -> NgspiceEngine {
+    let netlist = format!("drive\n{circuit}\nR1 n 0 1k\nVd d 0 0\nRd d 0 1k");
     let drive = Drive {
         source: "Vd".to_owned(),
         volts_per_count: 1.0,
         unknown_voltage: 0.0,
-    };
-    let comparator = Comparator {
-        node: "n".to_owned(),
-        low: 1.5,
-        high: 1.5,
     };
     let options = Options {
         max_step_fs: COARSE_FS,
@@ -702,8 +696,70 @@ fn the_code_drive_path_places_the_first_corner_too() {
         timeout: TIMEOUT,
     };
     let mut analog =
-        NgspiceEngine::spawn("ngspice", netlist, drive, vec![comparator], &[], options).unwrap();
+        NgspiceEngine::spawn("ngspice", &netlist, drive, comparators, &[], options).unwrap();
     analog.try_initialize(&[Logic::Zero]).unwrap();
-    let step = analog.try_advance(0, 2_000 * PS).unwrap();
-    assert!(step.reached_fs.abs_diff(230_500) <= 1, "{step:?}");
+    analog
+}
+
+#[test]
+fn a_corner_between_close_horizons_preserves_both_landings() {
+    if !pinned_ngspice() {
+        return;
+    }
+    // In the first pair the 15 fs minimum would shift the corner one tick
+    // forward. The second pair leaves the corner exactly where it is. A
+    // 16 fs leg from either point to the second horizon can be dropped.
+    for horizons in [[229_986, 230_017], [229_985, 230_016]] {
+        let mut analog = code_engine("V1 n 0 PWL(0 0 230000f 0 231000f 3)", vec![]);
+        for horizon in horizons {
+            let step = analog.try_advance(analog.now_fs(), horizon).unwrap();
+            assert_eq!(step.reached_fs, horizon);
+            assert!(step.crossings.is_empty());
+        }
+    }
+}
+
+#[test]
+fn negative_delays_a_period_apart_land_on_the_same_first_falling_edge() {
+    if !pinned_ngspice() {
+        return;
+    }
+    for delay in ["-30p", "-530p"] {
+        let circuit = format!("V1 n 0 PULSE(0 3 {delay} 1p 1p 99p 500p)");
+        let comparator = Comparator {
+            node: "n".to_owned(),
+            low: 1.4,
+            high: 1.6,
+        };
+        let mut analog = code_engine(&circuit, vec![comparator]);
+        assert_eq!(analog.comparator_levels(), [Logic::One]);
+        let step = analog.try_advance(0, 2_000 * PS).unwrap();
+        // The 1 ps fall begins at 70 ps and reaches 1.4 V after 1600/3 fs.
+        assert_eq!(step.reached_fs, 70_534, "{delay}");
+        assert_eq!(analog.comparator_levels(), [Logic::Zero]);
+    }
+}
+
+#[test]
+fn the_code_drive_path_reads_pwl_delay_independently_of_terminal_names() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let [plain, delayed, renamed] = [
+        "V1 n 0 PWL(0 0 230p 0 231p 3)",
+        "Vss g 0 0\nV1 n g PWL(0 0 1p 3 100p 3 101p 0) td=230p",
+        "Vss td 0 0\nV1 n td PWL(0 0 1p 3 100p 3 101p 0) td=230p",
+    ]
+    .map(|circuit| {
+        let comparator = Comparator {
+            node: "n".to_owned(),
+            low: 1.5,
+            high: 1.5,
+        };
+        let mut analog = code_engine(circuit, vec![comparator]);
+        analog.try_advance(0, 2_000 * PS).unwrap().reached_fs
+    });
+    assert!(plain.abs_diff(230_500) <= 1, "{plain}");
+    assert!(delayed.abs_diff(230_500) <= 1, "{delayed}");
+    assert_eq!(renamed, delayed, "renaming the grounded terminal to td");
 }

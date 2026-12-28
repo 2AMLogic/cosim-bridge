@@ -104,14 +104,15 @@
 //!   reaches after a later point are kept. The engine therefore reads each
 //!   independent `v` and `i` source's first corner from the child's expanded
 //!   listing of the deck, which has parameters, subcircuits and includes
-//!   already resolved, and pauses there on its way, one extra pause per
-//!   distinct corner and none per later period. Such a pause commits
-//!   nothing. A corner less than [`min_interval_fs`] after another pause is
-//!   placed that long after it, and one less than that before a horizon or a
-//!   landing has its point there, so either is off by less than that
-//!   interval. Other time functions (`EXP`, `SIN`, `SFFM`, `AM` and the
-//!   like), behavioural sources that read `time` and delay lines are not
-//!   covered: the engine adds no stop for them.
+//!   already resolved. A compound stop requests a solved point at that
+//!   corner without pausing the child. A repeating pulse needs only its
+//!   first corner after zero. A corner closer than [`min_interval_fs`] to
+//!   the previous point is requested one such interval after it. If the
+//!   request would leave less than two such intervals before the horizon
+//!   or replay landing, that landing supplies the nearby point instead.
+//!   The engine adds points only for `PWL` and `PULSE`. Other time functions
+//!   (`EXP`, `SIN`, `SFFM`, `AM`), behavioural sources that read `time` and
+//!   delay lines depend on the child's own time points.
 //!
 //! # The manifest path
 //!
@@ -1366,39 +1367,36 @@ impl NgspiceEngine {
         Ok(())
     }
 
-    /// The times in femtoseconds at which the child has to pause between
-    /// `from_fs`, where it stands, and `until_fs`, where it is to stop next,
-    /// so that it has a point at each source's first corner (module docs,
-    /// limits). Consecutive pauses, `until_fs` included, are at least
-    /// [`min_interval_fs`] apart, since the child drops a closer one. A
-    /// function of the interval alone, so that a replay pauses as the run it
-    /// re-enacts did.
-    fn corner_stops(&self, from_fs: u64, until_fs: u64) -> Vec<f64> {
+    /// Arm the horizon for a proposal or replay. A compound stop schedules
+    /// its time point in ngspice-47, but only interrupts the child when
+    /// every condition holds. Transient time is nonnegative, so the source
+    /// corners add solved points without interrupting threshold detection.
+    fn time_stops(&self, from_fs: u64, until_fs: u64) -> String {
+        let mut batch = format!("delete all\nstop when time = {until_fs}f\n");
         let gap = self.min_interval_fs as f64;
         let mut at = from_fs as f64;
-        let mut stops = Vec::new();
         for &corner in &self.corners_fs {
             if corner <= at + readback_tolerance_fs(at) {
                 continue;
             }
-            let stop = corner.max(at + gap);
-            if stop + gap > until_fs as f64 {
+            let point = corner.max(at + gap);
+            // The solver takes intermediate steps even across a short final
+            // leg. At a 100 ps maximum step it skips a horizon 16 fs after a
+            // corner point despite a 15 fs minimum interval. Reserve room
+            // for two intervals before the mandatory stop.
+            if point + 2.0 * gap > until_fs as f64 {
                 break;
             }
-            stops.push(stop);
-            at = stop;
+            batch.push_str(&format!("stop when time = {point}f when time lt 0\n"));
+            at = point;
         }
-        stops
+        batch
     }
 
-    /// Resume the paused child from `from_fs` to a time stop at `tick_fs`,
-    /// through the corner stops between them, with no threshold stops.
-    fn resume_to(&mut self, from_fs: u64, tick_fs: u64) -> Result<(), Error> {
-        let mut stops = self.corner_stops(from_fs, tick_fs);
-        stops.push(tick_fs as f64);
-        for stop in stops {
-            self.exchange(&format!("delete all\nstop when time = {stop}f\nresume\n"))?;
-        }
+    fn resume_to(&mut self, from_fs: u64, until_fs: u64) -> Result<(), Error> {
+        let mut batch = self.time_stops(from_fs, until_fs);
+        batch.push_str("resume\n");
+        self.exchange(&batch)?;
         Ok(())
     }
 
@@ -2033,89 +2031,76 @@ impl NgspiceEngine {
     /// the horizon, or the first crossing's tick, which the child is
     /// replayed to when the proposal passed it.
     fn propose(&mut self, from_fs: u64, until_fs: u64) -> Result<AnalogStep, Error> {
-        let mut thresholds = String::new();
+        let mut batch = self.time_stops(from_fs, until_fs);
         for (_, comparator) in self
             .variable_comparators()
             .filter(|(_, comparator)| !comparator.is_moving())
         {
             let node = &self.columns[comparator.column];
             for arm in comparator.armed() {
-                thresholds.push_str(&format!(
+                batch.push_str(&format!(
                     "stop when v({node}) {} {:.17e}\n",
                     arm.relation.stop_word(),
                     arm.threshold
                 ));
             }
         }
+        batch.push_str("resume\n");
+        let since = *self.error_lines.lock().expect("error count");
+        self.exchange(&batch)?;
+        // A fixed threshold stops the child. A moving threshold can cross
+        // and return before the horizon, so inspect the whole interval.
         let moving = self.variable_comparators().any(|(_, c)| c.is_moving());
-        let mut corners = self.corner_stops(from_fs, until_fs).into_iter();
-        let mut leg_start_fs = from_fs as f64;
-        loop {
-            let corner = corners.next();
-            let stop = corner.unwrap_or(until_fs as f64);
-            let since = *self.error_lines.lock().expect("error count");
-            self.exchange(&format!(
-                "delete all\nstop when time = {stop}f\n{thresholds}resume\n"
-            ))?;
-
-            // Fixed thresholds stop the child. With a moving threshold, a
-            // crossing can come and go anywhere between this pair of stops.
-            let through_start =
-                |point: &Point| point.time_fs <= leg_start_fs + readback_tolerance_fs(leg_start_fs);
-            let points = if moving {
-                self.points_back_to(through_start)?
-            } else {
-                let end = self.point_count()?;
-                self.read_points(end.saturating_sub(2)..end)?
-            };
-            let Some(last) = points.last() else {
-                return Err(self.solver_stopped());
-            };
-            let stop_error = last.time_fs - stop;
-            if stop_error > readback_tolerance_fs(stop) {
-                return Err(Error::Protocol {
-                    message: format!(
-                        "asked to stop at {stop} fs, the child landed at {} fs",
-                        last.time_fs
-                    ),
-                });
-            }
-            for (i, point) in points.iter().enumerate() {
-                let standing = i + 1 == points.len();
-                if !standing && (!moving || through_start(point)) {
-                    continue;
-                }
-                let reached = self.reached(point)?;
-                if !reached.is_empty() {
-                    let Some(before) = points[..i].last() else {
-                        return Err(Error::Protocol {
-                            message: "the child has no point before its landing".to_owned(),
-                        });
-                    };
-                    return self.land_crossing(
-                        from_fs,
-                        until_fs,
-                        before.clone(),
-                        point.clone(),
-                        &reached,
-                        standing,
-                    );
-                }
-            }
-            if stop_error.abs() > readback_tolerance_fs(stop) {
-                let diagnosis = nonempty(self.output_since(since))
-                    .or_else(|| nonempty(self.output_tail(DIAGNOSIS_LINES)))
-                    .unwrap_or_else(|| "no output".to_owned());
-                return Err(classify(format!(
-                    "at {} fs before the requested stop at {stop} fs: {diagnosis}",
+        let through_start = |point: &Point| point.time_fs <= from_fs as f64 || point.is_at(from_fs);
+        let points = if moving {
+            self.points_back_to(through_start)?
+        } else {
+            let end = self.point_count()?;
+            self.read_points(end.saturating_sub(2)..end)?
+        };
+        let Some(last) = points.last() else {
+            return Err(self.solver_stopped());
+        };
+        if last.tick_fs() > until_fs {
+            return Err(Error::Protocol {
+                message: format!(
+                    "asked to stop at {until_fs} fs, the child landed at {} fs",
                     last.time_fs
-                )));
-            }
-            if corner.is_none() {
-                return self.commit(last.clone(), until_fs, &[]);
-            }
-            leg_start_fs = stop;
+                ),
+            });
         }
+        for (i, point) in points.iter().enumerate() {
+            let standing = i + 1 == points.len();
+            if !standing && (!moving || through_start(point)) {
+                continue;
+            }
+            let reached = self.reached(point)?;
+            if !reached.is_empty() {
+                let Some(before) = points[..i].last() else {
+                    return Err(Error::Protocol {
+                        message: "the child has no point before its landing".to_owned(),
+                    });
+                };
+                return self.land_crossing(
+                    from_fs,
+                    until_fs,
+                    before.clone(),
+                    point.clone(),
+                    &reached,
+                    standing,
+                );
+            }
+        }
+        if !last.is_at(until_fs) {
+            let diagnosis = nonempty(self.output_since(since))
+                .or_else(|| nonempty(self.output_tail(DIAGNOSIS_LINES)))
+                .unwrap_or_else(|| "no output".to_owned());
+            return Err(classify(format!(
+                "at {} fs before the horizon at {until_fs} fs: {diagnosis}",
+                last.time_fs
+            )));
+        }
+        self.commit(last.clone(), until_fs, &[])
     }
 
     /// Land at the earliest crossing between two adjacent solved points.
@@ -2635,29 +2620,24 @@ fn first_corner(card: &str, tstep_fs: f64, tstop_fs: f64) -> Option<f64> {
         return None;
     }
     // Past the name and the two nodes, which may be spelled like a function.
-    let start = 3 + fields
-        .get(3..)?
-        .iter()
-        .position(|field| field == "pwl" || field == "pulse")?;
-    let values: Vec<f64> = fields[start + 1..]
+    let mut waveform = fields.get(3..)?.iter();
+    let function = waveform.find(|field| matches!(field.as_str(), "pwl" | "pulse"))?;
+    let arguments = waveform.as_slice();
+    let values: Vec<f64> = arguments
         .iter()
         .map_while(|field| femtoseconds(field))
         .collect();
-    if fields[start] == "pwl" {
+    if function == "pwl" {
         // Time and value pairs, all shifted by `td`.
-        let delay = fields
+        let delay = arguments
             .windows(2)
             .find(|pair| pair[0] == "td")
             .and_then(|pair| femtoseconds(&pair[1]))
             .unwrap_or(0.0);
-        return values
-            .iter()
-            .step_by(2)
-            .take(values.len() / 2)
-            .map(|&at| at + delay)
-            .find(|&at| at > 0.0);
+        let (pairs, _) = values.as_chunks::<2>();
+        return pairs.iter().map(|[at, _]| at + delay).find(|&at| at > 0.0);
     }
-    // `v1 v2 td tr tf pw per`
+    // `v1 v2 td tr tf pw per np`
     let given = |index: usize, default: f64| {
         values
             .get(index)
@@ -2668,9 +2648,21 @@ fn first_corner(card: &str, tstep_fs: f64, tstop_fs: f64) -> Option<f64> {
     let delay = values.get(2).copied().unwrap_or(0.0);
     let (rise, fall) = (given(3, tstep_fs), given(4, tstep_fs));
     let (width, period) = (given(5, tstop_fs), given(6, tstop_fs));
+    // If the pulse began before zero, locate the period containing zero.
+    // A finite pulse train may already have ended. Its optional eighth
+    // argument is a cycle count, so undo the time scaling on that field.
+    let cycle_start = if delay < 0.0 {
+        let cycles = values.get(7).copied().unwrap_or(0.0) / FS_PER_SECOND;
+        if cycles > 0.0 && -delay >= cycles * period {
+            return None;
+        }
+        delay % period
+    } else {
+        delay
+    };
     [0.0, rise, rise + width, rise + width + fall, period]
         .into_iter()
-        .map(|offset| delay + offset)
+        .map(|offset| cycle_start + offset)
         .find(|&at| at > 0.0)
 }
 
@@ -3154,6 +3146,11 @@ mod tests {
             ("v1 a 0 pulse(0 1 0 1p)", vec![1_000.0]),
             ("v1 a 0 pulse(0 1)", vec![100_000.0]),
             ("v1 a 0 pulse(0 1 -30p 1p 1p 100p 400p)", vec![71_000.0]),
+            ("v1 a td pwl(0 0 1p 3) td=230p", vec![230_000.0]),
+            ("v1 a 0 pulse(0 3 -530p 1p 1p 99p 500p)", vec![70_000.0]),
+            ("v1 a 0 pulse(0 3 -1n 1p 1p 99p 500p)", vec![1_000.0]),
+            ("v1 a 0 pulse(0 3 -530p 1p 1p 99p 500p 1)", vec![]),
+            ("v1 a 0 pulse(0 3 730p 1p 1p 99p 500p)", vec![730_000.0]),
             ("v1 a 0 dc 1", vec![]),
             ("v1 a 0 sin(0 1 1g)", vec![]),
             ("b1 a 0 v=pwl(time, 0, 0, 1n, 1)", vec![]),

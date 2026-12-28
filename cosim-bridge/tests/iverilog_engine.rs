@@ -804,6 +804,42 @@ endmodule
 /// bit order: the manifest binds `y` as `0:3` and `a` as `3:0`, and the
 /// adapter's vectors are the binder's tables.
 #[test]
+fn vectors_of_the_widest_accepted_width_cross_the_boundary_unshifted() {
+    require_iverilog();
+    let width = MAX_BOUND_BITS as u32;
+    let msb = width - 1;
+    let text = format!(
+        "`timescale 1ns/1ps\nmodule wide(input [{msb}:0] a, output [{msb}:0] y);\n    \
+         assign y = a;\nendmodule\n"
+    );
+    let mut digital = compile(
+        &[source("wide", &text)],
+        "wide",
+        &[
+            port("a", PortDirection::Input, width),
+            port("y", PortDirection::Output, width),
+        ],
+        &slice("y", msb, 0),
+        &slice("a", msb, 0),
+        adapter(NS, TIMEOUT),
+    );
+    // No symmetry and no short period, so a cut or shifted command shows.
+    let mut sent = vec![Logic::Zero; MAX_BOUND_BITS];
+    sent[0] = Logic::One;
+    sent[1] = Logic::X;
+    sent[MAX_BOUND_BITS / 2] = Logic::Z;
+    sent[MAX_BOUND_BITS - 3] = Logic::One;
+    sent[MAX_BOUND_BITS - 1] = Logic::X;
+    digital.drive_inputs(NS, &sent);
+    assert_eq!(digital.run_until(NS, |_| {}), DigitalStatus::Running);
+    assert_eq!(digital.failure(), None);
+    let received = digital.outputs();
+    assert_eq!(received.len(), sent.len());
+    let first_difference = received.iter().zip(&sent).position(|(r, s)| r != s);
+    assert_eq!(first_difference, None);
+}
+
+#[test]
 fn four_states_and_the_binders_bit_order_cross_the_boundary() {
     require_iverilog();
     let toml = r#"

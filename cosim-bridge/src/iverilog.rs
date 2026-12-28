@@ -156,6 +156,11 @@ use std::time::{Duration, Instant};
 /// The most bits one side of the boundary may bind: what one command line
 /// carries.
 pub const MAX_BOUND_BITS: usize = 16_000;
+/// The bits of the testbench's command register, eight per character: the
+/// input vector of [`MAX_BOUND_BITS`] and 32 characters for `A `, the
+/// decimal tick, the separator and the newline. `$fgets` cuts a longer line
+/// without an error.
+const COMMAND_REG_BITS: usize = 8 * (MAX_BOUND_BITS + 32);
 /// The most simulator output an [`Error`] keeps.
 pub const DIAGNOSTIC_BYTES: usize = 16 * 1024;
 /// The testbench's root module, for `-s`.
@@ -622,7 +627,7 @@ impl Layout {
         ));
         text.push_str("    localparam FD_IN = 32'h80000000;\n");
         text.push_str("    localparam FD_PROTO = 32'h80000002;\n");
-        text.push_str("    reg [16383:0] line;\n");
+        text.push_str(&format!("    reg [{}:0] line;\n", COMMAND_REG_BITS - 1));
         text.push_str("    reg [63:0] tick, base, target, delay;\n");
         let width = self.input_width();
         if width > 0 {

@@ -97,6 +97,11 @@
 //!   landed on, where the solution is within the solver's error of it. A
 //!   stop that then fires at the start point advances nothing, and the
 //!   coordinator ends the run with `AnalogStoppedOutside`.
+//! - A time source of the netlist, such as a `PWL` stimulus, gets no time
+//!   point at its corners once the run has been paused and resumed: the
+//!   child steps across a corner, up to one maximum step, and solves and
+//!   interpolates the ramp as that step sees it. A horizon at a corner, as a
+//!   digital event gives it, places the point there.
 //!
 //! # The manifest path
 //!
@@ -130,10 +135,10 @@
 //! The supported subset of the manifest is what the adapter can make the
 //! child do: drivers without ramps (`t_rise = t_fall = 0`) and without load
 //! capacitance (`c_load = 0`: the capacitance belongs in the netlist), with
-//! any `x_policy`; and receivers on single nodes with fixed thresholds and
-//! no timer (`t_glitch = 0`, no `t_x_grace`, `delay = 0`). A ramp, a load
-//! capacitance, a reference node, a supply-relative threshold, whose rails
-//! the netlist would have to prove fixed, a timer or a `bidir` binding is
+//! any `x_policy`; and receivers on single nodes with fixed thresholds, with
+//! any timers. A ramp, a load capacitance, a reference node, a
+//! supply-relative threshold, whose rails
+//! the netlist would have to prove fixed, or a `bidir` binding is
 //! refused with [`Error::UnsupportedBinding`] naming the binding and the
 //! setting, before the child starts. The fault policy fails at the stamp
 //! that drives `x`, at the initialisation or at a later update, with
@@ -146,8 +151,34 @@
 //! path. The landing, the replay and the limits above are those of the
 //! `Drive` path, with every driver's voltage and resistance re-enacted at
 //! each landing of a replay.
+//!
+//! # Receiver timers
+//!
+//! A receiver with `t_glitch`, `t_x_grace` (zero included) or `delay` shows
+//! the level of the boundary's [`E2lReceiver`](crate::connect::e2l::E2lReceiver),
+//! which lags the region its voltage is in. Its comparator therefore follows
+//! the region and locates every change of it, exits into the band included:
+//! the low region is left strictly above `v_il` and, for a receiver with a
+//! band, the high region strictly below `v_ih`. The first tick of a strict
+//! change is the first one strictly after the interpolated root. A change is
+//! committed before the proposal's observed point only when the replayed
+//! solution at that tick shows it, so that a region is never left again on
+//! the interpolation's error alone. Each change is a [`Crossing`] of that
+//! comparator, whether or not the shown level moves with it.
+//!
+//! The receiver is sampled once at each committed landing, with its region
+//! there, and never on a replayed point. The engine reports the earliest
+//! armed deadline or delayed change as [`AnalogEngine::next_wakeup_fs`] and
+//! stops there even under a later horizon, so the change takes effect at its
+//! own tick; a region change located on that tick is sampled first and can
+//! cancel the timer (contract 4.6). The child cannot stop within
+//! [`min_interval_fs`] of where it stands, so a deadline that close to the
+//! committed tick fails with [`Error::IntervalTooShort`] and is never
+//! applied late. A maximum step of 5 ps or less rules that out. A pulse or
+//! excursion that starts and ends between two of the child's time points is
+//! not seen.
 
-use crate::boundary::{Boundary, Stamps, Supply};
+use crate::boundary::{Boundary, Signal, Stamps, Supply};
 use crate::connect::e2l::Threshold;
 use crate::connect::l2e::XPolicy;
 use crate::connect::Logic;
@@ -637,32 +668,111 @@ struct ComparatorState {
     /// Whether a rise is complete only strictly above `high`: a receiver
     /// with equal thresholds, which reads low at equality.
     strict_rise: bool,
+    /// The level a receiver with timers shows, `None` for a comparator
+    /// without any. With timers, `level` is the region of the voltage, `x`
+    /// inside the band, and the shown level follows it through the boundary's
+    /// receiver (module docs, receiver timers).
+    shown: Option<Logic>,
 }
 
-impl ComparatorState {
-    /// The thresholds the comparator is armed for, each with the level
-    /// reaching it gives: `1` waits to fall to `low`, `0` to rise to
-    /// `high`, and an unknown level, between the two, waits for either.
-    fn armed(&self) -> impl Iterator<Item = (f64, Logic)> {
-        let fall = (self.level != Logic::Zero).then_some((self.low, Logic::Zero));
-        let rise = (self.level != Logic::One).then_some((self.high, Logic::One));
-        rise.into_iter().chain(fall)
-    }
+/// How a voltage has to compare with a threshold to reach it.
+#[derive(Clone, Copy, PartialEq)]
+enum Relation {
+    Above,
+    AtOrAbove,
+    Below,
+    AtOrBelow,
+}
 
-    /// Whether `volts` has risen to `high`.
-    fn risen(&self, volts: f64) -> bool {
-        match self.strict_rise {
-            true => volts > self.high,
-            false => volts >= self.high,
+impl Relation {
+    fn holds(self, volts: f64, threshold: f64) -> bool {
+        match self {
+            Self::Above => volts > threshold,
+            Self::AtOrAbove => volts >= threshold,
+            Self::Below => volts < threshold,
+            Self::AtOrBelow => volts <= threshold,
         }
     }
 
-    /// The armed threshold `volts` has reached and the level it gives.
-    fn reached(&self, volts: f64) -> Option<(f64, Logic)> {
-        self.armed().find(|&(_, level)| match level {
-            Logic::One => self.risen(volts),
-            _ => volts <= self.low,
-        })
+    /// Whether equality with the threshold does not reach it.
+    fn is_strict(self) -> bool {
+        matches!(self, Self::Above | Self::Below)
+    }
+
+    /// The relation's spelling in the child's `stop when`.
+    fn stop_word(self) -> &'static str {
+        match self {
+            Self::Above => "gt",
+            Self::AtOrAbove => "ge",
+            Self::Below => "lt",
+            Self::AtOrBelow => "le",
+        }
+    }
+}
+
+/// A threshold a comparator is armed for, and the level reaching it gives.
+#[derive(Clone, Copy)]
+struct Arm {
+    threshold: f64,
+    relation: Relation,
+    level: Logic,
+}
+
+impl ComparatorState {
+    /// The thresholds the comparator is armed for. Without timers, `1` waits
+    /// to fall to `low`, `0` to rise to `high`, and an unknown level, between
+    /// the two, waits for either. With timers each region waits to be left,
+    /// the band included.
+    fn armed(&self) -> impl Iterator<Item = Arm> {
+        let arm = |threshold, relation, level| {
+            Some(Arm {
+                threshold,
+                relation,
+                level,
+            })
+        };
+        let rising = match self.strict_rise {
+            true => Relation::Above,
+            false => Relation::AtOrAbove,
+        };
+        let rise = arm(self.high, rising, Logic::One);
+        let fall = arm(self.low, Relation::AtOrBelow, Logic::Zero);
+        let armed = match (self.shown.is_some(), self.level) {
+            // A receiver without a band has no region but the other one.
+            (true, Logic::Zero) if !self.strict_rise => {
+                [arm(self.low, Relation::Above, Logic::X), None]
+            }
+            (true, Logic::One) if !self.strict_rise => {
+                [arm(self.high, Relation::Below, Logic::X), None]
+            }
+            (_, Logic::Zero) => [rise, None],
+            (_, Logic::One) => [None, fall],
+            _ => [rise, fall],
+        };
+        armed.into_iter().flatten()
+    }
+
+    /// The armed threshold `volts` has reached.
+    fn reached(&self, volts: f64) -> Option<Arm> {
+        self.armed()
+            .find(|arm| arm.relation.holds(volts, arm.threshold))
+    }
+
+    /// The level the digital side is shown.
+    fn output(&self) -> Logic {
+        self.shown.unwrap_or(self.level)
+    }
+
+    /// A voltage inside the region `level`, as a receiver with fixed
+    /// thresholds reads it: what the receiver is sampled with, so that it
+    /// agrees with the located region where the solved voltage is within the
+    /// solver's error of a threshold.
+    fn voltage_of_region(&self) -> f64 {
+        match self.level {
+            Logic::Zero => self.low,
+            Logic::One if !self.strict_rise => self.high,
+            _ => self.low.next_up(),
+        }
     }
 
     /// The level at the operating point: the low region at or below `low`
@@ -675,16 +785,6 @@ impl ComparatorState {
             false if volts >= self.high => Logic::One,
             false if volts <= self.low => Logic::Zero,
             false => Logic::X,
-        }
-    }
-
-    /// The relation of the child's stop for an armed `level`: a rise is
-    /// `gt` where equality reads low, `ge` where it reads high.
-    fn relation(&self, level: Logic) -> &'static str {
-        match (level, self.strict_rise) {
-            (Logic::One, true) => "gt",
-            (Logic::One, false) => "ge",
-            _ => "le",
         }
     }
 }
@@ -807,6 +907,7 @@ impl NgspiceEngine {
                     high: comparator.high,
                     level: Logic::X,
                     strict_rise: false,
+                    shown: None,
                 }
             })
             .collect();
@@ -914,6 +1015,7 @@ impl NgspiceEngine {
                 high: thresholds.v_ih,
                 level: Logic::X,
                 strict_rise: thresholds.is_comparator(),
+                shown: has_timers(manifest, signal).then_some(Logic::X),
             });
         }
         let faults: Vec<Option<usize>> = outputs
@@ -1319,14 +1421,18 @@ impl NgspiceEngine {
             end = start;
         }
         let mut changed = Vec::new();
-        for (index, mut state) in self.variable_comparators() {
+        // A receiver with timers is judged by its voltage at the landing.
+        for (index, mut state) in self
+            .variable_comparators()
+            .filter(|(_, comparator)| comparator.shown.is_none())
+        {
             let mut crossed = false;
             for point in &points {
                 if point.time_fs <= from_fs as f64 || point.is_at(from_fs) {
                     continue;
                 }
-                if let Some((_, level)) = state.reached(point.volts[state.column]) {
-                    state.level = level;
+                if let Some(arm) = state.reached(point.volts[state.column]) {
+                    state.level = arm.level;
                     crossed = true;
                 }
             }
@@ -1534,11 +1640,10 @@ impl NgspiceEngine {
 
     /// Every comparator that has reached an armed threshold at `point`,
     /// with that threshold and the level it gives.
-    fn reached(&self, point: &Point) -> Vec<(usize, f64, Logic)> {
+    fn reached(&self, point: &Point) -> Vec<(usize, Arm)> {
         self.variable_comparators()
             .filter_map(|(index, comparator)| {
-                let (threshold, level) = comparator.reached(point.volts[comparator.column])?;
-                Some((index, threshold, level))
+                Some((index, comparator.reached(point.volts[comparator.column])?))
             })
             .collect()
     }
@@ -1557,13 +1662,13 @@ impl NgspiceEngine {
     /// comparators that cross by it, in index order.
     fn landing(
         &self,
-        reached: &[(usize, f64, Logic)],
+        reached: &[(usize, Arm)],
         before: &Point,
         now: &Point,
         from_fs: u64,
     ) -> Result<(u64, Vec<(usize, Logic)>), Error> {
         let mut ticks = Vec::with_capacity(reached.len());
-        for &(index, threshold, level) in reached {
+        for &(index, arm) in reached {
             let comparator = &self.comparators[index];
             let column = comparator.column;
             let (t0, v0) = (before.time_fs, before.volts[column]);
@@ -1576,7 +1681,7 @@ impl NgspiceEngine {
                     ),
                 });
             }
-            let fraction = ((threshold - v0) / (v1 - v0)).clamp(0.0, 1.0);
+            let fraction = ((arm.threshold - v0) / (v1 - v0)).clamp(0.0, 1.0);
             let time_fs = t0 + fraction * (t1 - t0);
             // The first tick at or after the crossing, never the start
             // itself: a comparator at its threshold at the start is not a
@@ -1587,9 +1692,9 @@ impl NgspiceEngine {
                     at_fs: ceiling_tick(time_fs),
                 });
             }
-            // A strict rise is still low at equality. Its first candidate
+            // A strict relation does not hold at equality. Its first candidate
             // tick is the first one strictly after the interpolated root.
-            let tick_fs = if comparator.strict_rise && level == Logic::One {
+            let tick_fs = if arm.relation.is_strict() {
                 time_fs.floor() as u64 + 1
             } else {
                 ceiling_tick(time_fs)
@@ -1601,16 +1706,35 @@ impl NgspiceEngine {
             .iter()
             .zip(ticks)
             .filter(|(_, tick)| *tick == tick_fs)
-            .map(|(&(index, _, level), _)| (index, level))
+            .map(|(&(index, arm), _)| (index, arm.level))
             .collect();
         Ok((tick_fs, set))
     }
 
     /// Take the levels of the crossing comparators over, and the point as
-    /// the committed one.
-    fn commit(&mut self, point: Point, tick_fs: u64, crossings: &[(usize, Logic)]) -> AnalogStep {
+    /// the committed one, and sample every receiver with timers there.
+    fn commit(
+        &mut self,
+        point: Point,
+        tick_fs: u64,
+        crossings: &[(usize, Logic)],
+    ) -> Result<AnalogStep, Error> {
         for &(index, level) in crossings {
-            self.comparators[index].level = level;
+            let comparator = &mut self.comparators[index];
+            // The solution can be further on than the threshold located.
+            let solved = comparator.region(point.volts[comparator.column]);
+            comparator.level = match comparator.shown.is_some() && solved != comparator.level {
+                true => solved,
+                false => level,
+            };
+        }
+        if let Coupling::Bits(drive) = &mut self.drive {
+            for (input, comparator) in self.comparators.iter_mut().enumerate() {
+                if comparator.shown.is_some() {
+                    comparator.shown =
+                        Some(drive.sample(input, tick_fs, comparator.voltage_of_region())?);
+                }
+            }
         }
         if self.history.last().map(|landing| landing.tick_fs) != Some(tick_fs) {
             self.history.push(Landing {
@@ -1624,7 +1748,7 @@ impl NgspiceEngine {
             tick_fs,
             volts: point.volts,
         });
-        AnalogStep {
+        Ok(AnalogStep {
             reached_fs: self.now_fs,
             crossings: crossings
                 .iter()
@@ -1635,7 +1759,7 @@ impl NgspiceEngine {
                 .collect(),
             jumps: Vec::new(),
             right_limit_pending: false,
-        }
+        })
     }
 
     /// Advance the proposal to `until_fs` and take the landing it gives:
@@ -1645,10 +1769,11 @@ impl NgspiceEngine {
         let mut batch = format!("delete all\nstop when time = {until_fs}f\n");
         for (_, comparator) in self.variable_comparators() {
             let node = &self.columns[comparator.column];
-            for (threshold, level) in comparator.armed() {
+            for arm in comparator.armed() {
                 batch.push_str(&format!(
-                    "stop when v({node}) {} {threshold:.17e}\n",
-                    comparator.relation(level)
+                    "stop when v({node}) {} {:.17e}\n",
+                    arm.relation.stop_word(),
+                    arm.threshold
                 ));
             }
         }
@@ -1674,7 +1799,7 @@ impl NgspiceEngine {
         let reached = self.reached(&now);
         if reached.is_empty() {
             return match now.is_at(until_fs) {
-                true => Ok(self.commit(now, until_fs, &[])),
+                true => self.commit(now, until_fs, &[]),
                 false => {
                     let diagnosis = nonempty(self.output_since(since))
                         .or_else(|| nonempty(self.output_tail(DIAGNOSIS_LINES)))
@@ -1702,16 +1827,25 @@ impl NgspiceEngine {
         loop {
             let (tick_fs, mut set) = self.landing(&reached, &before, &now, lower_tick)?;
             if now.is_at(tick_fs) {
-                return Ok(self.commit(now, tick_fs, &set));
+                return self.commit(now, tick_fs, &set);
             }
             let exact = self.replay_to(tick_fs)?;
-            // Before the proposal's observed point, a strict rise needs
-            // evidence from the replay. Interpolation alone can predict
-            // a tick whose solved voltage is still at or below equality.
+            // Before the proposal's observed point, a strict rise, and any
+            // change of a receiver with timers, needs evidence from the
+            // replay: interpolation alone can predict a tick whose solved
+            // voltage has not got there.
+            let solved = self.reached(&exact);
             if tick_fs < now.tick_fs() {
                 set.retain(|&(index, level)| {
-                    !(level == Logic::One && self.comparators[index].strict_rise)
+                    let comparator = &self.comparators[index];
+                    comparator.shown.is_none() && !(level == Logic::One && comparator.strict_rise)
                 });
+            }
+            for (index, arm) in solved {
+                let timed = self.comparators[index].shown.is_some();
+                if timed && set.iter().all(|&(member, _)| member != index) {
+                    set.push((index, arm.level));
+                }
             }
             // The replay can show additional crossings and can include a
             // return across a threshold before the landing.
@@ -1723,7 +1857,7 @@ impl NgspiceEngine {
             }
             if !set.is_empty() || tick_fs == until_fs {
                 set.sort_by_key(|&(index, _)| index);
-                return Ok(self.commit(exact, tick_fs, &set));
+                return self.commit(exact, tick_fs, &set);
             }
             // No crossing by this tick. Refine the bracket against the
             // original proposal point, without publishing a quiet stop.
@@ -1847,7 +1981,7 @@ fn check_options(options: &Options) -> Result<(), Error> {
 
 /// What the binding asks for that the manifest path does not implement, by
 /// the setting's name as the manifest spells it: a driver's ramp or load
-/// capacitance, a receiver's supply-relative threshold, timer or reference
+/// capacitance, a receiver's supply-relative threshold or reference
 /// node, or a `bidir` binding, whose pin is a driver and a receiver both.
 fn unsupported(binding: &Binding, profile: &Profile) -> Option<&'static str> {
     match profile {
@@ -1874,15 +2008,26 @@ fn unsupported_receiver(profile: &E2lProfile) -> Option<&'static str> {
             matches!(profile.v_ih, Threshold::SupplyRelative(_)),
             "a supply-relative `v_ih`",
         ),
-        (profile.t_glitch_fs > 0, "a glitch filter (`t_glitch`)"),
-        (
-            profile.t_x_grace_fs.is_some(),
-            "an X grace window (`t_x_grace`)",
-        ),
-        (profile.delay_fs > 0, "a delay (`delay`)"),
     ]
     .into_iter()
     .find_map(|(asked, setting)| asked.then_some(setting))
+}
+
+/// Whether the receiver of `signal` sets a glitch filter, a grace window,
+/// even of zero, or a delay.
+fn has_timers(manifest: &Manifest, signal: &Signal) -> bool {
+    manifest
+        .bindings
+        .iter()
+        .filter(|binding| claims(binding, &signal.port, signal.bit))
+        .any(|binding| {
+            matches!(
+                manifest.profiles.get(&binding.profile),
+                Some(Profile::E2l(profile)) if profile.t_glitch_fs > 0
+                    || profile.t_x_grace_fs.is_some()
+                    || profile.delay_fs > 0
+            )
+        })
 }
 
 /// Whether the binding claims the digital bit `bit` of `port`: the port
@@ -2253,7 +2398,12 @@ impl NgspiceEngine {
         match self.drive.levels(&point.volts)? {
             Some(levels) => {
                 for (comparator, level) in self.comparators.iter_mut().zip(levels) {
-                    comparator.level = level;
+                    if comparator.shown.is_some() {
+                        comparator.shown = Some(level);
+                        comparator.level = comparator.region(point.volts[comparator.column]);
+                    } else {
+                        comparator.level = level;
+                    }
                 }
             }
             None => {
@@ -2295,6 +2445,10 @@ impl NgspiceEngine {
         if until_fs > MAX_TICK_FS {
             return Err(Error::TimingPrecision { at_fs: until_fs });
         }
+        // A receiver's timer ends the interval, however late the horizon.
+        let until_fs = self
+            .next_wakeup_fs()
+            .map_or(until_fs, |wakeup_fs| until_fs.min(wakeup_fs));
         if until_fs.saturating_sub(from_fs) < self.min_interval_fs {
             return Err(Error::IntervalTooShort {
                 from_fs,
@@ -2437,6 +2591,15 @@ impl CodeDrive {
 }
 
 impl BitsDrive {
+    /// Sample the receiver of input `input` at `at_fs` with `v_in` and
+    /// return the level it shows.
+    fn sample(&mut self, input: usize, at_fs: u64, v_in: f64) -> Result<Logic, Error> {
+        let supply = self.supplies[self.boundary.inputs()[input].supply_domain];
+        self.boundary
+            .sample_input(input, at_fs, v_in, supply)
+            .map_err(Self::refused)
+    }
+
     /// Report remaining boundary errors, such as a caller passing an
     /// output vector of the wrong width. `check_faults` reports a driver's
     /// `x` under the fault policy with its binding before this point.
@@ -2513,8 +2676,17 @@ impl AnalogEngine for NgspiceEngine {
     fn comparator_levels(&self) -> Vec<Logic> {
         self.comparators
             .iter()
-            .map(|comparator| comparator.level)
+            .map(ComparatorState::output)
             .collect()
+    }
+
+    fn next_wakeup_fs(&self) -> Option<u64> {
+        match &self.drive {
+            Coupling::Code(_) => None,
+            // Only receivers with timers are ever sampled past tick zero,
+            // and no other arms one.
+            Coupling::Bits(drive) => drive.boundary.next_wakeup_fs(),
+        }
     }
 
     fn restore(&mut self, _: ()) {

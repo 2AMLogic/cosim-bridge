@@ -120,7 +120,9 @@ The README plan has five items. Against them:
   profile's fixed thresholds, reading low at equality where they are one.
   What the child cannot take is refused before it starts, naming the
   binding: ramps, load capacitance, reference nodes, supply-relative
-  thresholds, receiver timers and `bidir`. The adapter takes a
+  thresholds and `bidir`. Receiver timers (`t_glitch`, `t_x_grace`,
+  `delay`) run through the boundary's receivers, with their deadlines given
+  to the coordinator as wakeups (#115). The adapter takes a
   self-contained deck when it generates drivers and reserves their
   top-level names. CI requires the same file's manifest cases: two switched RC
   nodes through the coordinator with a descending and an ascending bit

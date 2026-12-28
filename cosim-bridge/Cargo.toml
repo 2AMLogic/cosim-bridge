@@ -1,6 +1,6 @@
 [package]
 name = "cosim-bridge"
-description = "Clean-room MIT Rust mixed-signal event/analog boundary scheduler and connect-module engine. Placeholder release: no functionality yet."
+description = "Clean-room MIT Rust mixed-signal event/analog boundary scheduler and connect-module engine that runs a Verilog design in Icarus Verilog against a SPICE netlist in ngspice."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

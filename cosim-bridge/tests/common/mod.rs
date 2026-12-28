@@ -379,11 +379,17 @@ impl Fixture {
     /// [`HALF_LIFE_FS`] from 0 V, four trials of a 4-bit DAC on a clock of
     /// four half-lives, stopped one clock after the last.
     pub fn sar() -> Self {
+        Self::sar_at(SAR_INPUT_V)
+    }
+
+    /// The SAR converter at input `vin`, the comparator's threshold: the
+    /// same clock and plant as [`Self::sar`].
+    pub fn sar_at(vin: f64) -> Self {
         let period_fs = 4 * HALF_LIFE_FS;
         Self {
             control: Control::Sar { trial_bit: 8 },
             clock_fs: period_fs,
-            plant: RcPlant::new(HALF_LIFE_FS as f64 / LN_2, 0.0, SAR_INPUT_V, SAR_INPUT_V),
+            plant: RcPlant::new(HALF_LIFE_FS as f64 / LN_2, 0.0, vin, vin),
             stop_fs: 5 * period_fs,
         }
     }

@@ -10,8 +10,22 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-28
+
+- **PR #89**: test(relaxation-oscillator): require the pinned ngspice-47 comparison in CI
+- **Issue #88** (closed): Run the relaxation-oscillator check against its pinned ngspice in CI
+
+### 2026-12-27
+
+- **PR #86**: test(iverilog): compare a coupled run's digital events with Icarus Verilog
+- **PR #83**: test(switched-rc): check the three fixtures against ngspice in CI
+- **Issue #85** (closed): Compare a coupled run with Icarus Verilog as the digital side
+- **Issue #82** (closed): Check the switched-RC co-simulation against ngspice in CI
+
 ### 2026-12-26
 
+- **PR #81**: refactor(boundary): route sampling and stamping by the signal tables
+- **Issue #80** (closed): Use Boundary signal tables for node and supply routing
 - **PR #78**: refactor(boundary): read port direction and width from the binder's own port list
 - **PR #76**: refactor(site): define each workbench preset manifest once
 - **PR #75**: refactor(wasm): enqueue the rail-ringing X stimulus once

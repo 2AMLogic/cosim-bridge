@@ -281,7 +281,7 @@ if [ "$LAND_SHAPE" = "tooling" ] && [ "<tool-root>" = .loom ]; then
   # exits 1 ("Refusing to run: invoked from a linked git worktree") rather
   # than write either checkout. --allow-worktree is NOT the remedy: it writes
   # the primary checkout. --output <dir> stages the resync in a disposable
-  # detached worktree based on $LAND's HEAD instead and leaves the primary
+  # detached worktree based on the selected branch and leaves the primary
   # untouched; <dir> must not exist (a --dry-run creates and removes it, so
   # a preview leaves nothing behind), and step 5 fast-forwards the commit
   # made there onto the tooling branch.
@@ -292,10 +292,12 @@ if [ "$LAND_SHAPE" = "tooling" ] && [ "<tool-root>" = .loom ]; then
   # run's pending staging worktree. mktemp -d reserves a unique directory
   # and leaves <dir> itself absent for --output; step 5 removes the parent
   # together with the worktree.
+  LAND_BASE="$(git -C "$LAND" rev-parse --verify "refs/heads/$BRANCH^{commit}")" || exit 1
   STAGING_ROOT="$(mktemp -d /tmp/update-tools-loom-XXXXXXXX)" \
     || { echo "ERROR: could not reserve a Loom staging directory under /tmp — stopping before any update." >&2; exit 1; }
   APPLY="$STAGING_ROOT/worktree"
-  RESYNC+=("--output" "$APPLY")
+  # Every preview and the confirmed apply must use the same starting commit.
+  RESYNC+=("--output" "$APPLY" "--base" "$LAND_BASE")
 fi
 ```
 

@@ -38,8 +38,9 @@
 //!
 //! # Without the tools
 //!
-//! The adapter tests require `iverilog`, `vvp` and a C compiler.
-//! `COSIM_BRIDGE_REQUIRE_IVERILOG` is included in the missing-tool diagnostic.
+//! The adapter tests require `iverilog`, `vvp` and a C compiler. An ordinary
+//! run without Icarus Verilog skips them; under
+//! `COSIM_BRIDGE_REQUIRE_IVERILOG` they fail instead.
 
 #[path = "common/oracle.rs"]
 #[allow(
@@ -99,20 +100,21 @@ const C_LOAD: f64 = 1.0e-11;
 const POLL_FS: u64 = 10 * PS;
 const RC_STOP_FS: u64 = 50 * NS;
 
-fn require_iverilog() {
+/// Whether Icarus Verilog can run here: an ordinary run without it skips,
+/// and under `COSIM_BRIDGE_REQUIRE_IVERILOG` it fails.
+fn iverilog_on_path() -> bool {
     let probed =
         |program: &str| probe(program, &["-V"], TIMEOUT).unwrap_or_else(|error| panic!("{error}"));
     let (compiler, runtime) = (probed("iverilog"), probed("vvp"));
-    if compiler.is_none() || runtime.is_none() {
-        panic!(
-            "iverilog and vvp are not both installed{}",
-            if std::env::var_os(REQUIRE_IVERILOG).is_some_and(|value| !value.is_empty()) {
-                format!(" ({REQUIRE_IVERILOG} is set)")
-            } else {
-                String::new()
-            }
-        );
+    if compiler.is_some() && runtime.is_some() {
+        return true;
     }
+    let message = "iverilog and vvp are not both installed";
+    if std::env::var_os(REQUIRE_IVERILOG).is_some_and(|value| !value.is_empty()) {
+        panic!("{message}: {REQUIRE_IVERILOG} is set");
+    }
+    eprintln!("skipped: {message}");
+    false
 }
 
 fn port(name: &str, direction: PortDirection, width: u32) -> Port {
@@ -484,7 +486,9 @@ endmodule
 /// the plant at theirs.
 #[test]
 fn the_switched_rc_through_a_verilog_design_shows_the_receiver_events_at_their_ticks() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     let source = source("switched_rc", SWITCHED_RC);
     let engine = || {
         compile(
@@ -592,7 +596,9 @@ fn oscillate(precision_fs: u64, stop_fs: u64) -> Oscillation {
 /// and grid error, at two precisions, for at least two steady periods.
 #[test]
 fn the_delayed_inverter_loop_through_verilog_oscillates_at_the_closed_form_period() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     let (period_ns, kappa) = oscillator::closed_form();
     let period_fs = period_ns * NS as f64;
     for precision_fs in [NS, 100 * PS] {
@@ -636,7 +642,9 @@ endmodule
 /// coordinator last settled.
 #[test]
 fn a_batch_at_a_sampling_edge_is_seen_by_that_edge_and_stamped_at_the_same_tick() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     let engine = compile(
         &[source("reg2", REGISTER)],
         "reg2",
@@ -712,7 +720,9 @@ endmodule
 /// side is not stamped there.
 #[test]
 fn a_pulse_between_two_poll_points_fails_before_any_exchange_is_published() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     let mut digital = compile(
         &[source("pulser", PULSE)],
         "pulser",
@@ -755,7 +765,9 @@ fn a_pulse_between_two_poll_points_fails_before_any_exchange_is_published() {
 /// Both startup batches schedule updates for the same physical tick.
 #[test]
 fn a_change_the_power_on_batch_schedules_is_shown_at_its_tick_after_tick_zero_settles_twice() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     let text = "\
 `timescale 1ns/1ps
 module follower(input a, output reg y);
@@ -801,7 +813,9 @@ endmodule
 /// adapter's vectors are the binder's tables.
 #[test]
 fn vectors_of_the_widest_accepted_width_cross_the_boundary_unshifted() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     let width = MAX_BOUND_BITS as u32;
     let msb = width - 1;
     let text = format!(
@@ -837,7 +851,9 @@ fn vectors_of_the_widest_accepted_width_cross_the_boundary_unshifted() {
 
 #[test]
 fn four_states_and_the_binders_bit_order_cross_the_boundary() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     let toml = r#"
 timescale = "1ns"
 stop_time = 40
@@ -971,7 +987,9 @@ supply_domain = "core"
 /// bundles, the three files of each.
 #[test]
 fn two_runs_of_the_verilog_oscillator_give_byte_identical_bundles() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     let stop_fs = 2_500 * NS;
     let run = |dir: &Path| {
         let mut digital = RecordingDigital::new(inverter(NS), &["drv"], &["rx"]).unwrap();
@@ -1033,7 +1051,9 @@ fn run_with(
 /// exchange from stale outputs.
 #[test]
 fn failures_are_typed_and_each_one_reaps_the_simulator() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
 
     // A compile failure keeps the testbench for inspection.
     let broken = source(
@@ -1226,7 +1246,9 @@ fn failures_are_typed_and_each_one_reaps_the_simulator() {
 /// Bindings the adapter cannot run are refused before anything is compiled.
 #[test]
 fn unsupported_bindings_are_refused_before_anything_is_compiled() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     let source = source("shapes", SHAPES);
     let outs = |signals: Vec<Signal>| signals;
     type Case = (Vec<Port>, Vec<Signal>, Vec<Signal>, &'static str);
@@ -1342,7 +1364,9 @@ fn unsupported_bindings_are_refused_before_anything_is_compiled() {
 
 #[test]
 fn power_on_and_internal_sampling_edges_see_the_current_batch() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     let mut digital = compile(
         &[source(
             "internal",
@@ -1382,7 +1406,9 @@ endmodule
 
 #[test]
 fn a_one_femtosecond_pulse_after_a_repeated_startup_settle_is_off_grid() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     let mut digital = compile(
         &[source(
             "pulse_fs",
@@ -1421,7 +1447,9 @@ endmodule
 
 #[test]
 fn ascending_vectors_and_explicit_one_bit_selects_follow_hdl_indices() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     let mut digital = compile(
         &[source(
             "ranges",
@@ -1463,7 +1491,9 @@ endmodule
 
 #[test]
 fn compile_timeouts_are_typed_and_artifacts_are_isolated() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     let parent = unique_dir("iverilog-engine", "shared-parent");
     let build = |text, timeout| {
         IcarusDigital::compile(
@@ -1498,7 +1528,9 @@ fn compile_timeouts_are_typed_and_artifacts_are_isolated() {
 
 #[test]
 fn a_rejected_input_batch_reaps_a_live_simulation() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     let mut digital = one_bit_engine(
         "echo",
         "module echo(input a, output y); assign y = a; endmodule",
@@ -1522,7 +1554,9 @@ fn a_rejected_input_batch_reaps_a_live_simulation() {
 
 #[test]
 fn the_final_representable_tick_settles_without_advancing_time() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     let mut digital = compile(
         &[source(
             "last",
@@ -1559,7 +1593,9 @@ fn executable(name: &str, script: &str) -> PathBuf {
 
 #[test]
 fn each_ready_or_finished_exchange_requires_its_own_final_outputs() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     for response in [
         "printf 'R 0\\n' >&2",
         "printf 'test.v:1: $finish called at 0 (1fs)\\n'",
@@ -1606,7 +1642,9 @@ read -r command
 
 #[test]
 fn a_noisy_finish_is_classified_after_stdout_is_drained() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     let text = "
 `timescale 1ns/1ps
 module noisy(input a, output reg y);
@@ -1633,7 +1671,9 @@ endmodule
 #[cfg(target_os = "linux")]
 #[test]
 fn pipe_backpressure_is_inside_the_settle_deadline() {
-    require_iverilog();
+    if !iverilog_on_path() {
+        return;
+    }
     let simulator = executable(
         "full-pipe",
         r"#!/usr/bin/env python3
@@ -1683,4 +1723,179 @@ time.sleep(30)
     ));
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(!pid_exists(pid));
+}
+
+/// Landings off the precision grid exchange nothing, yet a change passed over
+/// on the way to one must fail before the landing is committed.
+#[test]
+fn a_change_before_an_off_precision_landing_fails_before_it_is_committed() {
+    if !iverilog_on_path() {
+        return;
+    }
+    let text = "
+`timescale 1fs/1fs
+module early(input a, output reg y);
+    initial begin y = 0; #500000 y = 1; #100000 y = 0; end
+endmodule
+";
+    // A stop between the polls, after the pulse and inside it.
+    for stop_fs in [650 * PS + 1, 550 * PS + 1] {
+        let mut digital = one_bit_engine("early", text);
+        let mut analog = Levels::new(vec![], vec![Logic::Zero]);
+        let error = Coordinator::new(precision(100 * PS))
+            .run_to(&mut digital, &mut analog, stop_fs)
+            .unwrap_err();
+        assert_eq!(failure_kind(&error), Some(DigitalFailureKind::Protocol));
+        assert!(matches!(
+            digital.take_failure(),
+            Some(Error::OffGrid { tick_fs, .. }) if tick_fs == 500 * PS
+        ));
+        assert_eq!(analog.applied, [(0, vec![Logic::Zero])]);
+    }
+    // An analog landing on the way to the poll.
+    let mut digital = one_bit_engine("early", text);
+    let mut analog = Levels::new(vec![(550 * PS + 1, vec![Logic::Zero])], vec![Logic::Zero]);
+    Coordinator::new(precision(100 * PS))
+        .run_to(&mut digital, &mut analog, NS)
+        .unwrap_err();
+    assert!(matches!(
+        digital.take_failure(),
+        Some(Error::OffGrid { tick_fs, .. }) if tick_fs == 500 * PS
+    ));
+}
+
+/// A source without a `timescale keeps the compiler's default time unit, as
+/// it does in an ordinary compilation, not the testbench's femtosecond.
+#[test]
+fn a_source_without_a_timescale_does_not_inherit_the_testbenchs() {
+    if !iverilog_on_path() {
+        return;
+    }
+    const SECOND: u64 = 1_000_000_000_000_000;
+    let dut = source(
+        "untimed",
+        "module untimed(output reg y); initial begin y = 0; #1 y = 1; end endmodule",
+    );
+    let bench = source(
+        "untimed_bench",
+        "module bench; wire y; untimed dut(y);
+         initial begin @(posedge y) $display(\"rose %0d\", $time); end endmodule",
+    );
+    let image = bench.with_extension("vvp");
+    let built = Command::new("iverilog")
+        .arg("-o")
+        .arg(&image)
+        .args([&dut, &bench])
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let ran = Command::new("vvp").arg(&image).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "rose 1");
+
+    let mut digital = compile(
+        &[dut],
+        "untimed",
+        &[port("y", PortDirection::Output, 1)],
+        &scalar("y"),
+        &[],
+        adapter(SECOND, TIMEOUT),
+    );
+    digital.run_until(0, |_| {});
+    digital.run_until(SECOND, |_| {});
+    assert_eq!(digital.take_failure(), None);
+    assert_eq!(digital.outputs(), [Logic::One]);
+}
+
+#[test]
+fn a_finish_followed_by_more_output_than_is_retained_is_still_a_finish() {
+    if !iverilog_on_path() {
+        return;
+    }
+    let mut digital = one_bit_engine(
+        "final_noise",
+        "
+`timescale 1ns/1ps
+module final_noise(input a, output reg y);
+    integer i;
+    initial begin y = 0; #1 y <= 1; $finish; end
+    final for (i = 0; i < 2000; i = i + 1) $display(\"summary line %0d\", i);
+endmodule
+",
+    );
+    let mut analog = Levels::new(vec![], vec![Logic::Zero]);
+    let summary = run_with(&mut digital, &mut analog, 2 * NS).unwrap();
+    assert_eq!(summary.stop_reason, StopReason::DesignFinished);
+    assert_eq!(analog.applied.last(), Some(&(NS, vec![Logic::One])));
+}
+
+#[test]
+fn delta_cycle_transitions_reach_the_trace_in_order() {
+    if !iverilog_on_path() {
+        return;
+    }
+    let engine = one_bit_engine(
+        "glitch",
+        "
+`timescale 1ns/1ps
+module glitch(input a, output reg y);
+    reg b = 0;
+    initial y = 0;
+    initial begin #1 y = 1; b <= 1; end
+    always @(posedge b) y = 0;
+endmodule
+",
+    );
+    let mut digital = RecordingDigital::new(engine, &["y"], &["a"]).unwrap();
+    let mut analog = Levels::new(vec![], vec![Logic::Zero]);
+    Coordinator::new(precision(NS))
+        .run_to(&mut digital, &mut analog, NS)
+        .unwrap();
+    assert_eq!(analog.applied, [(0, vec![Logic::Zero])]);
+    let (_, trace) = digital.finish().unwrap();
+    let at_landing: Vec<Logic> = trace
+        .values()
+        .filter(|&(tick_fs, signal, _)| tick_fs == NS && signal == 0)
+        .map(|(_, _, value)| value[0])
+        .collect();
+    assert_eq!(at_landing, [Logic::One, Logic::Zero]);
+}
+
+#[test]
+fn a_select_of_a_multidimensional_port_is_refused() {
+    if !iverilog_on_path() {
+        return;
+    }
+    for (direction, text) in [
+        (
+            PortDirection::Output,
+            "module words(output [1:0][1:0] p); assign p = 4'b0011; endmodule",
+        ),
+        (
+            PortDirection::Input,
+            "module words(input [1:0][1:0] p, output y); assign y = p[0][0]; endmodule",
+        ),
+    ] {
+        let input = direction == PortDirection::Input;
+        let mut ports = vec![port("p", direction, 4)];
+        let bits = slice("p", 1, 0);
+        let (outputs, inputs) = if input {
+            ports.push(port("y", PortDirection::Output, 1));
+            (scalar("y"), bits)
+        } else {
+            (bits, vec![])
+        };
+        let mut digital = compile(
+            &[source("words", text)],
+            "words",
+            &ports,
+            &outputs,
+            &inputs,
+            adapter(NS, TIMEOUT),
+        );
+        digital.run_until(0, |_| {});
+        assert!(matches!(
+            digital.take_failure(),
+            Some(Error::Protocol { reply, .. }) if reply.contains("incompatible HDL declaration")
+        ));
+    }
 }

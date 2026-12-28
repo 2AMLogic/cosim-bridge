@@ -1176,6 +1176,15 @@ impl<D: DigitalEngine + DigitalProbe> DigitalEngine for RecordingDigital<D> {
         status
     }
 
+    fn observe_until(&mut self, until_fs: u64) -> DigitalStatus {
+        let status = self.inner.observe_until(until_fs);
+        self.failure = self.inner.failure();
+        if self.failure.is_none() {
+            self.capture(until_fs);
+        }
+        status
+    }
+
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
         if inputs.len() == self.inputs {
             for (index, level) in inputs.iter().enumerate() {

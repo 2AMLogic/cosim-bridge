@@ -294,6 +294,19 @@ pub trait DigitalEngine {
     /// the design's first settle sees it.
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]);
 
+    /// Check the interval up to `until_fs`, a landing off the precision
+    /// grid, before the coordinator commits it. Nothing is exchanged there:
+    /// no batch is delivered and no output is applied. An engine that learns
+    /// what its design does only by running it, and so cannot announce every
+    /// change through [`Self::next_event_fs`], runs to `until_fs` here and
+    /// reports any output change through [`Self::failure`]. A finish is
+    /// reported as from [`Self::run_until`]. An engine whose
+    /// [`Self::next_event_fs`] is exact leaves the default, which does
+    /// nothing. A wrapper must forward the call.
+    fn observe_until(&mut self, _until_fs: u64) -> DigitalStatus {
+        DigitalStatus::Running
+    }
+
     /// The logic level driven onto each boundary output at the engine's
     /// current tick.
     fn outputs(&self) -> Vec<Logic>;
@@ -914,6 +927,16 @@ impl Coordinator {
                 analog.add_breakpoint(at_fs);
             }
         });
+        self.check_digital(digital, now_fs, status)
+    }
+
+    /// Refuse a failed engine and a finish at another tick than `now_fs`.
+    fn check_digital<D: DigitalEngine>(
+        &self,
+        digital: &mut D,
+        now_fs: u64,
+        status: DigitalStatus,
+    ) -> Result<DigitalStatus, Error> {
         if let Some(failure) = digital.failure() {
             return Err(Error::DigitalFailure {
                 last_committed_fs: self.last_synchronized_fs,
@@ -967,7 +990,8 @@ impl Coordinator {
     /// the batch that is due is delivered before the design settles once,
     /// and the settled outputs are applied to the drivers; a level change
     /// that causes is queued for the next grid tick. Off the grid nothing is
-    /// shown to the digital engine.
+    /// shown to the digital engine, which only
+    /// [observes](DigitalEngine::observe_until) the interval.
     fn exchange<D: DigitalEngine, A: AnalogEngine>(
         &mut self,
         digital: &mut D,
@@ -978,6 +1002,11 @@ impl Coordinator {
             self.pending_fs = Some(self.grid_at_or_after(now_fs));
         }
         if !self.on_grid(now_fs) {
+            let status = digital.observe_until(now_fs);
+            let status = self.check_digital(digital, now_fs, status)?;
+            if matches!(status, DigitalStatus::Finished { .. }) {
+                self.complete_exchange(now_fs, status);
+            }
             return Ok(());
         }
         if self.pending_fs.is_some_and(|due_fs| due_fs <= now_fs) {

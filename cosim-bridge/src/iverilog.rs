@@ -46,6 +46,9 @@
 //!   outputs, followed by `R <tick>`. It immediately blocks on its next
 //!   standard-input read. A new batch at the same tick, including a repeated
 //!   tick-zero settle, starts another delta cycle at that exact time.
+//!   The adapter keeps the transitions of the last exchange, in the order the
+//!   testbench saw them, for the
+//!   [trace](crate::trace::DigitalProbe::drain_events).
 //! - **Finishing.** A clean exit with Icarus's `$finish` announcement at the
 //!   landing requires a fresh `O` from the current command. The coordinator
 //!   can then commit the final outputs and return
@@ -81,6 +84,12 @@
 //! reaches an output does the same. Internal signals may change anywhere;
 //! only outputs are checked.
 //!
+//! An analog landing off the precision grid, or a stop there, exchanges
+//! nothing, but the coordinator still has the adapter
+//! [observe](DigitalEngine::observe_until) the interval up to it, so a change
+//! passed over is reported before the landing is committed. That costs a
+//! round trip per such landing.
+//!
 //! The lattice costs one pipe round trip and one analog advance per
 //! polling tick, including ticks with no design activity.
 //!
@@ -98,7 +107,7 @@
 use crate::boundary::{Port, PortDirection, Signal};
 use crate::connect::Logic;
 use crate::scheduler::{DigitalEngine, DigitalFailure, DigitalFailureKind, DigitalStatus};
-use crate::trace::DigitalProbe;
+use crate::trace::{DigitalProbe, DigitalSignal};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -133,6 +142,12 @@ const REAP_DRAIN_GRACE: Duration = Duration::from_millis(50);
 /// The most of one line of the protocol stream that is read before its
 /// newline; a longer line is cut there.
 const LINE_BYTES: usize = 4 * MAX_BOUND_BITS;
+/// The most output bit transitions one settle retains for the trace.
+const MAX_SETTLE_EVENTS: usize = 1 << 16;
+const FINISH_MARKER: &[u8] = b"$finish called at ";
+/// Longer than the marker and a decimal `u64` tick, so an announcement split
+/// between two reads is seen whole.
+const FINISH_CARRY_BYTES: usize = 64;
 const PROTOCOL_MARKERS: [&str; 4] = ["C ", "O ", "R ", "E "];
 
 /// Limits and programs of a compiled design.
@@ -155,7 +170,7 @@ pub struct Options {
     /// By default the system temporary directory is used and the artifacts
     /// are removed with the engine. A supplied directory keeps the artifacts.
     pub work_dir: Option<PathBuf>,
-    /// Arguments for the sources, after the generated testbench: `-I`, `-D`,
+    /// Arguments for the sources, before them: `-I`, `-D`,
     /// and compatible SystemVerilog compiler flags. The harness uses
     /// SystemVerilog-2012.
     pub design_flags: Vec<OsString>,
@@ -546,7 +561,9 @@ impl Layout {
     fn harness(&self, top: &str) -> String {
         use std::fmt::Write as _;
 
-        let mut text = String::from("`timescale 1fs/1fs\nmodule cosim_top;\n");
+        // The harness follows the caller's sources; `resetall keeps their
+        // directives out of it, and its time unit stays out of theirs.
+        let mut text = String::from("`resetall\n`timescale 1fs/1fs\nmodule cosim_top;\n");
         let width = self.input_width();
         if width > 0 {
             writeln!(text, "    function [{}:0] power_on();", width - 1).unwrap();
@@ -687,6 +704,15 @@ impl Layout {
                         write!(condition, " || {range}").unwrap();
                     }
                 }
+                if port.width > 1 {
+                    // A select of a multidimensional port is a whole word.
+                    if let Some(bit) = bits
+                        .iter()
+                        .find_map(|&(i, bit)| if i == index { bit } else { None })
+                    {
+                        write!(condition, " || $bits({path}[{bit}]) != 1").unwrap();
+                    }
+                }
                 writeln!(text, "        if ({condition}) begin").unwrap();
                 writeln!(text, "            $fdisplay(FD_PROTO, \"E incompatible HDL declaration for {path}\");").unwrap();
                 text.push_str(
@@ -795,15 +821,19 @@ fn parse_bits(text: &str, width: usize) -> Option<Vec<Logic>> {
 }
 
 /// The tail of a stream, bounded, with the tick of the last `$finish` the
-/// simulator announced in it.
+/// simulator announced anywhere in it, retained or not.
 #[derive(Debug, Default)]
 struct Tail {
     bytes: Vec<u8>,
     dropped: usize,
+    /// The end of what has been read, for an announcement split in two.
+    carry: Vec<u8>,
+    finish_fs: Option<u64>,
 }
 
 impl Tail {
     fn push(&mut self, chunk: &[u8]) {
+        self.scan_finish(chunk);
         self.bytes.extend_from_slice(chunk);
         let over = self.bytes.len().saturating_sub(DIAGNOSTIC_BYTES);
         if over > 0 {
@@ -812,24 +842,26 @@ impl Tail {
         }
     }
 
-    /// Take the tick of the last `$finish called at` the stream carried,
-    /// looking at the end of what is there, where the newest one is.
-    fn finish_called_at(&self) -> Option<u64> {
-        let mut finish = None;
-        const MARKER: &[u8] = b"$finish called at ";
+    /// Note the tick of each `$finish called at <tick> (` as it goes by.
+    fn scan_finish(&mut self, chunk: &[u8]) {
+        let mut window = std::mem::take(&mut self.carry);
+        window.extend_from_slice(chunk);
         let mut from = 0;
-        while let Some(at) = find_from(&self.bytes, MARKER, from) {
-            let digits: String = self.bytes[at + MARKER.len()..]
-                .iter()
-                .take_while(|byte| byte.is_ascii_digit() || **byte == b' ')
-                .map(|byte| *byte as char)
-                .collect();
-            if let Ok(tick) = digits.trim().parse() {
-                finish = Some(tick);
+        while let Some(at) = find_from(&window, FINISH_MARKER, from) {
+            from = at + FINISH_MARKER.len();
+            let rest = &window[from..];
+            let Some(end) = rest.iter().position(|&byte| byte == b'(') else {
+                continue;
+            };
+            let tick = std::str::from_utf8(&rest[..end])
+                .ok()
+                .and_then(|digits| digits.trim().parse().ok());
+            if tick.is_some() {
+                self.finish_fs = tick;
             }
-            from = at + MARKER.len();
         }
-        finish
+        window.drain(..window.len().saturating_sub(FINISH_CARRY_BYTES));
+        self.carry = window;
     }
 
     fn text(&self) -> String {
@@ -948,6 +980,9 @@ pub struct IcarusDigital {
     outputs: Vec<Logic>,
     /// The tick the adapter settled last, once it has settled one.
     settled_fs: Option<u64>,
+    /// The output bit transitions of the last settle, in order, until the
+    /// trace drains them.
+    events: Vec<(u64, usize, Logic)>,
     /// The tick at which the design finished.
     finished: Option<u64>,
     terminal: bool,
@@ -995,10 +1030,11 @@ impl IcarusDigital {
             .arg(work_dir.join(SIM_FILE))
             .arg("-s")
             .arg(HARNESS_TOP)
-            .arg(work_dir.join(HARNESS_FILE))
             .arg("-g2012")
             .args(&options.design_flags)
             .args(sources)
+            // Last: a source without a `timescale must not inherit ours.
+            .arg(work_dir.join(HARNESS_FILE))
             .stdin(Stdio::null());
         let compile_error = |status, diagnostics: String| Error::Compile {
             work_dir: work_dir.clone(),
@@ -1059,6 +1095,7 @@ impl IcarusDigital {
             pending_error: None,
             outputs: vec![Logic::X; output_width],
             settled_fs: None,
+            events: Vec::new(),
             finished: None,
             terminal: false,
             failure: None,
@@ -1219,7 +1256,7 @@ impl IcarusDigital {
         if !self.exit.is_some_and(|status| status.success()) {
             return None;
         }
-        lock(&self.output).finish_called_at()
+        lock(&self.output).finish_fs
     }
 
     fn timeout_error(&self, tick_fs: u64) -> Error {
@@ -1231,8 +1268,15 @@ impl IcarusDigital {
         }
     }
 
-    /// Send the command for `until_fs` and read its reply.
-    fn settle(&mut self, until_fs: u64, deadline: Instant) -> Result<DigitalStatus, Error> {
+    /// Send the command for `until_fs` and read its reply. When `observing`,
+    /// the landing is off the coordinator's grid: the batch is the one
+    /// already applied, and any output change is off the grid too.
+    fn settle(
+        &mut self,
+        until_fs: u64,
+        observing: bool,
+        deadline: Instant,
+    ) -> Result<DigitalStatus, Error> {
         let refused = |reply| Self::protocol(until_fs, reply);
         if self.finished.is_some() || self.terminal {
             return Err(refused("the simulator has already stopped".into()));
@@ -1243,7 +1287,9 @@ impl IcarusDigital {
                 self.settled_fs.unwrap_or(0)
             )));
         }
-        let batch = match self.pending.take() {
+        self.events.clear();
+        let staged = if observing { None } else { self.pending.take() };
+        let batch = match staged {
             Some((at_fs, bits)) if at_fs == until_fs => bits,
             Some((at_fs, _)) => {
                 return Err(refused(format!(
@@ -1259,6 +1305,8 @@ impl IcarusDigital {
         let _ = self.commands.as_ref().expect("started").send(command);
         let width = self.layout.output_width();
         let mut final_outputs = None;
+        let mut seen = self.outputs.clone();
+        let mut truncated = false;
         loop {
             if Instant::now() >= deadline {
                 return Err(self.timeout_error(until_fs));
@@ -1305,13 +1353,25 @@ impl IcarusDigital {
             };
             match parse(&line, width) {
                 Parsed::Changed(tick_fs, bits) => {
-                    if tick_fs != until_fs {
+                    if tick_fs != until_fs || observing {
                         return Err(Error::OffGrid {
                             output: self.offending_output(&bits),
                             tick_fs,
                             settled_fs: self.settled_fs,
                             settling_fs: until_fs,
                         });
+                    }
+                    for (index, (old, &new)) in seen.iter_mut().zip(&bits).enumerate() {
+                        if *old != new {
+                            *old = new;
+                            if self.events.len() < MAX_SETTLE_EVENTS {
+                                self.events.push((tick_fs, index, new));
+                            } else {
+                                // A design that never ends its slot times
+                                // out; one that does cannot be traced whole.
+                                truncated = true;
+                            }
+                        }
                     }
                 }
                 Parsed::Settled(tick_fs, bits)
@@ -1320,12 +1380,47 @@ impl IcarusDigital {
                     final_outputs = Some(bits);
                 }
                 Parsed::Ready(tick_fs) if tick_fs == until_fs && final_outputs.is_some() => {
-                    self.settled_fs = Some(until_fs);
-                    self.inputs = batch;
+                    if truncated {
+                        return Err(Self::protocol(
+                            until_fs,
+                            format!(
+                                "more than {MAX_SETTLE_EVENTS} output transitions in one settle"
+                            ),
+                        ));
+                    }
+                    if !observing {
+                        self.settled_fs = Some(until_fs);
+                        self.inputs = batch;
+                    }
                     self.outputs = final_outputs.expect("checked above");
                     return Ok(DigitalStatus::Running);
                 }
                 _ => return Err(Self::protocol(until_fs, line)),
+            }
+        }
+    }
+
+    /// One command and its reply, ending the engine on any failure.
+    fn exchange(&mut self, until_fs: u64, observing: bool) -> DigitalStatus {
+        let deadline = Instant::now() + self.timeout;
+        let outcome = match self.pending_error.take() {
+            Some(error) => Err(error),
+            None => self.settle(until_fs, observing, deadline),
+        };
+        match outcome {
+            Ok(status) => status,
+            Err(mut error) => {
+                self.terminal = true;
+                self.events.clear();
+                self.terminate();
+                match &mut error {
+                    Error::Exited { diagnostics, .. }
+                    | Error::Timeout { diagnostics, .. }
+                    | Error::Protocol { diagnostics, .. } => *diagnostics = self.diagnostics(),
+                    _ => {}
+                }
+                self.failure = Some(error);
+                DigitalStatus::Running
             }
         }
     }
@@ -1337,7 +1432,13 @@ impl IcarusDigital {
     }
 }
 
-impl DigitalProbe for IcarusDigital {}
+impl DigitalProbe for IcarusDigital {
+    fn drain_events(&mut self, mut emit: impl FnMut(u64, DigitalSignal, &[Logic])) {
+        for (tick_fs, index, level) in self.events.drain(..) {
+            emit(tick_fs, DigitalSignal::Output(index), &[level]);
+        }
+    }
+}
 
 impl Drop for IcarusDigital {
     fn drop(&mut self) {
@@ -1357,26 +1458,14 @@ impl DigitalEngine for IcarusDigital {
     }
 
     fn run_until(&mut self, until_fs: u64, _request_breakpoint: impl FnMut(u64)) -> DigitalStatus {
-        let deadline = Instant::now() + self.timeout;
-        let outcome = match self.pending_error.take() {
-            Some(error) => Err(error),
-            None => self.settle(until_fs, deadline),
-        };
-        match outcome {
-            Ok(status) => status,
-            Err(mut error) => {
-                self.terminal = true;
-                self.terminate();
-                match &mut error {
-                    Error::Exited { diagnostics, .. }
-                    | Error::Timeout { diagnostics, .. }
-                    | Error::Protocol { diagnostics, .. } => *diagnostics = self.diagnostics(),
-                    _ => {}
-                }
-                self.failure = Some(error);
-                DigitalStatus::Running
-            }
+        self.exchange(until_fs, false)
+    }
+
+    fn observe_until(&mut self, until_fs: u64) -> DigitalStatus {
+        if self.finished.is_some() || self.terminal {
+            return DigitalStatus::Running;
         }
+        self.exchange(until_fs, true)
     }
 
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
@@ -1563,6 +1652,7 @@ fn run_bounded(command: &mut Command, deadline: Instant) -> io::Result<(Option<E
         Tail {
             bytes: tail.bytes.clone(),
             dropped: tail.dropped,
+            ..Tail::default()
         },
     ))
 }

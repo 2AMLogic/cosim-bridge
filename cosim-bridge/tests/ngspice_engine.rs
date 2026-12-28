@@ -62,8 +62,8 @@ use cosim_bridge::scheduler::{
     AnalogEngine, Coordinator, DigitalEngine, DigitalStatus, Options as CoordinatorOptions,
 };
 use cosim_bridge::trace::{
-    AnalogProbe, BundleOptions, DigitalProbe, RawEncoding, RecordingAnalog, RecordingDigital,
-    Timescale,
+    AnalogProbe, BundleOptions, DigitalProbe, Quantity, RawEncoding, RecordingAnalog,
+    RecordingDigital, Timescale,
 };
 use oracle::{probe, required_ngspice};
 use std::collections::BTreeMap;
@@ -413,6 +413,38 @@ fn a_replay_re_enacts_every_stamp_of_tick_zero() {
         "{landed:?}"
     );
     engine.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn comparator_bindings_preserve_sample_and_level_order() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let mut engine = NgspiceEngine::spawn(
+        "ngspice",
+        "Column order\nVdrive in 0 0\nVref ref 0 1\nVsense sense 0 0.5\nVbias bias 0 0.25",
+        drive(0.0),
+        vec![
+            comparator("Sense", 0.25, 0.75),
+            comparator("ref", 0.25, 0.75),
+            comparator("BIAS", 0.25, 0.75),
+            comparator("sENSE", 0.25, 0.5),
+        ],
+        &["Ref".into(), "IN".into(), "REF".into()],
+        options(5_000_000),
+    )
+    .unwrap();
+    engine.try_initialize(&[Logic::Zero]).unwrap();
+    assert_eq!(
+        engine.variables(),
+        ["v(ref)", "v(in)", "v(ref)", "v(sense)", "v(bias)"]
+            .map(|name| (name.to_owned(), Quantity::Voltage))
+    );
+    assert_eq!(last_sample(&mut engine).volts, [1.0, 0.0, 1.0, 0.5, 0.25]);
+    assert_eq!(
+        engine.comparator_levels(),
+        [Logic::X, Logic::One, Logic::Zero, Logic::One]
+    );
 }
 
 /// Two comparators on one node that round to the same landing: both are

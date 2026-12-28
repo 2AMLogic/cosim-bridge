@@ -156,6 +156,12 @@ impl L2eDriver {
         })
     }
 
+    /// The stamp the driver is headed for and the tick its ramp reaches it,
+    /// at or before the last accepted input when no ramp ran.
+    pub(crate) fn ramp(&self) -> (Stamp, u64) {
+        (self.target, self.end_fs)
+    }
+
     /// Take `logic` as the stamp from tick zero, for a run that starts from
     /// its initial state: the value the digital side settled at is applied
     /// as section 4.5 of the co-simulation contract orders, so the stamp

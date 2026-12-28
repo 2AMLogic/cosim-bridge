@@ -2707,117 +2707,58 @@ fn external_decks_are_refused_before_spawn() {
     }
 }
 
-/// Every setting the manifest path does not implement is refused with the
-/// binding's index and port and the setting's name, before the child
-/// starts; with several, the first binding in document order is named.
 #[test]
-fn unsupported_settings_are_refused_before_the_child_starts() {
+fn an_invalid_rail_name_is_refused_before_spawn() {
+    let profile =
+        receiver_toml("cmp", 0.5, 0.5).replace("v_ih = 0.5", "v_ih = { supply_relative = 0.6 }");
+    let toml = document(&profile, &binding_toml("dut.q", "e2l", "cmp", "nc"))
+        .replace("vdd_net = \"vdd\"", "vdd_net = \"v dd\"");
+    let error = from_manifest(
+        "cosim-bridge-no-such-program",
+        "Title\nC1 nc 0 1p",
+        &toml,
+        &[port("dut.q", PortDirection::Input, 1)],
+        &["nc"],
+        options(NS),
+    )
+    .unwrap_err();
+    assert_eq!(error, Error::InvalidParameter { parameter: "rails" });
+}
+
+#[test]
+fn the_first_bidir_binding_is_refused_before_spawn() {
     let profiles = format!(
         "{}{}",
-        driver_toml("push", 1000.0, 1000.0, "mid_rail"),
-        receiver_toml("cmp", 0.5, 0.5)
-    );
-    let bindings = format!(
-        "{}{}",
-        binding_toml("dut.d", "l2e", "push", "nc"),
-        binding_toml("dut.q", "e2l", "cmp", "nc")
-    );
-    let toml = document(&profiles, &bindings);
-    let ports = [
-        port("dut.d", PortDirection::Output, 1),
-        port("dut.q", PortDirection::Input, 1),
-    ];
-    let refused = |toml: &str, nodes: &[&str]| {
-        from_manifest(
-            "cosim-bridge-no-such-program",
-            "Title\nC1 nc 0 1p",
-            toml,
-            &ports,
-            nodes,
-            options(NS),
-        )
-        .err()
-        .unwrap_or_else(|| panic!("{toml} was not refused"))
-    };
-    for (from, to, binding, port_name, setting) in [
-        (
-            "t_rise = 0\n",
-            "t_rise = 1\n",
-            0,
-            "dut.d",
-            "a rise ramp (`t_rise`)",
-        ),
-        (
-            "t_fall = 0\n",
-            "t_fall = 1\n",
-            0,
-            "dut.d",
-            "a fall ramp (`t_fall`)",
-        ),
-        (
-            "c_load = 0.0\n",
-            "c_load = 1e-12\n",
-            0,
-            "dut.d",
-            "a load capacitance (`c_load`)",
-        ),
-    ] {
-        let edited = toml.replace(from, to);
-        assert_ne!(edited, toml, "{from:?} is not in the document");
-        let error = refused(&edited, &["nc"]);
-        assert_eq!(
-            error,
-            Error::UnsupportedBinding {
-                binding,
-                port: port_name.to_owned(),
-                setting
-            },
-            "{edited}"
-        );
-    }
-    // A rail net that is not one argument of the child's commands.
-    let rails = toml
-        .replace("v_ih = 0.5\n", "v_ih = { supply_relative = 0.6 }\n")
-        .replace("vdd_net = \"vdd\"", "vdd_net = \"v dd\"");
-    assert_eq!(
-        refused(&rails, &["nc"]),
-        Error::InvalidParameter { parameter: "rails" }
-    );
-    // The first unsupported binding in document order is the one named.
-    let both = toml
-        .replace("t_rise = 0\n", "t_rise = 1\n")
-        .replace("t_glitch = 0\n", "t_glitch = 1\n");
-    assert_eq!(
-        refused(&both, &["nc"]),
-        Error::UnsupportedBinding {
-            binding: 0,
-            port: "dut.d".to_owned(),
-            setting: "a rise ramp (`t_rise`)"
-        }
-    );
-    // A `bidir` binding is refused whole.
-    let bidir = document(
+        receiver_toml("cmp", 0.3, 0.7),
         "[profiles.pin]\nkind = \"bidir\"\nmode = \"open_drain\"\n\n\
          [profiles.pin.driver]\nv_low = 0.0\nv_high = 1.0\nr_out_low = 1000.0\nr_out_high = 1000.0\n\
          r_off = 1.0e9\nc_load = 0.0\nt_rise = 0\nt_fall = 0\n\n\
-         [profiles.pin.receiver]\nv_il = 0.3\nv_ih = 0.7\nt_glitch = 0\n\n",
-        &binding_toml("dut.sda", "bidir", "pin", "sda"),
+         [profiles.pin.receiver]\nv_il = 0.3\nv_ih = 0.7\nt_glitch = 0\n\n"
     );
-    let ports = [port("dut.sda", PortDirection::Inout, 1)];
+    let bindings = [
+        binding_toml("dut.q", "e2l", "cmp", "sda"),
+        binding_toml("dut.sda", "bidir", "pin", "sda"),
+        binding_toml("dut.scl", "bidir", "pin", "scl"),
+    ]
+    .concat();
+    let ports = [
+        port("dut.q", PortDirection::Input, 1),
+        port("dut.scl", PortDirection::Inout, 1),
+        port("dut.sda", PortDirection::Inout, 1),
+    ];
     let error = from_manifest(
         "cosim-bridge-no-such-program",
-        "Title\nC1 sda 0 1p",
-        &bidir,
+        "Title\nC1 sda 0 1p\nC2 scl 0 1p",
+        &document(&profiles, &bindings),
         &ports,
-        &["sda"],
+        &["sda", "scl"],
         options(NS),
     )
-    .err()
-    .unwrap_or_else(|| panic!("a bidir binding was not refused"));
+    .unwrap_err();
     assert_eq!(
         error,
         Error::UnsupportedBinding {
-            binding: 0,
+            binding: 1,
             port: "dut.sda".to_owned(),
             setting: "a `bidir` binding"
         }

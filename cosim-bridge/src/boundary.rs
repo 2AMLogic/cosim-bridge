@@ -536,6 +536,24 @@ impl Boundary {
         self.stamps(at_fs)
     }
 
+    /// The target and end tick of the ramp of output `output`'s `l2e`
+    /// driver, for an engine that generates the ramp itself. A `bidir` pin,
+    /// which such an engine does not take, is an error.
+    pub(crate) fn ramp(&self, output: usize) -> Result<(Stamp, u64), Error> {
+        match self
+            .output_modules
+            .get(output)
+            .map(|&module| &self.modules[module])
+        {
+            Some(Module::L2e(driver)) => Ok(driver.ramp()),
+            _ => Err(Error::Width {
+                what: "outputs",
+                expected: self.output_modules.len(),
+                found: output,
+            }),
+        }
+    }
+
     /// The stamps the drivers on `node` hold at `at_fs`, in the order
     /// [`Stamps::on`] lists them, each given to `each` as it is computed. An
     /// engine that asks for one node at a time, such as one that integrates

@@ -378,26 +378,23 @@ fn rails_and_thresholds_that_become_invalid_are_errors() {
     );
 }
 
-#[test]
-fn a_replay_re_enacts_a_driver_that_moves_the_reference() {
-    if !pinned_ngspice() {
-        return;
-    }
-    // The driver puts 0.5 V on `ref` at 1 ns through 1 kOhm into 1 kOhm
-    // twice over: in - ref = t / 10 ns - 0.5 reaches 0.21234567 V at
-    // 7123456.7 fs.
-    let text = "timescale = \"1fs\"\nstop_time = 10000000\n\n\
+/// A 0 to 1 V driver behind 1 kOhm drives the reference through a 1 kOhm
+/// load to ground. The input rises linearly from 0 to 1 V over 10 ns.
+fn driven_reference(rise_fs: u64) -> NgspiceEngine {
+    let text = format!(
+        "timescale = \"1fs\"\nstop_time = 10000000\n\n\
         [[supply_domains]]\nname = \"core\"\nnominal_voltage = 1.0\nvdd_net = \"vdd\"\n\
         vss_net = \"0\"\n\n\
         [profiles.push]\nkind = \"l2e\"\nv_low = 0.0\nv_high = 1.0\nr_out_low = 1000.0\n\
-        r_out_high = 1000.0\nr_off = 1.0e9\nc_load = 0.0\nt_rise = 0\nt_fall = 0\n\
+        r_out_high = 1000.0\nr_off = 1.0e9\nc_load = 0.0\nt_rise = {rise_fs}\nt_fall = 0\n\
         x_policy = \"mid_rail\"\n\n\
         [profiles.cmp]\nkind = \"e2l\"\nv_il = 0.21234567\nv_ih = 0.21234567\nt_glitch = 0\n\n\
         [[bindings]]\ndigital_port = \"d\"\ndirection = \"l2e\"\nprofile = \"push\"\n\
         analog_node = \"ref\"\nsupply_domain = \"core\"\n\n\
         [[bindings]]\ndigital_port = \"q\"\ndirection = \"e2l\"\nprofile = \"cmp\"\n\
-        analog_node = \"in\"\nreference_node = \"ref\"\nsupply_domain = \"core\"\n";
-    let manifest = Manifest::from_toml(text, Limits::default()).expect("the manifest");
+        analog_node = \"in\"\nreference_node = \"ref\"\nsupply_domain = \"core\"\n"
+    );
+    let manifest = Manifest::from_toml(&text, Limits::default()).expect("the manifest");
     let port = |name: &str, direction| Port {
         name: name.to_owned(),
         direction,
@@ -410,7 +407,7 @@ fn a_replay_re_enacts_a_driver_that_moves_the_reference() {
     let nodes = ["in", "ref"];
     let boundary =
         Boundary::bind(&manifest, &ports, &nodes, Limits::default()).expect("the binding");
-    let mut engine = NgspiceEngine::from_manifest(
+    NgspiceEngine::from_manifest(
         "ngspice",
         "Driven reference\nVi in 0 PWL(0 0 10n 1)\nRload ref 0 1k",
         &manifest,
@@ -422,17 +419,36 @@ fn a_replay_re_enacts_a_driver_that_moves_the_reference() {
             timeout: TIMEOUT,
         },
     )
-    .expect("engine");
-    engine.try_initialize(&[L]).unwrap();
-    assert_eq!(engine.comparator_levels(), [L]);
-    assert_eq!(engine.try_advance(0, NS).unwrap().reached_fs, NS);
-    engine.try_apply_outputs(NS, &[H]).unwrap();
-    let step = engine.try_advance(NS, STOP_FS).unwrap();
-    assert!(
-        step.reached_fs.abs_diff(7_123_457) <= RAMP_TOLERANCE_FS,
-        "{step:?}"
-    );
-    assert_eq!(engine.comparator_levels(), [H]);
-    assert!(engine.statistics().replays > 0);
-    assert_eq!(engine.statistics().replay_mismatches, 0);
+    .expect("engine")
+}
+
+#[test]
+fn a_replay_re_enacts_a_driver_that_moves_the_reference() {
+    if !pinned_ngspice() {
+        return;
+    }
+    // At 1 ns the reference either steps to 0.5 V or starts an 8 ns ramp
+    // there. With t in ns, the crossing during the ramp solves
+    // t / 10 - (t - 1) / 16 = 0.21234567. After a step it solves
+    // t / 10 - 0.5 = 0.21234567.
+    for (rise_fs, crossing_fs) in [(0, 7_123_457), (8 * NS, 3_995_885)] {
+        let mut engine = driven_reference(rise_fs);
+        engine.try_initialize(&[L]).unwrap();
+        assert_eq!(engine.comparator_levels(), [L]);
+        assert_eq!(engine.try_advance(0, NS).unwrap().reached_fs, NS);
+        engine.try_apply_outputs(NS, &[H]).unwrap();
+        let step = engine.try_advance(NS, STOP_FS).unwrap();
+        assert!(
+            step.reached_fs.abs_diff(crossing_fs) <= RAMP_TOLERANCE_FS,
+            "{step:?} at rise time {rise_fs} fs"
+        );
+        assert_eq!(engine.comparator_levels(), [H]);
+        assert!(engine.statistics().replays > 0);
+        assert_eq!(engine.statistics().replay_mismatches, 0);
+        if rise_fs > 0 {
+            assert_eq!(engine.next_wakeup_fs(), Some(NS + rise_fs));
+            let end = engine.try_advance(step.reached_fs, STOP_FS).unwrap();
+            assert_eq!(end.reached_fs, NS + rise_fs);
+        }
+    }
 }

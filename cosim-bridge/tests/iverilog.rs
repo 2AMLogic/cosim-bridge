@@ -102,10 +102,9 @@ use cosim_bridge::scheduler::{
     commit_tick, AnalogEngine, AnalogResult, AnalogStep, Coordinator, Crossing, DigitalEngine,
     DigitalStatus, Options, RunSummary,
 };
-use oracle::{probe, run_bounded, unique_dir, LaunchError};
+use oracle::{probe, run_stage, unique_dir};
 use std::fmt::Write as _;
-use std::fs::{self, File};
-use std::process::{Command, Stdio};
+use std::fs;
 use std::time::Duration;
 
 /// The time constant of every circuit, 10 ns, in femtoseconds.
@@ -584,32 +583,14 @@ fn run_oracle(name: &str, top: &str, stop_fs: u64) -> Result<Vec<(u64, Logic)>, 
     let dir = unique_dir("iverilog", name);
     fs::write(dir.join("receiver.v"), RECEIVER).unwrap();
     fs::write(dir.join("top.v"), top).unwrap();
-    let stage = |program: &str, args: &[&str]| -> Result<String, String> {
-        let log = File::create(dir.join(format!("{program}.log"))).unwrap();
-        let status = run_bounded(
-            Command::new(program)
-                .args(args)
-                .current_dir(&dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(log.try_clone().unwrap()))
-                .stderr(Stdio::from(log)),
-            TIMEOUT,
-        )
-        .map_err(|error| match error {
-            LaunchError::Spawn(error) => format!("{program} could not start: {error}"),
-            LaunchError::Timeout(timeout) => format!("{program} did not finish within {timeout:?}"),
-        })?;
-        let log = fs::read_to_string(dir.join(format!("{program}.log"))).unwrap_or_default();
-        if !status.success() {
-            return Err(format!(
-                "{program} exited with {status}; its files are in {}:\n{log}",
-                dir.display()
-            ));
-        }
-        Ok(log)
-    };
-    stage("iverilog", &["-o", "sim", "receiver.v", "top.v"])?;
-    stage("vvp", &["sim"])?;
+    run_stage(
+        &dir,
+        "iverilog",
+        &["-o", "sim", "receiver.v", "top.v"],
+        "iverilog.log",
+        TIMEOUT,
+    )?;
+    run_stage(&dir, "vvp", &["sim"], "vvp.log", TIMEOUT)?;
     let text = fs::read_to_string(dir.join("events.txt")).map_err(|error| {
         format!(
             "vvp wrote no events file: {error}; its files are in {}",

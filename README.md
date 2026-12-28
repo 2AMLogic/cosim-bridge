@@ -18,7 +18,12 @@ on a polling lattice that keeps the coordinator from stepping past an output
 change; it uses a system C compiler to build the timing callback loaded by
 `vvp`. `cosim_bridge::ngspice` runs an external `ngspice` child over pipes as
 the live analog engine
-([feasibility note](docs/notes/ngspice-pipe-feasibility.md)). The `iapyx` and
+([feasibility note](docs/notes/ngspice-pipe-feasibility.md)). The two run
+together under the coordinator:
+[`cosim-bridge/tests/both_engines.rs`](cosim-bridge/tests/both_engines.rs)
+closes a SAR converter's loop with its controller in Verilog and its plant
+in a SPICE netlist, holds it to the closed form at every committed tick,
+and runs both engines' failures to their typed outcomes. The `iapyx` and
 `capsaicin` adapters are planned.
 
 The workspace also holds `cosim-bridge-wasm`, an unpublished WASI runner that

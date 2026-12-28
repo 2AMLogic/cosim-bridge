@@ -15,9 +15,9 @@ runs ([`README.md` §Correctness](README.md#correctness)). That is the target,
 not the present state: [Where it stands](#where-it-stands) records how much of
 it runs today.
 
-Status as of 2026-12-28, `main` @ `db93e01`, with the ngspice checks of #82 and
-#88, the Icarus Verilog check of #85 and the Icarus Verilog adapter of #90
-applied.
+Status as of 2026-12-28, `main` @ `21fe59a`, with the ngspice checks of #82 and
+#88, the Icarus Verilog check of #85, the Icarus Verilog adapter of #90 and
+the `ngspice` adapter of #91 applied.
 This file orders the work. It is not the evidence: the plan of record is
 [`README.md`](README.md), the licence rules are in
 [`CONTRIBUTING.md`](CONTRIBUTING.md), and the proof that something works is the
@@ -101,7 +101,17 @@ The README plan has five items. Against them:
   `cosim-bridge/tests/ngspice_engine.rs`: the three switched-RC fixtures
   live against their closed forms, the section 4.9 relaxation oscillator
   against its closed-form period, a transistor-level inverter in a ring
-  with a Rust buffer with a trace bundle, and the typed failures. No
+  with a Rust buffer with a trace bundle, and the typed failures.
+  Since #108, the two external engines run together under the
+  coordinator ([`cosim-bridge/tests/both_engines.rs`](cosim-bridge/tests/both_engines.rs),
+  required in CI like the adapters' own files): a SAR converter's loop
+  closes with its controller in Verilog and its plant in a SPICE netlist,
+  and the drive history, every comparator change and the capacitor voltage
+  at every committed tick agree with the closed form at five inputs, 1 mV
+  either side of a decision threshold included; two runs give
+  byte-identical bundles; and a netlist that cannot converge, a `$fatal`
+  in the Verilog and a `$finish` between settled ticks end the run with
+  their typed outcomes, neither child process left. No
   adapter exists for `iapyx` or `capsaicin`, and no issue for them.
   `cosim-bridge-wasm` binds manifests to an in-crate test plant for the browser
   workbench in [`site/`](site/); it is not one either.
@@ -115,18 +125,21 @@ Two things on `main` lag this state and should be read with care:
 - [`cosim-bridge/Cargo.toml`](cosim-bridge/Cargo.toml) still describes the
   crate as a placeholder with no functionality, at version `0.0.0`.
 - The differential checks CI exercises are the three switched-RC fixtures
-  and the relaxation oscillator against `ngspice` (#82, #88) and the digital
+  and the relaxation oscillator against `ngspice` (#82, #88), the digital
   events of a hysteretic receiver behind the coordinator against Icarus
-  Verilog (#85); the Icarus Verilog adapter (#90) is checked against the
-  same closed forms, not against another simulator. The rawfile
+  Verilog (#85), and, since #108, a closed-loop SAR converter with its
+  controller in Icarus Verilog and its plant in `ngspice`, against the
+  closed form; the adapters' own files (#90, #91) check each against the
+  closed form with a Rust stand-in on the other side. The rawfile
   read-back in `tests/trace.rs` runs on CI's `ngspice` but is not required
   there. [`docs/specs/`](docs/specs/README.md) holds no specification yet,
   and the `docs/sources.md` that `CONTRIBUTING.md` names does not exist.
 
 ## Now
 
-#91, the `ngspice` child as the live analog engine, is in review with its
-pull request: the adapter, its required CI check and the feasibility note.
+#108, the two black-box adapters running together under the coordinator,
+is in review with its pull request: the closed-loop SAR test, with this
+file and the README recording it.
 
 ## Next
 

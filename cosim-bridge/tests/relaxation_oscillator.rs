@@ -56,7 +56,7 @@ use cosim_bridge::trace::{
     AnalogTrace, DigitalProbe, DigitalTrace, RawEncoding, RecordingAnalog, RecordingDigital,
     Timescale,
 };
-use oracle::{probe, run_stage, unique_dir};
+use oracle::{required_ngspice, run_stage, unique_dir};
 use std::fs;
 use std::num::NonZeroU64;
 use std::time::Duration;
@@ -306,37 +306,13 @@ fn oracle_transitions(name: &str, tmax: &str) -> Vec<(f64, u8)> {
 /// The `ngspice` the contract pins, as its version banner names it.
 const PINNED_ORACLE: &str = "ngspice-47";
 const TIMEOUT: Duration = Duration::from_secs(60);
-const REQUIRE_NGSPICE: &str = "COSIM_BRIDGE_REQUIRE_NGSPICE";
 
 /// The version banner of the `ngspice` on the path when it is the pinned
 /// release, or `None` with a message when there is none or it is another
-/// release. Under `COSIM_BRIDGE_REQUIRE_NGSPICE` either is a failure instead,
-/// as in CI, so the comparison cannot be skipped silently. An `ngspice` that
-/// is there but cannot be launched, fails its probe or does not answer it in
-/// time fails either way.
+/// release. The shared policy of `oracle::required_ngspice` decides whether
+/// that skips or, under `COSIM_BRIDGE_REQUIRE_NGSPICE`, fails.
 fn pinned_ngspice() -> Option<String> {
-    let probed =
-        probe("ngspice", &["--version"], TIMEOUT).unwrap_or_else(|error| panic!("{error}"));
-    let skip = match &probed {
-        None => "ngspice is not installed".to_owned(),
-        Some(banner) if banner.contains(PINNED_ORACLE) => {
-            eprintln!("ngspice version: {}", banner.trim());
-            return probed;
-        }
-        Some(banner) => format!(
-            "the ngspice on the path is not {PINNED_ORACLE}, the pinned oracle, but {}",
-            banner
-                .lines()
-                .find(|line| line.contains("ngspice-"))
-                .unwrap_or("an ngspice of an unknown version")
-                .trim_start_matches(['*', ' '])
-        ),
-    };
-    if std::env::var_os(REQUIRE_NGSPICE).is_some_and(|value| !value.is_empty()) {
-        panic!("{skip}: {REQUIRE_NGSPICE} is set, so the comparison cannot run");
-    }
-    eprintln!("skipped: {skip}");
-    None
+    required_ngspice(Some(PINNED_ORACLE), TIMEOUT, "the comparison cannot run")
 }
 
 /// Black-box check against the pinned `ngspice`. An ordinary run without it

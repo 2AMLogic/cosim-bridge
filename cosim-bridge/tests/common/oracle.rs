@@ -1,6 +1,7 @@
 //! Running an external oracle: the black-box program a differential
 //! comparison replays a fixture through. `ngspice.rs`, `iverilog.rs`,
-//! `relaxation_oscillator.rs` and `trace.rs` include it by path.
+//! `relaxation_oscillator.rs`, `trace.rs` and `ngspice_engine.rs` include it
+//! by path.
 //!
 //! Every run is bounded by a timeout and writes its output to files in a
 //! directory of its own under the test target directory, never to a pipe
@@ -9,6 +10,10 @@
 //! fails. A missing executable is told apart from one that is there and
 //! cannot be launched: the first is a skip of an ordinary run, the second
 //! fails it.
+//!
+//! The guards that require `ngspice` share one policy, [`required_ngspice`],
+//! on top of the probe: whether a missing or wrong release skips or fails
+//! is decided there, once.
 
 use std::fs::{self, File};
 use std::io::ErrorKind;
@@ -140,4 +145,55 @@ pub fn probe(program: &str, args: &[&str], timeout: Duration) -> Result<Option<S
             "{program} did not answer its probe within {timeout:?}"
         )),
     }
+}
+
+/// The environment variable under which a comparison that requires `ngspice`
+/// fails rather than skips without a usable one, as CI sets it.
+pub const REQUIRE_NGSPICE: &str = "COSIM_BRIDGE_REQUIRE_NGSPICE";
+
+/// The line of a version banner that names the release.
+fn release_line(banner: &str) -> &str {
+    banner
+        .lines()
+        .find(|line| line.contains("ngspice-"))
+        .unwrap_or("ngspice of an unknown version")
+}
+
+/// Probe `ngspice --version`, bounded by `timeout`, and decide whether a
+/// comparison guarded by it may run: its banner when it may, `None` when it
+/// skips. `pinned` is the release the banner must name, as `ngspice-47`, or
+/// `None` for whatever release is on the path. A guard of any release prints
+/// the line that names the version; a pinned one prints the whole banner,
+/// since the release matters there. Without a usable `ngspice` an ordinary
+/// run skips with a message; under [`REQUIRE_NGSPICE`] set to a non-empty
+/// value it fails instead, naming `cannot_run`, so a missing oracle cannot
+/// pass silently. An `ngspice` that is there but cannot be launched, fails
+/// its probe or does not answer it in time fails either way.
+pub fn required_ngspice(
+    pinned: Option<&str>,
+    timeout: Duration,
+    cannot_run: &str,
+) -> Option<String> {
+    let probed =
+        probe("ngspice", &["--version"], timeout).unwrap_or_else(|error| panic!("{error}"));
+    let skip = match (probed.as_deref(), pinned) {
+        (None, _) => "ngspice is not installed".to_owned(),
+        (Some(banner), None) => {
+            eprintln!("oracle: {}", release_line(banner));
+            return probed;
+        }
+        (Some(banner), Some(pin)) if banner.contains(pin) => {
+            eprintln!("ngspice version: {}", banner.trim());
+            return probed;
+        }
+        (Some(banner), Some(pin)) => format!(
+            "the ngspice on the path is not {pin}, the pinned oracle, but {}",
+            release_line(banner).trim_start_matches(['*', ' '])
+        ),
+    };
+    if std::env::var_os(REQUIRE_NGSPICE).is_some_and(|value| !value.is_empty()) {
+        panic!("{skip}: {REQUIRE_NGSPICE} is set, so {cannot_run}");
+    }
+    eprintln!("skipped: {skip}");
+    None
 }

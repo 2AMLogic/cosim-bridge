@@ -47,8 +47,8 @@
 //! An ordinary run without `ngspice` on the path skips. With
 //! `COSIM_BRIDGE_REQUIRE_NGSPICE` set, it fails instead, as CI does.
 
-// Only the probe is used here, not the batch helpers the other oracle
-// targets share it with.
+// Only the probe and the required guard on it are used here, not the batch
+// helpers the other oracle targets share it with.
 #[allow(dead_code)]
 #[path = "common/oracle.rs"]
 mod oracle;
@@ -65,7 +65,7 @@ use cosim_bridge::trace::{
     AnalogProbe, BundleOptions, DigitalProbe, RawEncoding, RecordingAnalog, RecordingDigital,
     Timescale,
 };
-use oracle::probe;
+use oracle::{probe, required_ngspice};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -82,7 +82,6 @@ const MAX_STEP_FS: u64 = 5_000;
 const VOLTAGE_TOLERANCE_V: f64 = 1.0e-5;
 const TIME_TOLERANCE_FS: f64 = 1_000.0;
 const TIMEOUT: Duration = Duration::from_secs(30);
-const REQUIRE_NGSPICE: &str = "COSIM_BRIDGE_REQUIRE_NGSPICE";
 const PINNED_ORACLE: &str = "ngspice-47";
 
 fn capacitance_f(tau_fs: f64) -> f64 {
@@ -229,29 +228,12 @@ fn last_sample(engine: &mut NgspiceEngine) -> Sample {
     last.expect("a sample at the landing")
 }
 
+/// Whether the `ngspice` on the path is the pinned release, printing its
+/// banner when it is. The shared policy of `oracle::required_ngspice` decides
+/// whether without it an ordinary run skips or, under
+/// `COSIM_BRIDGE_REQUIRE_NGSPICE`, fails.
 fn pinned_ngspice() -> bool {
-    let probed =
-        probe("ngspice", &["--version"], TIMEOUT).unwrap_or_else(|error| panic!("{error}"));
-    let skip = match &probed {
-        None => "ngspice is not installed".to_owned(),
-        Some(banner) if banner.contains(PINNED_ORACLE) => {
-            eprintln!("ngspice version: {}", banner.trim());
-            return true;
-        }
-        Some(banner) => format!(
-            "the ngspice on the path is not {PINNED_ORACLE}, the pinned release, but {}",
-            banner
-                .lines()
-                .find(|line| line.contains("ngspice-"))
-                .unwrap_or("an ngspice of an unknown version")
-                .trim_start_matches(['*', ' '])
-        ),
-    };
-    if std::env::var_os(REQUIRE_NGSPICE).is_some_and(|value| !value.is_empty()) {
-        panic!("{skip}: {REQUIRE_NGSPICE} is set, so the live engine cannot run");
-    }
-    eprintln!("skipped: {skip}");
-    false
+    required_ngspice(Some(PINNED_ORACLE), TIMEOUT, "the live engine cannot run").is_some()
 }
 
 #[test]

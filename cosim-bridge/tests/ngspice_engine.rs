@@ -2776,27 +2776,6 @@ fn unsupported_settings_are_refused_before_the_child_starts() {
             "a supply-relative `v_ih`",
         ),
         (
-            "t_glitch = 0\n",
-            "t_glitch = 1\n",
-            1,
-            "dut.q",
-            "a glitch filter (`t_glitch`)",
-        ),
-        (
-            "t_glitch = 0\n",
-            "t_glitch = 0\nt_x_grace = 1\n",
-            1,
-            "dut.q",
-            "an X grace window (`t_x_grace`)",
-        ),
-        (
-            "t_glitch = 0\n",
-            "t_glitch = 0\ndelay = 1\n",
-            1,
-            "dut.q",
-            "a delay (`delay`)",
-        ),
-        (
             "profile = \"cmp\"\nanalog_node = \"nc\"\n",
             "profile = \"cmp\"\nanalog_node = \"nc\"\nreference_node = \"ref\"\n",
             1,

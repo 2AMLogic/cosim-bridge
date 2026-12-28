@@ -618,6 +618,40 @@ impl Boundary {
         }
     }
 
+    /// Sample the receiver of input `input` alone, at `at_fs` with `v_in`,
+    /// and return the level it holds. For an engine that locates each
+    /// receiver's regions itself, where two receivers on one node can be
+    /// sampled with different voltages.
+    pub(crate) fn sample_input(
+        &mut self,
+        input: usize,
+        at_fs: u64,
+        v_in: f64,
+        supply: Supply,
+    ) -> Result<Logic, Error> {
+        let Some(&module) = self.input_modules.get(input) else {
+            return Err(Error::UnknownInput(input));
+        };
+        let sample = Sample {
+            v_in,
+            v_dd: supply.v_dd,
+            v_ss: supply.v_ss,
+        };
+        match &mut self.modules[module] {
+            Module::E2l(receiver) => {
+                receiver
+                    .sample(at_fs, sample, |_, _| {})
+                    .map_err(Error::Receiver)?;
+                Ok(receiver.output())
+            }
+            Module::Bidir(pin) => {
+                pin.sample(at_fs, sample, |_, _| {})?;
+                Ok(pin.output())
+            }
+            Module::L2e(_) => unreachable!("an input is never a driver"),
+        }
+    }
+
     /// Run every receiver to `at_fs` without a sample, so each timer that
     /// expires by then changes its level there, as [`E2lReceiver::advance_to`]
     /// and [`Bidir::advance_to`] do.

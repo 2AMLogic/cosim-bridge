@@ -113,7 +113,8 @@
 
 use crate::connect::Logic;
 use crate::scheduler::{
-    AnalogEngine, AnalogResult, AnalogStep, DigitalEngine, DigitalStatus, StopReason,
+    AnalogEngine, AnalogResult, AnalogStep, DigitalEngine, DigitalFailure, DigitalStatus,
+    StopReason,
 };
 use std::collections::BTreeSet;
 use std::fmt;
@@ -1069,7 +1070,8 @@ pub struct RecordingDigital<D> {
 impl<D: DigitalEngine + DigitalProbe> RecordingDigital<D> {
     /// Start recording `inner` at tick 0. `outputs` and `inputs` name the
     /// boundary bits in vector order. Outputs start at the level the engine
-    /// drives now and inputs at X, until the analog side drives them.
+    /// drives now and inputs at X, until the analog side drives them. The
+    /// inner engine's failure reaches the coordinator through it unchanged.
     pub fn new(inner: D, outputs: &[&str], inputs: &[&str]) -> Result<Self, Error> {
         let levels = inner.outputs();
         if levels.len() != outputs.len() {
@@ -1189,6 +1191,10 @@ impl<D: DigitalEngine + DigitalProbe> DigitalEngine for RecordingDigital<D> {
 
     fn outputs(&self) -> Vec<Logic> {
         self.inner.outputs()
+    }
+
+    fn failure(&mut self) -> Option<DigitalFailure> {
+        self.inner.failure()
     }
 }
 
@@ -1787,6 +1793,55 @@ mod tests {
             body,
             "#0\n$dumpvars\nz!\nx\"\nb00 #\n$end\n\
              #15\n1\"\nb01 #\n1!\nx\"\nb10 #\nx!\n#20\n"
+        );
+    }
+
+    /// An engine that fails its first settle after tick zero.
+    #[derive(Default)]
+    struct Failing(Option<DigitalFailure>);
+
+    impl DigitalEngine for Failing {
+        fn next_event_fs(&self) -> Option<u64> {
+            None
+        }
+
+        fn run_until(&mut self, until_fs: u64, _: impl FnMut(u64)) -> DigitalStatus {
+            if until_fs > 0 {
+                self.0 = Some(DigitalFailure {
+                    kind: crate::scheduler::DigitalFailureKind::Timeout,
+                    tick_fs: until_fs,
+                    diagnosis: "no reply".to_owned(),
+                });
+            }
+            DigitalStatus::Running
+        }
+
+        fn drive_inputs(&mut self, _: u64, _: &[Logic]) {}
+
+        fn outputs(&self) -> Vec<Logic> {
+            vec![Logic::Z]
+        }
+
+        fn failure(&mut self) -> Option<DigitalFailure> {
+            self.0.clone()
+        }
+    }
+
+    impl DigitalProbe for Failing {}
+
+    #[test]
+    fn the_inner_engines_failure_passes_through_the_recorder() {
+        let mut digital = RecordingDigital::new(Failing::default(), &["y"], &["a"]).unwrap();
+        digital.run_until(0, |_| {});
+        assert_eq!(digital.failure(), None);
+        digital.run_until(3, |_| {});
+        assert_eq!(
+            digital.failure(),
+            Some(DigitalFailure {
+                kind: crate::scheduler::DigitalFailureKind::Timeout,
+                tick_fs: 3,
+                diagnosis: "no reply".to_owned(),
+            })
         );
     }
 

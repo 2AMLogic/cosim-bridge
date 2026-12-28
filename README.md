@@ -11,7 +11,11 @@ writes a time-aligned VCD, SPICE rawfile and run-metadata sidecar, and a
 TOML/JSON partition manifest parser with an electrical-rule validator. A binder
 (`cosim_bridge::boundary`) turns an accepted manifest into the connect modules
 of a working boundary, checked against the digital ports and analog nodes of a
-run. The simulator adapters are planned.
+run. The first simulator adapter is in: `cosim_bridge::iverilog` runs a Verilog
+design in Icarus Verilog as the digital engine, compiling a testbench around it
+and exchanging commands and replies with a separate `vvp` process over pipes,
+on a polling lattice that keeps the coordinator from stepping past an output
+change. The analog adapters and the `iapyx` adapter are planned.
 
 The workspace also holds `cosim-bridge-wasm`, an unpublished WASI runner that
 drives an in-crate test plant for the browser workbench in [`site/`](site/).

@@ -15,8 +15,9 @@ runs ([`README.md` §Correctness](README.md#correctness)). That is the target,
 not the present state: [Where it stands](#where-it-stands) records how much of
 it runs today.
 
-Status as of 2026-12-27, `main` @ `a07947e`, with the ngspice check of #82 and
-the Icarus Verilog check of #85 applied.
+Status as of 2026-12-28, `main` @ `db93e01`, with the ngspice checks of #82 and
+#88, the Icarus Verilog check of #85 and the Icarus Verilog adapter of #90
+applied.
 This file orders the work. It is not the evidence: the plan of record is
 [`README.md`](README.md), the licence rules are in
 [`CONTRIBUTING.md`](CONTRIBUTING.md), and the proof that something works is the
@@ -73,10 +74,25 @@ The README plan has five items. Against them:
   digital ports and analog nodes of a run in the same diagnostic form, and
   fixes the order and trace names of the two boundary vectors (#42). The
   parent issue #3 is closed.
-- **Item 4, simulator adapters: not started, and no issue exists.**
-  `cosim-bridge-wasm` binds manifests to an in-crate test plant for the browser
-  workbench in [`site/`](site/); it is not an adapter for `iapyx` or
-  `capsaicin`.
+- **Item 4, simulator adapters: started.** `cosim_bridge::iverilog`
+  ([`cosim-bridge/src/iverilog.rs`](cosim-bridge/src/iverilog.rs)) runs a
+  Verilog design in Icarus Verilog as the digital engine: it compiles a
+  generated testbench around the design with `iverilog`, starts a separate
+  `vvp`, and settles each tick with one command and one reply over pipes,
+  taking its bit tables from the binder. A caller-chosen polling lattice is
+  what it promises the coordinator as its next event; a design output change
+  that falls between lattice ticks, a `$finish` the coordinator cannot
+  honour, a silent exit and a timeout are typed failures that end the run
+  before anything stale is published. Since #90,
+  [`cosim-bridge/tests/iverilog_engine.rs`](cosim-bridge/tests/iverilog_engine.rs)
+  runs the switched RC with its drive from Verilog, the relaxation
+  oscillator with its inverter in Verilog (period against the same closed
+  form and bound as the Rust inverter), a register's sampling edge, a pulse
+  between poll points, four states and bit order through the manifest
+  binder, byte-identical bundles, and every failure. The adapters for
+  `capsaicin`, `ngspice` and `iapyx` are not started, and no issue exists
+  for them; `cosim-bridge-wasm` binds manifests to an in-crate test plant
+  for the browser workbench in [`site/`](site/), which is not one either.
 - **Item 5, trace multiplexer: done.** `cosim_bridge::trace` records a
   coordinator run and writes a `(trace.vcd, trace.raw, summary.json)` bundle
   under a versioned sidecar schema (#35, closed), taking its signal names from
@@ -89,21 +105,23 @@ Two things on `main` lag this state and should be read with care:
 - The differential checks CI exercises are the three switched-RC fixtures
   and the relaxation oscillator against `ngspice` (#82, #88) and the digital
   events of a hysteretic receiver behind the coordinator against Icarus
-  Verilog (#85); the adapters of plan item 4 have no oracle yet. The rawfile
+  Verilog (#85); the Icarus Verilog adapter (#90) is checked against the
+  same closed forms, not against another simulator. The rawfile
   read-back in `tests/trace.rs` runs on CI's `ngspice` but is not required
   there. [`docs/specs/`](docs/specs/README.md) holds no specification yet,
   and the `docs/sources.md` that `CONTRIBUTING.md` names does not exist.
 
 ## Now
 
-Nothing is in flight. #82, the required `ngspice` comparison of the
-switched-RC fixtures in CI, closed with its pull request.
+Nothing is in flight. #90, the Icarus Verilog adapter, closes with its pull
+request; #91, the analog-side adapter, is independent of it.
 
 ## Next
 
-- **Plan item 4, in-process and IPC adapters for `iapyx` and `capsaicin`, plus
-  black-box external simulator adapters.** The next item of the README plan.
-  It has no issue yet, and its scope and order are open question 2 below.
+- **Plan item 4, the remaining adapters:** in-process and IPC adapters for
+  `iapyx` and `capsaicin`, and a black-box `ngspice` adapter. The digital
+  side has its black-box adapter (#90); the analog side is #91's. The others
+  have no issue yet, and their scope and order are open question 2 below.
   Interchange formats are to be coordinated with the sibling projects rather
   than invented here
   ([`CLAUDE.md` §Rules for this repo](CLAUDE.md#rules-for-this-repo),
@@ -141,7 +159,7 @@ Only what the repository already rules out:
 ## Open direction questions
 
 1. Settled for now: #1 closed on a conservative lockstep coordinator (#7), and checkpoint rollback stays optional for an engine that offers it. If the README's broader rollback goal is still wanted, it needs its own issue.
-2. Plan item 4 (adapters for `iapyx`, `capsaicin` and black-box external simulators) has no issue. Which adapter comes first, in-process or IPC?
+2. Plan item 4: the black-box Icarus Verilog adapter is in (#90) and the analog-side adapter is #91. Which of the remaining adapters, `iapyx`, `capsaicin` or black-box `ngspice`, comes next, in-process or IPC?
 3. Settled by #82, #85 and #88: CI builds the pinned ngspice-47 from its release tarball, installs `iverilog`, and requires the three switched-RC comparisons and the relaxation oscillator's against the former and the receiver comparison against the latter, so both oracles the README names run as required gates. #88 moved CI to the oscillator's pin, ngspice-47, rather than the pin to the distribution's ngspice-42, which chatters on that deck. Still open: whether the rawfile read-back in `tests/trace.rs` becomes required too.
 4. `CLAUDE.md` refers to "CLI and library query/report surfaces", but the README plan describes a library only. Is a command-line front end planned, and if so where does it fall in the order?
 5. The crate is at version `0.0.0` and its manifest still calls it a placeholder release. What state of the plan constitutes a first published release?

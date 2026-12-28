@@ -47,10 +47,12 @@
 //!    tick is reported with it, even one that has left the threshold again.
 //!
 //! A verified time stop is committed at the tick that was asked for. A
-//! crossing is dated at the ceiling of its interpolated time, with no
-//! allowance below it. Where the child's `f64` time in seconds cannot
-//! resolve a tick (a crossing past about `5.6e14` fs, a horizon past `2^52`
-//! fs) the advance fails with [`Error::TimingPrecision`].
+//! crossing is dated at the ceiling of its interpolated time. A strict
+//! rise starts at the first tick strictly after the interpolated root. If
+//! that tick precedes the proposal's observed rise, replay must confirm
+//! the rise before committing it. Where the child's `f64` time in seconds
+//! cannot resolve a tick (a crossing past about `5.6e14` fs, a horizon
+//! past `2^52` fs) the advance fails with [`Error::TimingPrecision`].
 //!
 //! A replay costs the whole committed history, so the engine
 //! is conservative ([`AnalogEngine::checkpoint`] is `None`) and the
@@ -115,13 +117,15 @@
 //! [`Comparator`] of the `Drive` path gives equality to the high side.
 //! Initialisation and updates go through the boundary, so they follow the
 //! binder's bit order. Every node of the list given to the engine is a
-//! sample column, its voltage at its index.
+//! sample column, its voltage at its index. SPICE ground (`0`) has a
+//! constant 0 V column.
 //!
 //! The generated identifiers are `Vcb<i>`, `Rcb<i>` and the internal node
-//! `cbn<i>`, `i` the index in the output vector. They are reserved: a
-//! netlist, or a node of the boundary, that names one in any case is
-//! refused with [`Error::ReservedIdentifier`] before the child starts. A
-//! netlist brought in by `.include` is not read, so it is not checked.
+//! `cbn<i>`, `i` the index in the output vector. Their top-level element
+//! and node names are reserved case-insensitively, and a clash is refused
+//! with [`Error::ReservedIdentifier`]. A deck with generated drivers must
+//! be self-contained. External include and library directives in that
+//! deck return [`Error::UnsupportedDeckLine`] before the child starts.
 //!
 //! The supported subset of the manifest is what the adapter can make the
 //! child do: drivers without ramps (`t_rise = t_fall = 0`) and without load
@@ -150,7 +154,7 @@ use crate::connect::Logic;
 use crate::manifest::{Binding, E2lProfile, Manifest, Profile};
 use crate::scheduler::{commit_tick, AnalogEngine, AnalogResult, AnalogStep, Crossing};
 use crate::trace::{AnalogProbe, Quantity};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{self, Write};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -235,8 +239,8 @@ pub enum Error {
         /// What the operating system said.
         message: String,
     },
-    /// The netlist holds a line the engine owns: an analysis, or a control
-    /// block that would run commands of its own.
+    /// The netlist holds an analysis, control block, or an external
+    /// include or library directive alongside generated drivers.
     UnsupportedDeckLine {
         /// The line.
         line: String,
@@ -378,7 +382,7 @@ impl fmt::Display for Error {
         match self {
             Self::Spawn { program, message } => write!(f, "{program} could not start: {message}"),
             Self::UnsupportedDeckLine { line } => {
-                write!(f, "the netlist holds a line the engine owns: {line}")
+                write!(f, "the adapter cannot load this netlist line: {line}")
             }
             Self::InvalidParameter { parameter } => write!(f, "invalid parameter {parameter}"),
             Self::IntervalTooShort {
@@ -831,11 +835,11 @@ impl NgspiceEngine {
     /// same order, as [`Boundary::bind`](crate::boundary::Boundary::bind)
     /// was given: a [`Signal`](crate::boundary::Signal) names its node by
     /// its index in it, and every node is a sample column, its voltage at
-    /// its index. The netlist is as [`Self::spawn`] takes it, and must not
-    /// name the generated identifiers. What the path does not implement is
-    /// refused with [`Error::UnsupportedBinding`] before the child starts;
-    /// the nodes are checked against the circuit at the first
-    /// initialisation, as on the other path.
+    /// its index. When the adapter generates drivers, it takes a
+    /// self-contained netlist and reserves its generated top-level names.
+    /// Unsupported bindings return [`Error::UnsupportedBinding`] before
+    /// the child starts. The nodes are checked against the circuit at the
+    /// first initialisation, as on the other path.
     pub fn from_manifest(
         program: &str,
         netlist: &str,
@@ -886,7 +890,9 @@ impl NgspiceEngine {
                 pin
             })
             .collect();
-        reserve(netlist, &pins, nodes)?;
+        let checked_deck = (!pins.is_empty())
+            .then(|| manifest_deck(netlist, &pins, nodes))
+            .transpose()?;
         let supplies = manifest
             .supply_domains
             .iter()
@@ -938,7 +944,7 @@ impl NgspiceEngine {
             .collect::<String>();
         Self::start(
             program,
-            netlist,
+            checked_deck.as_deref().unwrap_or(netlist),
             &generated,
             Coupling::Bits(Box::new(BitsDrive {
                 boundary,
@@ -1258,7 +1264,9 @@ impl NgspiceEngine {
             // spoils its own line alone, and the others still answer.
             batch.push_str(&format!("print time[{index}]\n"));
             for column in &self.columns {
-                batch.push_str(&format!("print v({column})[{index}]\n"));
+                if column != "0" {
+                    batch.push_str(&format!("print v({column})[{index}]\n"));
+                }
             }
         }
         let lines = self.exchange(&batch)?;
@@ -1311,7 +1319,7 @@ impl NgspiceEngine {
             end = start;
         }
         let mut changed = Vec::new();
-        for (index, mut state) in self.comparators.iter().copied().enumerate() {
+        for (index, mut state) in self.variable_comparators() {
             let mut crossed = false;
             for point in &points {
                 if point.time_fs <= from_fs as f64 || point.is_at(from_fs) {
@@ -1527,14 +1535,21 @@ impl NgspiceEngine {
     /// Every comparator that has reached an armed threshold at `point`,
     /// with that threshold and the level it gives.
     fn reached(&self, point: &Point) -> Vec<(usize, f64, Logic)> {
-        self.comparators
-            .iter()
-            .enumerate()
+        self.variable_comparators()
             .filter_map(|(index, comparator)| {
                 let (threshold, level) = comparator.reached(point.volts[comparator.column])?;
                 Some((index, threshold, level))
             })
             .collect()
+    }
+
+    /// Ground's receiver is initialized from 0 V and can never cross.
+    fn variable_comparators(&self) -> impl Iterator<Item = (usize, ComparatorState)> + '_ {
+        self.comparators
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, comparator)| self.columns[comparator.column] != "0")
     }
 
     /// Date each crossing of `reached` between `before` and `now`, on the
@@ -1548,8 +1563,9 @@ impl NgspiceEngine {
         from_fs: u64,
     ) -> Result<(u64, Vec<(usize, Logic)>), Error> {
         let mut ticks = Vec::with_capacity(reached.len());
-        for &(index, threshold, _) in reached {
-            let column = self.comparators[index].column;
+        for &(index, threshold, level) in reached {
+            let comparator = &self.comparators[index];
+            let column = comparator.column;
             let (t0, v0) = (before.time_fs, before.volts[column]);
             let (t1, v1) = (now.time_fs, now.volts[column]);
             if v0 == v1 || !(v1 - v0).is_finite() {
@@ -1571,7 +1587,13 @@ impl NgspiceEngine {
                     at_fs: ceiling_tick(time_fs),
                 });
             }
-            let tick_fs = ceiling_tick(time_fs);
+            // A strict rise is still low at equality. Its first candidate
+            // tick is the first one strictly after the interpolated root.
+            let tick_fs = if comparator.strict_rise && level == Logic::One {
+                time_fs.floor() as u64 + 1
+            } else {
+                ceiling_tick(time_fs)
+            };
             ticks.push(tick_fs.max(from_fs.saturating_add(1)).min(now.tick_fs()));
         }
         let tick_fs = ticks.iter().copied().min().expect("a reached comparator");
@@ -1621,7 +1643,7 @@ impl NgspiceEngine {
     /// replayed to when the proposal passed it.
     fn propose(&mut self, from_fs: u64, until_fs: u64) -> Result<AnalogStep, Error> {
         let mut batch = format!("delete all\nstop when time = {until_fs}f\n");
-        for comparator in &self.comparators {
+        for (_, comparator) in self.variable_comparators() {
             let node = &self.columns[comparator.column];
             for (threshold, level) in comparator.armed() {
                 batch.push_str(&format!(
@@ -1668,21 +1690,55 @@ impl NgspiceEngine {
             0 | 1 => None,
             _ => self.read_point(count - 2)?,
         };
-        let Some(before) = before else {
+        let Some(mut before) = before else {
             return Err(Error::Protocol {
                 message: "the child has no point before its landing".to_owned(),
             });
         };
-        let (tick_fs, mut set) = self.landing(&reached, &before, &now, from_fs)?;
-        if now.is_at(tick_fs) {
-            return Ok(self.commit(now, tick_fs, &set));
+        // Leave a step of margin because replay may step differently near
+        // the stop. Use the original lookback when retrying a landing.
+        let quiet_fs = before.time_fs - self.options.max_step_fs as f64;
+        let mut lower_tick = from_fs;
+        loop {
+            let (tick_fs, mut set) = self.landing(&reached, &before, &now, lower_tick)?;
+            if now.is_at(tick_fs) {
+                return Ok(self.commit(now, tick_fs, &set));
+            }
+            let exact = self.replay_to(tick_fs)?;
+            // Before the proposal's observed point, a strict rise needs
+            // evidence from the replay. Interpolation alone can predict
+            // a tick whose solved voltage is still at or below equality.
+            if tick_fs < now.tick_fs() {
+                set.retain(|&(index, level)| {
+                    !(level == Logic::One && self.comparators[index].strict_rise)
+                });
+            }
+            // The replay can show additional crossings and can include a
+            // return across a threshold before the landing.
+            for (index, level) in self.transitions(from_fs, quiet_fs)? {
+                match set.iter_mut().find(|(member, _)| *member == index) {
+                    Some(member) => member.1 = level,
+                    None => set.push((index, level)),
+                }
+            }
+            if !set.is_empty() || tick_fs == until_fs {
+                set.sort_by_key(|&(index, _)| index);
+                return Ok(self.commit(exact, tick_fs, &set));
+            }
+            // No crossing by this tick. Refine the bracket against the
+            // original proposal point, without publishing a quiet stop.
+            before = exact;
+            lower_tick = tick_fs;
         }
+    }
+
+    /// Replay the committed history and verify the requested time stop.
+    fn replay_to(&mut self, tick_fs: u64) -> Result<Point, Error> {
         self.replay()?;
-        let resume = format!("delete all\nstop when time = {tick_fs}f\nresume\n");
-        self.exchange(&resume)?;
-        let Some(exact) = self.last_point()? else {
-            return Err(self.solver_stopped());
-        };
+        self.exchange(&format!(
+            "delete all\nstop when time = {tick_fs}f\nresume\n"
+        ))?;
+        let exact = self.last_point()?.ok_or_else(|| self.solver_stopped())?;
         if !exact.is_at(tick_fs) {
             return Err(Error::Protocol {
                 message: format!(
@@ -1691,19 +1747,7 @@ impl NgspiceEngine {
                 ),
             });
         }
-        // The child stopped at the first threshold it reached. Others may
-        // cross, and even cross back, between there and the tick: the points
-        // up to the tick complete the set and give the levels.
-        // A step of margin: the replay may step differently near its stop.
-        let quiet_fs = before.time_fs - self.options.max_step_fs as f64;
-        for (index, level) in self.transitions(from_fs, quiet_fs)? {
-            match set.iter_mut().find(|(member, _)| *member == index) {
-                Some(member) => member.1 = level,
-                None => set.push((index, level)),
-            }
-        }
-        set.sort_by_key(|&(index, _)| index);
-        Ok(self.commit(exact, tick_fs, &set))
+        Ok(exact)
     }
 }
 
@@ -1857,48 +1901,237 @@ fn claims(binding: &Binding, port: &str, bit: Option<u32>) -> bool {
     }
 }
 
-/// Refuse a netlist, or a node of the boundary, that uses an identifier the
-/// drivers generate. The child folds case, so a spelling that differs in
-/// case alone is the same element or node to it. The netlist's tokens are
-/// taken apart on whitespace and the punctuation of its expressions; a name
-/// that merely contains a generated one, such as `vcb01` or `x1.cbn0`, is
-/// another name.
-fn reserve(netlist: &str, pins: &[Pin], nodes: &[impl AsRef<str>]) -> Result<(), Error> {
-    let names: Vec<&str> = pins
-        .iter()
-        .flat_map(|pin| [&pin.source, &pin.resistor, &pin.node])
-        .map(String::as_str)
-        .collect();
-    let uses = |token: &str| {
-        names
-            .iter()
-            .copied()
+/// Validate the same cards that will be sent to the child. ngspice folds
+/// case and expands continuations and subcircuits before solving the deck.
+fn manifest_deck(netlist: &str, pins: &[Pin], nodes: &[impl AsRef<str>]) -> Result<String, Error> {
+    let node_name = |token: &str| {
+        pins.iter()
+            .map(|pin| pin.node.as_str())
+            .find(|name| name.eq_ignore_ascii_case(token))
+    };
+    let element_name = |token: &str| {
+        pins.iter()
+            .flat_map(|pin| [pin.source.as_str(), pin.resistor.as_str()])
             .find(|name| name.eq_ignore_ascii_case(token))
     };
     for node in nodes {
-        if let Some(identifier) = uses(node.as_ref()) {
+        if let Some(identifier) = node_name(node.as_ref()) {
             return Err(Error::ReservedIdentifier {
                 identifier: identifier.to_owned(),
                 line: format!("analog node {}", node.as_ref()),
             });
         }
     }
+
+    let mut cards: Vec<String> = Vec::new();
     for raw in netlist.lines().skip(1) {
-        let line = raw.trim();
+        let line = raw.split(['$', ';']).next().unwrap_or("");
+        let line = line.split("//").next().unwrap_or("").trim();
         if line.is_empty() || line.starts_with('*') {
             continue;
         }
-        if let Some(identifier) = line
-            .split(|c: char| c.is_whitespace() || "(),=;@[]{}".contains(c))
-            .find_map(uses)
-        {
-            return Err(Error::ReservedIdentifier {
-                identifier: identifier.to_owned(),
-                line: line.to_owned(),
-            });
+        if let (Some(rest), Some(previous)) = (line.strip_prefix('+'), cards.last_mut()) {
+            previous.push(' ');
+            previous.push_str(rest.trim_start());
+        } else {
+            cards.push(line.to_owned());
         }
     }
-    Ok(())
+
+    let names: Vec<String> = cards.iter().map(|line| deck_names(line)).collect();
+    let models: BTreeSet<String> = names
+        .iter()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            if !fields.next()?.eq_ignore_ascii_case(".model") {
+                return None;
+            }
+            fields.next().map(str::to_ascii_lowercase)
+        })
+        .collect();
+    let mut depth = 0usize;
+    // The loader replaces the title. A blank first line still reserves it.
+    let mut deck = String::from("\n");
+    for (line, card) in cards.into_iter().zip(names) {
+        let keyword = card.split_whitespace().next().unwrap_or("");
+        let lower = keyword.to_ascii_lowercase();
+        // The child recognizes .inc and .lib by prefix. Check these even
+        // inside subcircuits, where an external deck could declare globals.
+        if lower.starts_with(".inc") || lower.starts_with(".lib") || is_owned_line(&card) {
+            return Err(Error::UnsupportedDeckLine { line });
+        }
+        let identifier = match lower.as_str() {
+            ".subckt" => {
+                depth += 1;
+                None
+            }
+            ".ends" => {
+                depth = depth.saturating_sub(1);
+                None
+            }
+            ".global" => card
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .skip(1)
+                .find_map(node_name),
+            _ if depth > 0 => None,
+            _ => {
+                let fields: Vec<&str> = card
+                    .split(|c: char| c.is_whitespace() || "(),[]".contains(c))
+                    .filter(|field| !field.is_empty())
+                    .collect();
+                reserved_on_card(&fields, &models, node_name, element_name)
+                    .or_else(|| reserved_reference(&card, node_name, element_name))
+            }
+        };
+        if let Some(identifier) = identifier {
+            return Err(Error::ReservedIdentifier {
+                identifier: identifier.to_owned(),
+                line,
+            });
+        }
+        deck.push_str(&line);
+        deck.push('\n');
+    }
+    Ok(deck)
+}
+
+/// Inspect the names seen after shell quoting and escapes are removed.
+/// Keep the original card for the child, including any quoted expressions.
+fn deck_names(card: &str) -> String {
+    let mut names = String::with_capacity(card.len());
+    let mut chars = card.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => names.extend(chars.next()),
+            '\'' | '"' => {}
+            _ => names.push(c),
+        }
+    }
+    names
+}
+
+/// Check declaration names and positional terminals. Parameter and model
+/// names can use the same spelling as an element or node.
+fn reserved_on_card<'a>(
+    fields: &[&str],
+    models: &BTreeSet<String>,
+    node_name: impl Fn(&str) -> Option<&'a str>,
+    element_name: impl Fn(&str) -> Option<&'a str>,
+) -> Option<&'a str> {
+    let (element, args) = fields.split_first()?;
+    if let Some(name) = element_name(element) {
+        return Some(name);
+    }
+    let kind = element.as_bytes().first()?.to_ascii_lowercase();
+    let terminals = match kind {
+        b'f' | b'h' | b'w' => {
+            let (start, count) = controlled_source_inputs(args);
+            if let Some(name) = args
+                .iter()
+                .skip(start)
+                .take(count)
+                .find_map(|arg| element_name(arg))
+            {
+                return Some(name);
+            }
+            2
+        }
+        b'e' | b'g' => {
+            let control = args.get(2).copied().unwrap_or("");
+            if control.contains('=')
+                || ["value", "table", "laplace", "vol", "cur"]
+                    .iter()
+                    .any(|keyword| control.eq_ignore_ascii_case(keyword))
+            {
+                2
+            } else {
+                // Each controlling voltage contributes a terminal pair.
+                let (start, count) = controlled_source_inputs(args);
+                start.saturating_add(count.saturating_mul(2))
+            }
+        }
+        b'r' | b'c' | b'l' | b'v' | b'i' | b'b' => 2,
+        b't' | b'o' | b's' => 4,
+        b'u' => 3,
+        // The model follows the terminals. For devices with optional
+        // terminals, locate it after the required terminals.
+        b'd' | b'j' | b'z' | b'q' | b'm' | b'p' | b'y' => {
+            let required = match kind {
+                b'd' => 2,
+                b'j' | b'z' | b'q' => 3,
+                b'm' => 4,
+                _ => 0,
+            };
+            args.iter()
+                .rposition(|arg| models.contains(&arg.to_ascii_lowercase()))
+                .filter(|index| *index >= required)
+                .unwrap_or(required)
+        }
+        // A subcircuit instance or code model ends its terminal list with
+        // the subcircuit or model name, before any named parameters.
+        b'x' | b'a' => args
+            .iter()
+            .enumerate()
+            .position(|(i, arg)| {
+                arg.contains('=')
+                    || arg.eq_ignore_ascii_case("params:")
+                    || args.get(i + 1).is_some_and(|next| next.starts_with('='))
+            })
+            .unwrap_or(args.len())
+            .saturating_sub(1),
+        b'.' if element.eq_ignore_ascii_case(".connect") => args.len(),
+        _ => 0,
+    };
+    // POLY's dimension and keyword are part of the control declaration,
+    // while code model terminals can have a leading inversion marker.
+    args.iter()
+        .take(terminals)
+        .find_map(|arg| node_name(arg.trim_start_matches('~')))
+}
+
+/// Position and number of controlling inputs, including the POLY form.
+fn controlled_source_inputs(args: &[&str]) -> (usize, usize) {
+    if args
+        .get(2)
+        .is_some_and(|arg| arg.eq_ignore_ascii_case("poly"))
+    {
+        (4, args.get(3).and_then(|n| n.parse().ok()).unwrap_or(0))
+    } else {
+        (2, 1)
+    }
+}
+
+/// Voltage expressions refer to nodes, while current expressions and
+/// device parameter lookups refer to elements.
+fn reserved_reference<'a>(
+    line: &str,
+    node_name: impl Fn(&str) -> Option<&'a str>,
+    element_name: impl Fn(&str) -> Option<&'a str>,
+) -> Option<&'a str> {
+    let separator = |c: char| !c.is_ascii_alphanumeric() && !"_.#".contains(c);
+    for (index, marker) in line.match_indices(['@', '(']) {
+        let tail = &line[index + 1..];
+        let name = if marker == "@" {
+            element_name(tail.split(separator).next().unwrap_or(""))
+        } else {
+            let function = line[..index].trim_end().rsplit(separator).next()?;
+            let Some((args, _)) = tail.split_once(')') else {
+                continue;
+            };
+            let mut args = args.split(|c: char| c.is_whitespace() || c == ',');
+            if function.eq_ignore_ascii_case("v") {
+                args.find_map(&node_name)
+            } else if function.eq_ignore_ascii_case("i") {
+                args.find_map(&element_name)
+            } else {
+                None
+            }
+        };
+        if name.is_some() {
+            return name;
+        }
+    }
+    None
 }
 
 fn seconds(tick_fs: u64) -> f64 {
@@ -1951,6 +2184,11 @@ fn parse_point(lines: &[String], columns: &[String], index: usize) -> Result<Opt
     }
     let mut volts = Vec::with_capacity(columns.len());
     for column in columns {
+        if column == "0" {
+            // SPICE ground has no solution vector.
+            volts.push(0.0);
+            continue;
+        }
         match value(&format!("v({column})"))? {
             Some(volts_at_node) if volts_at_node.is_finite() => volts.push(volts_at_node),
             Some(volts_at_node) => {

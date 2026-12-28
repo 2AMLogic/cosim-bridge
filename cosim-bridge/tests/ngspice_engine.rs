@@ -1698,6 +1698,62 @@ fn a_driver_can_follow_a_receiver_in_the_node_list() {
 }
 
 #[test]
+fn ground_is_sampled_in_node_order_at_initialization_and_on_replay() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let toml = document(
+        &format!(
+            "{}{}{}",
+            driver_toml("push", 1000.0, 1000.0, "mid_rail"),
+            receiver_toml("cmp", 0.5, 0.5),
+            receiver_toml("ground", 0.0, 0.0)
+        ),
+        &format!(
+            "{}{}{}",
+            binding_toml("dut.d", "l2e", "push", "n"),
+            binding_toml("dut.q", "e2l", "cmp", "p"),
+            binding_toml("dut.g", "e2l", "ground", "0")
+        ),
+    );
+    let ports = [
+        port("dut.d", PortDirection::Output, 1),
+        port("dut.q", PortDirection::Input, 1),
+        port("dut.g", PortDirection::Input, 1),
+    ];
+    let mut engine = from_manifest(
+        "ngspice",
+        "Ground and moving node\nRload n 0 1k\nVp p 0 PWL(0 0 2p 1)",
+        &toml,
+        &ports,
+        &["n", "0", "p"],
+        Options {
+            max_step_fs: 5,
+            ..options(2000)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        engine.variables()[1],
+        ("v(0)".to_owned(), Quantity::Voltage)
+    );
+    engine.try_initialize(&[Logic::One]).unwrap();
+    let initial = last_sample(&mut engine);
+    assert!((initial.volts[0] - 0.5).abs() < 1e-12);
+    assert_eq!(initial.volts[1..], [0.0, 0.0]);
+    assert_eq!(engine.comparator_levels(), [Logic::Zero, Logic::Zero]);
+
+    let step = engine.try_advance(0, 2000).unwrap();
+    assert_eq!(step.reached_fs, 1001);
+    assert_eq!(step.crossings.len(), 1);
+    assert_eq!(step.crossings[0].comparator, 0);
+    assert_eq!(engine.comparator_levels(), [Logic::One, Logic::Zero]);
+    assert_eq!(last_sample(&mut engine).volts[1], 0.0);
+    assert!(engine.statistics().replays > 0);
+    assert_eq!(engine.statistics().replay_mismatches, 0);
+}
+
+#[test]
 fn a_boundary_with_an_out_of_range_supply_domain_is_refused_before_spawn() {
     let manifest = accepted(&document(
         &receiver_toml("cmp", 0.5, 0.5),
@@ -2481,11 +2537,8 @@ fn the_x_policies_reach_the_drivers() {
     engine.shutdown(Duration::from_secs(5)).unwrap();
 }
 
-/// The generated identifiers `Vcb0`, `Rcb0` and `cbn0` are reserved: a
-/// netlist that names one, in any case and anywhere a token of it appears,
-/// is refused before the child starts, naming the identifier and the line;
-/// a name that merely contains one is another name, a comment is not the
-/// circuit, and the title is not read as one.
+/// Only uses of generated identifiers in the same scope and namespace
+/// collide, including spellings that differ only in case.
 #[test]
 fn generated_identifiers_are_reserved() {
     let toml = document(
@@ -2509,17 +2562,42 @@ fn generated_identifiers_are_reserved() {
     for (netlist, identifier, line) in [
         ("Clash\nVcb0 x 0 1\nC1 nc 0 1p", "Vcb0", "Vcb0 x 0 1"),
         ("Clash\nR1 CBN0 0 1k\nC1 nc 0 1p", "cbn0", "R1 CBN0 0 1k"),
+        (
+            "Clash\nR1 'cbn0' 0 1k\nC1 nc 0 1p",
+            "cbn0",
+            "R1 'cbn0' 0 1k",
+        ),
+        (
+            "Clash\nR1 cb\\n0 0 1k\nC1 nc 0 1p",
+            "cbn0",
+            "R1 cb\\n0 0 1k",
+        ),
         ("Clash\nrCb0 a b 1\nC1 nc 0 1p", "Rcb0", "rCb0 a b 1"),
         (
             "Clash\nB1 0 y V=v(cbn0)\nC1 nc 0 1p",
             "cbn0",
             "B1 0 y V=v(cbn0)",
         ),
-        ("Clash\n.param vcb0=1\nC1 nc 0 1p", "Vcb0", ".param vcb0=1"),
+        (
+            "Clash\n.global cbn0,other\nC1 nc 0 1p",
+            "cbn0",
+            ".global cbn0,other",
+        ),
+        ("Clash\nR1 nc\n+ cbn0 1k", "cbn0", "R1 nc cbn0 1k"),
         (
             "Clash\nRload nc 0 @rcb0[resistance]\nC1 nc 0 1p",
             "Rcb0",
             "Rload nc 0 @rcb0[resistance]",
+        ),
+        (
+            "Clash\nF1 nc 0 VCB0 2\nC1 nc 0 1p",
+            "Vcb0",
+            "F1 nc 0 VCB0 2",
+        ),
+        (
+            "Clash\n.subckt load input\nR1 input 0 1k\n.ends\nXload CBN0 load",
+            "cbn0",
+            "Xload CBN0 load",
         ),
     ] {
         let error = from_manifest(
@@ -2563,19 +2641,69 @@ fn generated_identifiers_are_reserved() {
             line: "analog node CBN0".to_owned()
         }
     );
-    // Names that contain a generated one, a comment and the title are fine.
     if !pinned_ngspice() {
         return;
     }
-    for netlist in [
-        "Vcb0 in the title is no element\nC1 nc 0 1p",
-        "* Vcb0 Rcb0 cbn0 in a comment\nC1 nc 0 1p",
-        "Other names\nV1 vcb01 0 1\nR1 x1.cbn0 0 1k\nR2 nc vcb0x 1k\nC1 nc 0 1p",
+    for (netlist, nodes) in [
+        ("Vcb0 in the title is no element\nRload nc 0 1k", &["nc"][..]),
+        ("* Vcb0 Rcb0 cbn0 in a comment\nRload nc 0 1k", &["nc"][..]),
+        (
+            "Separate namespaces\nV1 vcb0 0 1\nRload nc 0 1k $ internal Vcb0 cbn0\n.param rcb0=1",
+            &["nc", "vcb0"][..],
+        ),
+        (
+            "Other names\nV1 vcb01 0 1\nV2 x1.cbn0 0 1\nRload nc 0 1k ; cbn0",
+            &["nc"][..],
+        ),
+        (
+            "Other scope\n.subckt load input\nVcb0 cbn0 0 0\nRcb0 input cbn0 1k\n.ends\nXload nc load",
+            &["nc"][..],
+        ),
+        (
+            "Parameter name\n.param cbn0=1\nV1 vcb0 0 1\nB1 p 0 V=v(vcb0)+{cbn0}\nRload nc 0 1k // cbn0",
+            &["nc", "p"][..],
+        ),
+        (
+            "Model and subcircuit names\n.model cbn0 D\nD1 0 nc cbn0\n.subckt cbn0 input scale=1\nR1 input 0 {scale*1k}\n.ends\nXload nc cbn0 scale = 1",
+            &["nc"][..],
+        ),
     ] {
-        let mut engine = from_manifest("ngspice", netlist, &toml, &ports, &nodes, options(NS))
+        let mut engine = from_manifest("ngspice", netlist, &toml, &ports, nodes, options(NS))
             .unwrap_or_else(|error| panic!("{netlist:?}: {error}"));
-        engine.try_initialize(&[Logic::Zero]).unwrap();
+        engine.try_initialize(&[Logic::One]).unwrap();
+        assert!((voltage(&mut engine, 0) - 0.5).abs() < 1e-9, "{netlist:?}");
         engine.shutdown(Duration::from_secs(5)).unwrap();
+    }
+}
+
+#[test]
+fn external_decks_are_refused_before_spawn() {
+    let toml = document(
+        &driver_toml("push", 1000.0, 1000.0, "mid_rail"),
+        &binding_toml("dut.d", "l2e", "push", "n"),
+    );
+    for line in [
+        ".include \"divider.cir\"",
+        ".INC divider.cir",
+        ".incl divider.cir",
+        "'.include' divider.cir",
+        ".lib \"models.lib\" tt",
+    ] {
+        let error = from_manifest(
+            "cosim-bridge-no-such-program",
+            &format!("External deck\nRload n 0 1k\n{line}"),
+            &toml,
+            &[port("dut.d", PortDirection::Output, 1)],
+            &["n"],
+            options(NS),
+        )
+        .expect_err("an external deck must be refused before spawn");
+        assert_eq!(
+            error,
+            Error::UnsupportedDeckLine {
+                line: line.to_owned()
+            }
+        );
     }
 }
 
@@ -2821,4 +2949,75 @@ fn an_equal_threshold_receiver_reads_low_at_equality() {
     );
     assert_eq!(engine.comparator_levels(), [Logic::One]);
     engine.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn a_strict_rise_lands_after_equality_for_either_horizon() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let toml = document(
+        &receiver_toml("cmp", 0.5, 0.5),
+        &binding_toml("dut.q", "e2l", "cmp", "p"),
+    );
+    for first_horizon in [1000, 1001, 2000] {
+        let mut engine = from_manifest(
+            "ngspice",
+            "Ascending ramp\nVp p 0 PWL(0 0 2p 1)",
+            &toml,
+            &[port("dut.q", PortDirection::Input, 1)],
+            &["p"],
+            Options {
+                max_step_fs: 5,
+                ..options(2000)
+            },
+        )
+        .unwrap();
+        engine.try_initialize(&[]).unwrap();
+        let mut step = engine.try_advance(0, first_horizon).unwrap();
+        if first_horizon == 1000 {
+            assert_eq!(step.reached_fs, 1000);
+            assert!(step.crossings.is_empty());
+            assert_eq!(voltage(&mut engine, 0), 0.5);
+            assert_eq!(engine.comparator_levels(), [Logic::Zero]);
+            step = engine.try_advance(1000, 2000).unwrap();
+        }
+        assert_eq!(step.reached_fs, 1001, "first horizon {first_horizon}");
+        assert_eq!(step.crossings.len(), 1);
+        assert_eq!(step.crossings[0].comparator, 0);
+        assert!(voltage(&mut engine, 0) > 0.5);
+        assert_eq!(engine.comparator_levels(), [Logic::One]);
+    }
+}
+
+#[test]
+fn a_strict_rise_is_checked_against_the_replayed_solution() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let toml = document(
+        &receiver_toml("cmp", 0.5, 0.5),
+        &binding_toml("dut.q", "e2l", "cmp", "p"),
+    );
+    // v(p) = (t / 1 ps)^2. A secant interpolation on this convex ramp
+    // underestimates the crossing time. The first tick above 0.5 V is 708 fs.
+    let mut engine = from_manifest(
+        "ngspice",
+        "Quadratic ramp\nBp p 0 V=(time*1e12)^2",
+        &toml,
+        &[port("dut.q", PortDirection::Input, 1)],
+        &["p"],
+        Options {
+            max_step_fs: 100,
+            ..options(2000)
+        },
+    )
+    .unwrap();
+    engine.try_initialize(&[]).unwrap();
+    let step = engine.try_advance(0, 2000).unwrap();
+    assert_eq!(step.reached_fs, 708);
+    assert_eq!(step.crossings.len(), 1);
+    assert!(voltage(&mut engine, 0) > 0.5);
+    assert_eq!(engine.comparator_levels(), [Logic::One]);
+    assert!(engine.statistics().replays > 1);
 }

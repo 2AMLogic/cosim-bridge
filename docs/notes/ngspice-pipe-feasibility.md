@@ -198,8 +198,11 @@ resistances, `z` as `v_low` through the finite `r_off`, and `x` by the
 profile's policy. Every `e2l` bit is a `stop when` on its node at its
 profile's fixed thresholds, with a comparator's rise `gt` where the
 `Drive` path's is `ge`, since a receiver with one threshold reads low at
-equality. A replay re-enacts every landing's voltage and resistance
-changes.
+equality. A strict rise lands strictly after the interpolated equality
+time, with replay checking the rise when the candidate tick precedes the
+proposal's observed rise. A replay re-enacts every landing's voltage and
+resistance changes. Ground (`0`) has a constant 0 V sample column and can
+serve as a receiver input.
 
 That a resistance takes a new value while the child stands paused was the
 issue's probe, on this release: `alter Rdrive resistance=2k` between a
@@ -229,10 +232,13 @@ What the path does not implement is refused before the child starts with
 supply-relative threshold (the rails would have to be proven fixed in the
 netlist), `t_glitch`, `t_x_grace` or `delay`, and a `bidir` binding, whose
 pin is a driver and a receiver both. The generated identifiers are
-reserved: a netlist, or a node of the boundary, that names `Vcb<i>`,
-`Rcb<i>` or `cbn<i>` in any case is refused with `ReservedIdentifier`; a
-netlist brought in by `.include` is not read, so it is not checked. The
-node list given to `Boundary::bind` is given again to the engine and must
+reserved. A case-insensitive clash with a top-level element named
+`Vcb<i>` or `Rcb<i>`, or a top-level node named `cbn<i>`, returns
+`ReservedIdentifier`. Identifiers in other namespaces, subcircuit-local
+names and comments can use those spellings. When the adapter generates
+drivers, it takes a self-contained deck and refuses external `.include`
+and `.lib` directives with `UnsupportedDeckLine`. The node list given to
+`Boundary::bind` is given again to the engine and must
 be the same list in the same order, since the boundary names a node by its
 index in it, and the manifest's parser refuses two `l2e` bindings on one
 node (`DuplicateL2eDriver`), so the two-driver case is a manifest built by

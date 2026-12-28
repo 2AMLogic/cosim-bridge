@@ -744,6 +744,21 @@ impl NgspiceEngine {
             .join("\n")
     }
 
+    /// The standard error written since `since`, waiting a bounded while for
+    /// a line naming `node`: the stream has its own thread, so the sentinel
+    /// on standard output can overtake it.
+    fn output_naming(&self, since: u64, node: &str) -> String {
+        let mut output = self.output_since(since);
+        for _ in 0..100 {
+            if output.to_ascii_lowercase().contains(node) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            output = self.output_since(since);
+        }
+        output
+    }
+
     /// Print a point of every column and parse it. `None` when the child
     /// prints no time, because its vectors are empty.
     fn read_point(&mut self, index: PointIndex) -> Result<Option<Sample>, Error> {
@@ -762,8 +777,8 @@ impl NgspiceEngine {
         let lines = self.exchange(&batch)?;
         parse_point(&lines, &self.columns).map_err(|error| match error {
             Error::UnknownNode { node, .. } => Error::UnknownNode {
+                context: self.output_naming(since, &node),
                 node,
-                context: self.output_since(since),
             },
             other => other,
         })

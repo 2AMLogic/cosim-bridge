@@ -589,6 +589,8 @@ struct Pin {
     source: String,
     resistor: String,
     node: String,
+    /// This driver's index among the stamps on its bound node.
+    stamp_index: usize,
     /// Voltage and resistance applied since the last `alter`.
     stamped: Option<(f64, f64)>,
 }
@@ -596,11 +598,12 @@ struct Pin {
 impl Pin {
     /// The driver of output-vector index `index`: `Vcb<i>` behind `Rcb<i>`
     /// on `cbn<i>`.
-    fn new(index: usize) -> Self {
+    fn new(index: usize, stamp_index: usize) -> Self {
         Self {
             source: format!("Vcb{index}"),
             resistor: format!("Rcb{index}"),
             node: format!("cbn{index}"),
+            stamp_index,
             stamped: None,
         }
     }
@@ -859,16 +862,30 @@ impl NgspiceEngine {
                 });
             }
         }
-        let outputs = boundary.outputs().to_vec();
+        let outputs = boundary.outputs();
         let inputs = boundary.inputs();
-        if outputs
-            .iter()
-            .chain(inputs)
-            .any(|signal| signal.node >= nodes.len())
-        {
-            return Err(Error::InvalidParameter { parameter: "nodes" });
+        for signal in outputs.iter().chain(inputs) {
+            if signal.node >= nodes.len() {
+                return Err(Error::InvalidParameter { parameter: "nodes" });
+            }
+            if signal.supply_domain >= manifest.supply_domains.len() {
+                return Err(Error::InvalidParameter {
+                    parameter: "manifest",
+                });
+            }
         }
-        let pins: Vec<Pin> = (0..outputs.len()).map(Pin::new).collect();
+        // The boundary groups stamps by analog node in output-vector order.
+        let mut drivers_per_node = vec![0; nodes.len()];
+        let pins: Vec<Pin> = outputs
+            .iter()
+            .enumerate()
+            .map(|(index, signal)| {
+                let count = &mut drivers_per_node[signal.node];
+                let pin = Pin::new(index, *count);
+                *count += 1;
+                pin
+            })
+            .collect();
         reserve(netlist, &pins, nodes)?;
         let supplies = manifest
             .supply_domains
@@ -916,7 +933,7 @@ impl NgspiceEngine {
             .collect::<Vec<_>>();
         let generated = pins
             .iter()
-            .zip(&outputs)
+            .zip(outputs)
             .map(|(pin, signal)| pin.deck(&columns[signal.node]))
             .collect::<String>();
         Self::start(
@@ -2096,8 +2113,8 @@ impl Coupling {
                 let stamps = drive
                     .boundary
                     .initialize_outputs(outputs)
-                    .map_err(|error| drive.refused(error))?;
-                drive.changes(&stamps, true)
+                    .map_err(BitsDrive::refused)?;
+                Ok(drive.changes(&stamps, true))
             }
         }
     }
@@ -2123,13 +2140,13 @@ impl Coupling {
                 let driven = drive
                     .boundary
                     .apply_outputs(at_fs, outputs)
-                    .map_err(|error| drive.refused(error))?;
+                    .map_err(BitsDrive::refused)?;
                 if driven.breakpoints.iter().any(|&tick_fs| tick_fs > at_fs) {
                     return Err(Error::Protocol {
                         message: "a driver asked for a time point beyond its tick".to_owned(),
                     });
                 }
-                drive.changes(&driven.stamps, false)
+                Ok(drive.changes(&driven.stamps, false))
             }
         }
     }
@@ -2146,7 +2163,7 @@ impl Coupling {
                 .boundary
                 .initialize_inputs(volts, &drive.supplies)
                 .map(Some)
-                .map_err(|error| drive.refused(error)),
+                .map_err(BitsDrive::refused),
         }
     }
 }
@@ -2182,12 +2199,12 @@ impl CodeDrive {
 }
 
 impl BitsDrive {
-    /// The fault a boundary error is on this path: a driver's `x` under
-    /// the fault policy names its binding; nothing else can be refused
-    /// once the unsupported settings were.
-    fn refused(&self, error: crate::boundary::Error) -> Error {
+    /// Report remaining boundary errors, such as a caller passing an
+    /// output vector of the wrong width. `check_faults` reports a driver's
+    /// `x` under the fault policy with its binding before this point.
+    fn refused(error: crate::boundary::Error) -> Error {
         Error::Protocol {
-            message: format!("the boundary refused the stamps: {error}"),
+            message: format!("the boundary refused the operation: {error}"),
         }
     }
 
@@ -2212,31 +2229,26 @@ impl BitsDrive {
     /// The changes the stamps ask for, next to the ones applied: every
     /// driver at `all`, as at tick zero, and otherwise those whose voltage
     /// or resistance moves.
-    fn changes(&mut self, stamps: &Stamps, all: bool) -> Result<Vec<Alter>, Error> {
+    fn changes(&mut self, stamps: &Stamps, all: bool) -> Vec<Alter> {
         let mut alters = Vec::new();
-        let mut seen = vec![0usize; self.boundary.outputs().len()];
-        for (index, signal) in self.boundary.outputs().iter().enumerate() {
-            // A node with several drivers keeps their stamps in
-            // output-vector order: this one's is the `seen[node]`th.
-            let rank = seen[signal.node];
-            seen[signal.node] += 1;
+        let outputs = self.boundary.outputs();
+        for (index, (signal, pin)) in outputs.iter().zip(&mut self.pins).enumerate() {
             let stamp = stamps
                 .on(signal.node)
-                .get(rank)
-                .copied()
+                .get(pin.stamp_index)
                 .expect("the boundary gives every driver its stamp");
             let applied = (stamp.voltage, stamp.conductance.recip());
-            if !all && self.pins[index].stamped == Some(applied) {
+            if !all && pin.stamped == Some(applied) {
                 continue;
             }
-            self.pins[index].stamped = Some(applied);
+            pin.stamped = Some(applied);
             alters.push(Alter {
                 driver: index,
                 voltage: applied.0,
                 resistance: Some(applied.1),
             });
         }
-        Ok(alters)
+        alters
     }
 }
 

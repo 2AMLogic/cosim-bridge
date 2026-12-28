@@ -1653,6 +1653,87 @@ fn voltage(engine: &mut NgspiceEngine, node: usize) -> f64 {
     last_sample(engine).volts[node]
 }
 
+#[test]
+fn a_driver_can_follow_a_receiver_in_the_node_list() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let toml = document(
+        &format!(
+            "{}{}",
+            driver_toml("push", 1000.0, 1000.0, "mid_rail"),
+            receiver_toml("cmp", 0.5, 0.5)
+        ),
+        &format!(
+            "{}{}",
+            binding_toml("dut.d", "l2e", "push", "n"),
+            binding_toml("dut.q", "e2l", "cmp", "probe")
+        ),
+    );
+    let ports = [
+        port("dut.d", PortDirection::Output, 1),
+        port("dut.q", PortDirection::Input, 1),
+    ];
+    let mut engine = from_manifest(
+        "ngspice",
+        "Receiver before driver\nVprobe probe 0 0.25\nRload n 0 1k",
+        &toml,
+        &ports,
+        &["probe", "n"],
+        options(2 * NS),
+    )
+    .unwrap();
+
+    engine.try_initialize(&[Logic::One]).unwrap();
+    assert_eq!(engine.comparator_levels(), [Logic::Zero]);
+    let volts = last_sample(&mut engine).volts;
+    assert_eq!(volts[0], 0.25);
+    assert!((volts[1] - 0.5).abs() < 1e-12, "{volts:?}");
+
+    advance_through(&mut engine, NS);
+    engine.try_apply_outputs(NS, &[Logic::Zero]).unwrap();
+    advance_through(&mut engine, 2 * NS);
+    assert_eq!(last_sample(&mut engine).volts, [0.25, 0.0]);
+    engine.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn a_boundary_with_an_out_of_range_supply_domain_is_refused_before_spawn() {
+    let manifest = accepted(&document(
+        &receiver_toml("cmp", 0.5, 0.5),
+        &binding_toml("dut.q", "e2l", "cmp", "n"),
+    ));
+    let mut other_manifest = manifest.clone();
+    other_manifest.supply_domains.insert(
+        0,
+        SupplyDomain {
+            name: "aux".to_owned(),
+            nominal_voltage: 1.0,
+            vdd_net: "aux_vdd".to_owned(),
+            vss_net: "aux_vss".to_owned(),
+        },
+    );
+    let ports = [port("dut.q", PortDirection::Input, 1)];
+    let nodes = ["n"];
+    let boundary = Boundary::bind(&other_manifest, &ports, &nodes, Limits::default()).unwrap();
+    let error = NgspiceEngine::from_manifest(
+        "cosim-bridge-no-such-program",
+        "Receiver\nV1 n 0 0.25",
+        &manifest,
+        boundary,
+        &nodes,
+        options(NS),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        error,
+        Error::InvalidParameter {
+            parameter: "manifest"
+        }
+    );
+}
+
 /// The closed form of one switched RC node: a capacitor of `c_pf` pF
 /// driven from its pin through `r_series` by a driver of resistance
 /// `r_out` at `v_inf`, switched at `since_fs` when the capacitor held `v0`.

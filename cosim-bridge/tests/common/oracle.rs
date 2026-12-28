@@ -1,6 +1,6 @@
 //! Running an external oracle: the black-box program a differential
-//! comparison replays a fixture through. `ngspice.rs` and `iverilog.rs`
-//! include it by path.
+//! comparison replays a fixture through. `ngspice.rs`, `iverilog.rs` and
+//! `relaxation_oscillator.rs` include it by path.
 //!
 //! Every run is bounded by a timeout and writes its output to files in a
 //! directory of its own under the test target directory, never to a pipe

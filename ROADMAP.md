@@ -15,9 +15,9 @@ runs ([`README.md` §Correctness](README.md#correctness)). That is the target,
 not the present state: [Where it stands](#where-it-stands) records how much of
 it runs today.
 
-Status as of 2026-12-28, `main` @ `21fe59a`, with the ngspice checks of #82 and
-#88, the Icarus Verilog check of #85, the Icarus Verilog adapter of #90 and
-the `ngspice` adapter of #91 applied.
+Status as of 2026-12-28, `main` @ `20d99d3`, with the ngspice checks of #82,
+#88 and #110, the Icarus Verilog check of #85, the Icarus Verilog adapter of
+#90 and the `ngspice` adapter of #91 applied.
 This file orders the work. It is not the evidence: the plan of record is
 [`README.md`](README.md), the licence rules are in
 [`CONTRIBUTING.md`](CONTRIBUTING.md), and the proof that something works is the
@@ -66,7 +66,16 @@ The README plan has five items. Against them:
   supply-referenced `E2L` receiver with hysteresis, `X` grace and inertial
   filtering (#6), and the `Bidir` open-drain and tri-state module (#8). The
   parent issue #2 is closed. They are covered by in-tree unit tests and
-  [`cosim-bridge/tests/connect_bidir.rs`](cosim-bridge/tests/connect_bidir.rs).
+  [`cosim-bridge/tests/connect_bidir.rs`](cosim-bridge/tests/connect_bidir.rs),
+  and since #110 the `Bidir` module is checked against black-box `ngspice`
+  too ([`cosim-bridge/tests/ngspice_bidir.rs`](cosim-bridge/tests/ngspice_bidir.rs),
+  required in CI): two pins on one node with a pull-up and a capacitance,
+  open-drain and in tri-state contention, run through the coordinator over a
+  plant with every ramp under way, and replayed as a deck whose drive is a
+  time-controlled resistance; the node voltage at every commit tick, every
+  crossing time and the logic each pin observes, derived from the oracle's
+  voltage alone, must agree within stated tolerances, and two decks that
+  differ in one way each must fail.
 - **Item 3, partition manifest and binder: done.** `cosim_bridge::manifest`
   parses and validates the TOML/JSON boundary manifest with deterministic,
   capped JSON diagnostics (#34, closed), and `cosim_bridge::boundary` binds an
@@ -125,21 +134,22 @@ Two things on `main` lag this state and should be read with care:
 - [`cosim-bridge/Cargo.toml`](cosim-bridge/Cargo.toml) still describes the
   crate as a placeholder with no functionality, at version `0.0.0`.
 - The differential checks CI exercises are the three switched-RC fixtures
-  and the relaxation oscillator against `ngspice` (#82, #88), the digital
-  events of a hysteretic receiver behind the coordinator against Icarus
-  Verilog (#85), and, since #108, a closed-loop SAR converter with its
-  controller in Icarus Verilog and its plant in `ngspice`, against the
-  closed form; the adapters' own files (#90, #91) check each against the
-  closed form with a Rust stand-in on the other side. The rawfile
+  and the relaxation oscillator against `ngspice` (#82, #88), two
+  bidirectional pins on a shared open-drain and tri-state node against
+  `ngspice` (#110), the digital events of a hysteretic receiver behind the
+  coordinator against Icarus Verilog (#85), and, since #108, a closed-loop
+  SAR converter with its controller in Icarus Verilog and its plant in
+  `ngspice`, against the closed form; the adapters' own files (#90, #91)
+  check each against the closed form with a Rust stand-in on the other side. The rawfile
   read-back in `tests/trace.rs` runs on CI's `ngspice` but is not required
   there. [`docs/specs/`](docs/specs/README.md) holds no specification yet,
   and the `docs/sources.md` that `CONTRIBUTING.md` names does not exist.
 
 ## Now
 
-#108, the two black-box adapters running together under the coordinator,
-is in review with its pull request: the closed-loop SAR test, with this
-file and the README recording it.
+#110, the bidirectional connect module checked against `ngspice`, is in
+review with its pull request: the comparison, its negative controls and this
+file recording it.
 
 ## Next
 

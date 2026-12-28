@@ -106,11 +106,14 @@
 
 #[path = "common/oracle.rs"]
 mod oracle;
+#[path = "common/rawfile.rs"]
+mod rawfile;
 
 mod common;
 
 use common::{Control, Fixture, Run};
 use oracle::{probe, required_ngspice, run_stage, unique_dir};
+use rawfile::{interpolate, read_raw, trips, Crossing, Raw, TICK_MATCH_S};
 use std::collections::BTreeSet;
 use std::fs;
 use std::thread;
@@ -127,10 +130,6 @@ const TIME_TOLERANCE_FS: f64 = 1_000.0;
 /// How far past a feedback reversal the oracle's continuation holds the
 /// incoming drive: beyond [`TIME_TOLERANCE_FS`].
 const CONTINUATION_FS: u64 = 2_000;
-/// A rawfile time point this close to a tick in seconds is on the tick: far
-/// above the rounding of a tick's time in seconds and far below the oracle's
-/// 0.1 fs steps after a breakpoint.
-const TICK_MATCH_S: f64 = 1.0e-19;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 fn seconds(tick_fs: u64) -> f64 {
@@ -271,119 +270,6 @@ impl Deck {
     }
 }
 
-/// What the comparison reads from the oracle's rawfile: its time points in
-/// seconds and the capacitor voltage at each.
-#[derive(Debug)]
-struct Raw {
-    times_s: Vec<f64>,
-    volts: Vec<f64>,
-}
-
-impl Raw {
-    fn len(&self) -> usize {
-        self.times_s.len()
-    }
-
-    /// The capacitor voltage at `tick_fs`, which exactly one point must hold.
-    fn at_tick(&self, tick_fs: u64) -> Result<f64, String> {
-        let mut at_tick =
-            (0..self.len()).filter(|&i| (self.times_s[i] - seconds(tick_fs)).abs() <= TICK_MATCH_S);
-        let first = match at_tick.next() {
-            Some(i) => self.volts[i],
-            None => return Err(format!("the oracle placed no time point at {tick_fs} fs")),
-        };
-        match at_tick.next() {
-            None => Ok(first),
-            Some(_) => Err(format!("the oracle placed two time points at {tick_fs} fs")),
-        }
-    }
-}
-
-fn read_raw(bytes: &[u8]) -> Result<Raw, String> {
-    let marker = b"\nBinary:\n";
-    let malformed = |what: &str| format!("the rawfile is unusable: {what}");
-    let header_end = bytes
-        .windows(marker.len())
-        .position(|window| window == marker)
-        .ok_or_else(|| malformed("it has no binary section"))?;
-    let header = std::str::from_utf8(&bytes[..header_end])
-        .map_err(|error| malformed(&format!("its header is not UTF-8 ({error})")))?;
-    let field = |key: &str| {
-        header
-            .lines()
-            .find_map(|line| line.strip_prefix(key))
-            .map(str::trim)
-    };
-    let plot = field("Plotname:").ok_or_else(|| malformed("it names no plot"))?;
-    if plot != "Transient Analysis" {
-        return Err(malformed(&format!("it holds a {plot} plot")));
-    }
-    match field("Flags:") {
-        Some("real") => {}
-        _ => return Err(malformed("its values are not real")),
-    }
-    let variables: usize = field("No. Variables:")
-        .ok_or_else(|| malformed("it names no variable count"))?
-        .parse()
-        .map_err(|_| malformed("its variable count is not a number"))?;
-    let points: usize = field("No. Points:")
-        .ok_or_else(|| malformed("it names no point count"))?
-        .parse()
-        .map_err(|_| malformed("its point count is not a number"))?;
-    let names: Vec<&str> = header
-        .split_once("Variables:\n")
-        .ok_or_else(|| malformed("it lists no variables"))?
-        .1
-        .lines()
-        .map(|line| line.split_whitespace().nth(1))
-        .collect::<Option<_>>()
-        .ok_or_else(|| malformed("a variable line has no name"))?;
-    if names.len() != variables {
-        return Err(malformed(&format!(
-            "it lists {} variables for a count of {variables}",
-            names.len()
-        )));
-    }
-    let time = names
-        .iter()
-        .position(|name| *name == "time")
-        .ok_or_else(|| malformed("it has no time"))?;
-    let node = names
-        .iter()
-        .position(|name| name.eq_ignore_ascii_case("v(nc)"))
-        .ok_or_else(|| malformed("it has no v(nc)"))?;
-    let data = &bytes[header_end + marker.len()..];
-    let expected = 8 * variables * points;
-    if data.len() != expected {
-        return Err(malformed(&format!(
-            "it holds {} bytes of values, not {expected}",
-            data.len()
-        )));
-    }
-    let value = |point: usize, column: usize| {
-        let at = 8 * (point * variables + column);
-        let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(&data[at..at + 8]);
-        f64::from_le_bytes(bytes)
-    };
-    let mut raw = Raw {
-        times_s: (0..points).map(|point| value(point, time)).collect(),
-        volts: (0..points).map(|point| value(point, node)).collect(),
-    };
-    if raw.times_s.is_empty() || !raw.times_s[0].is_finite() {
-        return Err(malformed("it holds no time point"));
-    }
-    if raw.times_s.iter().any(|t| !t.is_finite()) || raw.volts.iter().any(|v| !v.is_finite()) {
-        return Err(malformed("a value is not finite"));
-    }
-    if raw.times_s.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err(malformed("its time points do not increase"));
-    }
-    raw.times_s.shrink_to_fit();
-    raw.volts.shrink_to_fit();
-    Ok(raw)
-}
-
 /// The oracle's trajectory as the comparison reads it: the rawfile's points
 /// behind the tick-zero point that the rawfile omits, placed at tick zero.
 #[derive(Debug)]
@@ -434,31 +320,6 @@ impl Trace {
         (0..self.len())
             .rev()
             .find(|&i| self.times_s[i] <= seconds(tick_fs) + TICK_MATCH_S)
-    }
-}
-
-/// A crossing of the oracle's trajectory: its time in femtoseconds and
-/// whether it rises.
-#[derive(Clone, Copy, Debug)]
-struct Crossing {
-    time_fs: f64,
-    rising: bool,
-}
-
-/// The time in seconds at which the line from `before` to `after`, each a time
-/// and a voltage, takes `threshold_v`.
-fn interpolate(before: (f64, f64), after: (f64, f64), threshold_v: f64) -> f64 {
-    let fraction = (threshold_v - before.1) / (after.1 - before.1);
-    before.0 + fraction * (after.0 - before.0)
-}
-
-/// Whether the step from `before_v` to `after_v` trips a comparator armed to
-/// fall to, or else rise to, `threshold_v`.
-fn trips(falling: bool, before_v: f64, after_v: f64, threshold_v: f64) -> bool {
-    if falling {
-        before_v > threshold_v && after_v <= threshold_v
-    } else {
-        before_v < threshold_v && after_v >= threshold_v
     }
 }
 
@@ -656,7 +517,7 @@ fn run_oracle(name: &str, deck: &Deck) -> Result<Raw, String> {
             dir.display()
         )
     })?;
-    let raw = read_raw(&bytes).map_err(|problem| format!("{problem}:\n{log}"))?;
+    let raw = read_raw(&bytes, "nc").map_err(|problem| format!("{problem}:\n{log}"))?;
     fs::remove_dir_all(&dir).unwrap();
     Ok(raw)
 }

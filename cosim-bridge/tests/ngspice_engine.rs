@@ -834,22 +834,20 @@ fn min_interval_follows_the_maximum_step() {
     assert_eq!(cosim_bridge::ngspice::min_interval_fs(1), 1);
 }
 
+// Execute checked-in scripts directly. A script open for writing can fail to
+// launch with ETXTBSY.
+#[cfg(unix)]
+fn stand_in(name: &str) -> String {
+    format!("{}/tests/ngspice/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
 /// A child that stops answering is reported with what it did emit, the line
 /// it never ended included.
 #[cfg(unix)]
 #[test]
 fn a_timeout_carries_what_the_child_emitted() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let script = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mute-ngspice.sh");
-    fs::write(
-        &script,
-        "#!/bin/sh\necho banner\necho trouble >&2\nprintf 'ngspice 1 -> '\nexec sleep 30\n",
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let error = NgspiceEngine::spawn(
-        script.to_str().unwrap(),
+        &stand_in("mute-ngspice.sh"),
         &deck(0.0, 1.0e-12),
         drive(0.5),
         vec![],
@@ -986,23 +984,12 @@ fn a_source_the_circuit_does_not_have_is_rejected() {
 #[cfg(unix)]
 #[test]
 fn one_deadline_covers_the_whole_exchange() {
-    use std::os::unix::fs::PermissionsExt;
-
     // Far more than a pipe holds, so that the write itself blocks.
     let netlist = format!("Large\n{}", "R1 a 0 1k\n".repeat(100_000));
-    for (name, body) in [
-        ("deaf-ngspice.sh", "exec sleep 30"),
-        (
-            "chatty-ngspice.sh",
-            "while true; do echo noise || exit; sleep 0.05; done",
-        ),
-    ] {
-        let script = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    for name in ["deaf-ngspice.sh", "chatty-ngspice.sh"] {
         let started = std::time::Instant::now();
         let error = NgspiceEngine::spawn(
-            script.to_str().unwrap(),
+            &stand_in(name),
             &netlist,
             drive(0.5),
             vec![],
@@ -1243,13 +1230,8 @@ fn a_name_that_is_not_one_argument_is_refused() {
 #[cfg(unix)]
 #[test]
 fn an_exit_carries_what_the_child_printed() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let script = Path::new(env!("CARGO_TARGET_TMPDIR")).join("leaving-ngspice.sh");
-    fs::write(&script, "#!/bin/sh\nread line\necho last words\nexit 23\n").unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let error = NgspiceEngine::spawn(
-        script.to_str().unwrap(),
+        &stand_in("leaving-ngspice.sh"),
         "Title",
         drive(0.0),
         vec![],

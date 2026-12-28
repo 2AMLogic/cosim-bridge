@@ -1,0 +1,1624 @@
+//! An [`AnalogEngine`] backed by one external `ngspice` child process over
+//! pipes: the black-box adapter of plan item 4 of the
+//! [README](https://github.com/2AMLogic/cosim-bridge). The child runs the
+//! user's netlist; the engine owns its analysis line, its stops and its
+//! source changes, and never reads anything but the program's own printed
+//! answers. Nothing here links the simulator's library or reads its source
+//! ([`CONTRIBUTING.md`](https://github.com/2AMLogic/cosim-bridge/blob/main/CONTRIBUTING.md),
+//! the licence boundary).
+//!
+//! # The protocol
+//!
+//! The child is started as `ngspice -n -p`, pipe mode, with no deck file:
+//! the netlist enters line by line as `circbyline` commands, then the
+//! engine's own `.tran` line, then `.end`. Every exchange sends a batch of
+//! commands followed by `echo` of a fresh sentinel and reads the child's
+//! standard output up to that sentinel, so no answer is read before the
+//! child has finished the batch, and a child that never answers is caught
+//! by [`Options::timeout`]. Values come back from `print` at `numdgt=17`,
+//! which prints a double with enough digits to round-trip. The child's
+//! standard error, where it reports its stops and its solver failures, is
+//! drained on its own thread and kept as a tail for the diagnosis an error
+//! carries.
+//!
+//! # The landing
+//!
+//! The contract wants the solution at the first tick at or after a crossing
+//! ([`scheduler`](crate::scheduler) module docs). A child cannot rewind:
+//! its snapshot commands do not restore the solution, and a `stop when
+//! v(node)` breakpoint fires at the child's first time point past the
+//! threshold, up to one maximum step late. So an advance that meets a
+//! crossing is two passes:
+//!
+//! 1. **A proposal.** `stop when time = until` and, for each comparator, a
+//!    stop on the threshold it is armed for; then `resume`. The child lands
+//!    at the horizon, or at its first point past a threshold.
+//! 2. **The landing.** When a comparator reached its threshold and the
+//!    child is not exactly on the tick its crossing rounds up to (dated on
+//!    the child's unrounded times), the engine replays the
+//!    run to `from_fs`: the child's plots and stops are cleared, every
+//!    source is set back to its first stamp of tick zero, and the committed
+//!    landings are re-enacted, each pause at its own tick with every source
+//!    change made there, tick zero's included, so the child
+//!    returns to the solution it had at `from_fs`. Then `stop when time =
+//!    <tick>` and `resume` put the solution exactly at the crossing tick,
+//!    where the feedback is applied before the next advance. Every
+//!    comparator that reached a threshold on the child's points up to that
+//!    tick is reported with it, even one that has left the threshold again.
+//!
+//! A verified time stop is committed at the tick that was asked for. A
+//! crossing is dated at the ceiling of its interpolated time, with no
+//! allowance below it. Where the child's `f64` time in seconds cannot
+//! resolve a tick (a crossing past about `5.6e14` fs, a horizon past `2^52`
+//! fs) the advance fails with [`Error::TimingPrecision`].
+//!
+//! A replay costs the whole committed history, so the engine
+//! is conservative ([`AnalogEngine::checkpoint`] is `None`) and the
+//! coordinator never asks it to restore. A crossing is dated by linear
+//! interpolation between the two points around it, so its time carries that
+//! interpolation's error, about `h^2 / (8 tau)` for a signal of time
+//! constant `tau` sampled every `h`, on top of the solver's own error at
+//! the step settings the deck and [`Options::max_step_fs`] fix. That is
+//! numerical agreement with the circuit, not the exact tick: the tick is
+//! exact in the sense that the solution the digital side reacts to is the
+//! child's solution at that tick.
+//!
+//! # Limits observed on the pinned release
+//!
+//! Measured on ngspice-47, x86-64 ([`tests/ngspice_engine.rs`] and
+//! `docs/notes/ngspice-pipe-feasibility.md`):
+//!
+//! - A `stop when time = T` less than about `1.5e-4` of the maximum step
+//!   after the child's current time is dropped without a word, and the run
+//!   goes on to its end. The engine refuses such an interval with
+//!   [`Error::IntervalTooShort`] before it proposes one; with a maximum
+//!   step of 5 ps or less every interval of a femtosecond or more is
+//!   honoured ([`min_interval_fs`]).
+//! - A comparator is evaluated at the child's time points alone. One on a
+//!   node the drive steps directly, through no capacitance, is seen at the
+//!   first point after the step and dated up to one step late.
+//! - The drive is an ideal step: the source takes its new value at the
+//!   committed tick, after the point the engine has read there. A finite
+//!   rise belongs in the netlist.
+//! - The circuit starts from its operating point, solved with the stamps
+//!   the digital side settled at, as section 4.5 of the co-simulation
+//!   contract orders; a netlist prescribes its initial energy with `.ic`
+//!   as any operating point does, never with `uic`, which the engine's
+//!   analysis line does not carry.
+//! - One child serves one engine. A run is deterministic because the
+//!   command sequence is. A replay that does not reproduce the committed
+//!   values of the watched and compared nodes bit for bit, as with a random
+//!   source in the netlist, fails with [`Error::ReplayMismatch`] before any
+//!   feedback is delivered: the coordinator has already published the
+//!   committed values.
+//! - A comparator with `low == high` can re-arm on the threshold it has just
+//!   landed on, where the solution is within the solver's error of it. A
+//!   stop that then fires at the start point advances nothing, and the
+//!   coordinator ends the run with `AnalogStoppedOutside`.
+
+use crate::connect::Logic;
+use crate::scheduler::{commit_tick, AnalogEngine, AnalogResult, AnalogStep, Crossing};
+use crate::trace::{AnalogProbe, Quantity};
+use std::collections::VecDeque;
+use std::fmt;
+use std::io::{self, Write};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const FS_PER_SECOND: f64 = 1.0e15;
+/// Lines of the child's standard error a diagnosis carries.
+const DIAGNOSIS_LINES: usize = 12;
+/// Lines of the child's standard error kept: a diagnosis and the output
+/// before it.
+const OUTPUT_TAIL_LINES: usize = 36;
+/// Bytes of an unterminated line a timeout carries.
+const PARTIAL_BYTES: usize = 512;
+/// What the child's output says when its solver could not go on.
+const SOLVER_FAILURES: [&str; 6] = [
+    "converg",
+    "timestep too small",
+    "singular matrix",
+    "gmin",
+    "source stepping",
+    "singular",
+];
+
+/// Settings of the child's transient analysis and of the exchanges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// The child's largest time step, in femtoseconds, and its `.tran`
+    /// step. At least one. A `stop when time` less than about `1.5e-4` of
+    /// it after the child's current time is dropped by the child (module
+    /// docs), so an interval that short is refused.
+    pub max_step_fs: u64,
+    /// The end of the child's analysis, in femtoseconds: no horizon may be
+    /// proposed past it. At least one.
+    pub stop_fs: u64,
+    /// Longest one exchange may take, from the send of its commands to the
+    /// end of the child's answer.
+    pub timeout: Duration,
+}
+
+/// How the one independent voltage source takes the digital outputs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drive {
+    /// Name of the voltage source, as the netlist names it: a plain DC
+    /// source, with no time function that would override the value set.
+    pub source: String,
+    /// Volts per count of the outputs read as an unsigned code, most
+    /// significant bit first: a binary DAC into an ideal source.
+    pub volts_per_count: f64,
+    /// The source's voltage while any output is `x` or `z`.
+    pub unknown_voltage: f64,
+}
+
+/// A comparator with hysteresis on one node voltage: it shows `1` once the
+/// node has risen to `high` and `0` once it has fallen to `low`, and keeps
+/// its level in between.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Comparator {
+    /// Node watched, as `v(node)` names it in the netlist.
+    pub node: String,
+    /// Falling threshold in volts.
+    pub low: f64,
+    /// Rising threshold in volts, at or above `low`: equal to it for a
+    /// comparator without hysteresis, which may stop a run by chattering on
+    /// its threshold (module docs, limits).
+    pub high: f64,
+}
+
+/// What the adapter reports when the child cannot do what the coordinator
+/// asked. Every variant's [`fmt::Display`] is the diagnosis the coordinator
+/// surfaces through [`AnalogResult`](crate::scheduler::AnalogResult), and
+/// the solver's own output is carried where there is any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The child could not be started.
+    Spawn {
+        /// The program that was to start.
+        program: String,
+        /// What the operating system said.
+        message: String,
+    },
+    /// The netlist holds a line the engine owns: an analysis, or a control
+    /// block that would run commands of its own.
+    UnsupportedDeckLine {
+        /// The line.
+        line: String,
+    },
+    /// A parameter is not finite, empty or out of order.
+    InvalidParameter {
+        /// Which.
+        parameter: &'static str,
+    },
+    /// The proposed interval is shorter than the child can stop within.
+    IntervalTooShort {
+        /// Interval start.
+        from_fs: u64,
+        /// Interval end.
+        until_fs: u64,
+        /// Shortest interval the child stops within.
+        min_interval_fs: u64,
+    },
+    /// The horizon lies past [`Options::stop_fs`].
+    BeyondStop {
+        /// Interval end.
+        until_fs: u64,
+        /// The analysis end.
+        stop_fs: u64,
+    },
+    /// The digital outputs spell a code the drive cannot take: more than
+    /// 53 significant bits, which a voltage cannot hold exactly, or a
+    /// voltage that is not finite.
+    UnsupportedCode {
+        /// Bits from the most significant `1` down.
+        bits: usize,
+    },
+    /// A replay did not reproduce the committed solution, so the child is
+    /// not deterministic on this netlist.
+    ReplayMismatch {
+        /// The committed tick.
+        at_fs: u64,
+        /// The first node that differs.
+        node: String,
+        /// The voltage committed, as printed.
+        committed: String,
+        /// The voltage the replay gave.
+        replayed: String,
+    },
+    /// The child did not take a source change: the netlist has no such
+    /// voltage source, or the source does not read the value back.
+    DriveRejected {
+        /// The source, as [`Drive::source`] names it.
+        source: String,
+        /// What the child said.
+        context: String,
+    },
+    /// The child did not answer an exchange in [`Options::timeout`].
+    Timeout {
+        /// The last command of the exchange.
+        command: String,
+        /// The wait that elapsed.
+        timeout: Duration,
+        /// What the child emitted during the exchange: the last lines of
+        /// each stream and any unterminated line of its standard output.
+        context: String,
+    },
+    /// The child left without answering. The context holds its exit status
+    /// when it has one and what it emitted during the exchange it left in,
+    /// and says so when that was nothing.
+    Exited {
+        /// Exit status and the last of its output.
+        context: String,
+    },
+    /// Outputs or an advance before the engine was initialised.
+    Uninitialized,
+    /// The child's time, an `f64` in seconds, cannot resolve a tick this
+    /// late: a crossing past about `5.6e14` fs, or a horizon past `2^52` fs.
+    TimingPrecision {
+        /// The tick that cannot be promised.
+        at_fs: u64,
+    },
+    /// An answer the protocol does not know.
+    Protocol {
+        /// The answer.
+        message: String,
+    },
+    /// A watched or compared node the circuit does not have, with the
+    /// child's output about it when it emitted any.
+    UnknownNode {
+        /// The node.
+        node: String,
+        /// What the child said.
+        context: String,
+    },
+    /// The solver stopped before the horizon and no comparator reached its
+    /// threshold: it did not converge, took too small a step, or found a
+    /// singular matrix. The diagnosis is the child's own output.
+    Convergence {
+        /// The child's output.
+        diagnosis: String,
+    },
+    /// The child stopped for another reason of its own.
+    Simulator {
+        /// The child's output.
+        diagnosis: String,
+    },
+    /// The engine was asked to move from a tick it is not at.
+    NotAtTick {
+        /// The tick the engine is at.
+        now_fs: u64,
+        /// The tick it was asked for.
+        at_fs: u64,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Spawn { program, message } => write!(f, "{program} could not start: {message}"),
+            Self::UnsupportedDeckLine { line } => {
+                write!(f, "the netlist holds a line the engine owns: {line}")
+            }
+            Self::InvalidParameter { parameter } => write!(f, "invalid parameter {parameter}"),
+            Self::IntervalTooShort {
+                from_fs,
+                until_fs,
+                min_interval_fs,
+            } => write!(
+                f,
+                "the interval ({from_fs}, {until_fs}] fs is shorter than the {min_interval_fs} fs \
+                 the child can stop within"
+            ),
+            Self::BeyondStop { until_fs, stop_fs } => write!(
+                f,
+                "the horizon {until_fs} fs lies past the child's analysis end at {stop_fs} fs"
+            ),
+            Self::UnsupportedCode { bits } => write!(
+                f,
+                "the drive cannot take an output code of {bits} significant bits"
+            ),
+            Self::ReplayMismatch {
+                at_fs,
+                node,
+                committed,
+                replayed,
+            } => write!(
+                f,
+                "a replay to {at_fs} fs gave v({node}) = {replayed} V where {committed} V \
+                 was committed"
+            ),
+            Self::DriveRejected {
+                source: name,
+                context,
+            } => {
+                write!(f, "the child did not set the source {name}: {context}")
+            }
+            Self::Timeout {
+                command,
+                timeout,
+                context,
+            } => write!(
+                f,
+                "the child did not answer `{command}` within {timeout:?}; {context}"
+            ),
+            Self::Exited { context } => write!(f, "the child left: {context}"),
+            Self::Uninitialized => write!(f, "the engine has not been initialised"),
+            Self::TimingPrecision { at_fs } => {
+                write!(f, "the child's time cannot resolve a tick at {at_fs} fs")
+            }
+            Self::Protocol { message } => {
+                write!(f, "the child answered out of protocol: {message}")
+            }
+            Self::UnknownNode { node, context } => match context.is_empty() {
+                true => write!(f, "the circuit has no node {node}"),
+                false => write!(f, "the circuit has no node {node}: {context}"),
+            },
+            Self::Convergence { diagnosis } => write!(f, "the solver stopped: {diagnosis}"),
+            Self::Simulator { diagnosis } => write!(f, "the child stopped: {diagnosis}"),
+            Self::NotAtTick { now_fs, at_fs } => write!(
+                f,
+                "the engine is at {now_fs} fs and was asked to move at {at_fs} fs"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// The shortest interval the child stops within for a maximum step of
+/// `max_step_fs`: the ceiling of `1.5e-4` of the step, as measured on
+/// ngspice-47 (module docs).
+pub fn min_interval_fs(max_step_fs: u64) -> u64 {
+    (max_step_fs as f64 * 1.5e-4).ceil() as u64
+}
+
+/// A point of the child's solution at the time the child gave it, which
+/// after a threshold stop lies between ticks.
+#[derive(Clone, Debug)]
+struct Point {
+    /// The child's time in femtoseconds, as printed.
+    time_fs: f64,
+    /// One voltage per column.
+    volts: Vec<f64>,
+}
+
+impl Point {
+    /// The first tick at or after the point.
+    fn tick_fs(&self) -> u64 {
+        let nearest = self.time_fs.round();
+        if self.is_at(nearest as u64) {
+            nearest as u64
+        } else {
+            ceiling_tick(self.time_fs)
+        }
+    }
+
+    /// Whether the point is the child's readback of a stop at `tick_fs`.
+    fn is_at(&self, tick_fs: u64) -> bool {
+        (self.time_fs - tick_fs as f64).abs() <= readback_tolerance_fs(tick_fs as f64)
+    }
+}
+
+/// How far the readback of a requested time stop may lie from its tick: a
+/// few units in the last place, what the conversion to the child's seconds
+/// and back can cost, and never more than half a tick.
+fn readback_tolerance_fs(time_fs: f64) -> f64 {
+    (4.0 * f64::EPSILON * time_fs).min(0.5)
+}
+
+/// The scheduler's ceiling of a time, with no allowance below it.
+fn ceiling_tick(time_fs: f64) -> u64 {
+    commit_tick(time_fs).unwrap_or(0)
+}
+
+/// The latest horizon the engine advances to: beyond it an `f64` time no
+/// longer tells neighbouring ticks apart.
+const MAX_TICK_FS: u64 = 1 << 52;
+
+/// A solution point of the child: its tick and the voltages of the
+/// engine's columns, the watched nodes then the compared ones.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sample {
+    /// Tick of the point.
+    pub tick_fs: u64,
+    /// One voltage per column.
+    pub volts: Vec<f64>,
+}
+
+/// The most points read in one exchange while walking the child's plot.
+const POINTS_PER_EXCHANGE: usize = 64;
+
+/// Counters of a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Statistics {
+    /// Exchanges with the child.
+    pub exchanges: u64,
+    /// Replays to the committed tick: one per crossing the child was not
+    /// already standing on the tick of.
+    pub replays: u64,
+    /// Replays that did not reproduce the values read at the committed
+    /// tick, each of which ended in [`Error::ReplayMismatch`].
+    pub replay_mismatches: u64,
+}
+
+struct DriveState {
+    source: String,
+    volts_per_count: f64,
+    unknown_voltage: f64,
+    /// Voltage applied since the last `alter`.
+    stamped: Option<f64>,
+}
+
+struct ComparatorState {
+    low: f64,
+    high: f64,
+    level: Logic,
+}
+
+impl ComparatorState {
+    /// The thresholds the comparator is armed for, each with the level
+    /// reaching it gives: `1` waits to fall to `low`, `0` to rise to
+    /// `high`, and an unknown level, between the two, waits for either.
+    fn armed(&self) -> impl Iterator<Item = (f64, Logic)> {
+        let fall = (self.level != Logic::Zero).then_some((self.low, Logic::Zero));
+        let rise = (self.level != Logic::One).then_some((self.high, Logic::One));
+        rise.into_iter().chain(fall)
+    }
+
+    /// The armed threshold `volts` has reached and the level it gives.
+    fn reached(&self, volts: f64) -> Option<(f64, Logic)> {
+        self.armed().find(|&(threshold, level)| match level {
+            Logic::One => volts >= threshold,
+            _ => volts <= threshold,
+        })
+    }
+}
+
+/// One committed landing: the tick the engine stopped at and the source
+/// changes applied there, as voltages of the drive.
+#[derive(Clone, Debug, PartialEq)]
+struct Landing {
+    tick_fs: u64,
+    alters: Vec<f64>,
+}
+
+/// An [`AnalogEngine`] over one `ngspice` child.
+///
+/// Create it with [`Self::spawn`]. The child holds one netlist and serves
+/// one engine; dropping the engine asks the child to quit, waits for it
+/// and kills it if it does not. After an error the engine holds the state
+/// of the failing exchange and should be discarded.
+pub struct NgspiceEngine {
+    child: Child,
+    /// Batches for the thread that owns the child's standard input, so
+    /// that a child which stops reading cannot block the engine.
+    input: Sender<Vec<u8>>,
+    lines: Receiver<String>,
+    /// The bytes of standard output after the last newline.
+    partial: Arc<Mutex<Vec<u8>>>,
+    error_tail: Arc<Mutex<VecDeque<String>>>,
+    error_lines: Arc<Mutex<u64>>,
+    options: Options,
+    min_interval_fs: u64,
+    drive: DriveState,
+    comparators: Vec<(String, ComparatorState)>,
+    /// Columns of the sample: watched nodes, then compared nodes not watched.
+    columns: Vec<String>,
+    /// Column of each comparator's node.
+    comparator_columns: Vec<usize>,
+    now_fs: u64,
+    /// The values read at `now_fs`, one per column.
+    volts: Vec<f64>,
+    history: Vec<Landing>,
+    fresh: Vec<Sample>,
+    sentinel: u64,
+    statistics: Statistics,
+}
+
+impl fmt::Debug for NgspiceEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NgspiceEngine")
+            .field("pid", &self.child.id())
+            .field("now_fs", &self.now_fs)
+            .field("statistics", &self.statistics)
+            .finish()
+    }
+}
+
+impl NgspiceEngine {
+    /// Start `program`, load `netlist` into it, and bind it to the boundary.
+    ///
+    /// The netlist is the circuit alone: its first line is the title, as in
+    /// any SPICE deck, and is not read as anything else. It holds no analysis and no control block, which
+    /// the engine owns ([`Error::UnsupportedDeckLine`]). The drive names
+    /// the voltage source that takes the outputs as one code; every
+    /// comparator and watched node names a node. Those names are ASCII letters, digits,
+    /// `_`, `.` and `#` ([`Error::InvalidParameter`]). The nodes are checked
+    /// against the circuit at the first initialisation, when the child has
+    /// a point to print.
+    pub fn spawn(
+        program: &str,
+        netlist: &str,
+        drive: Drive,
+        comparators: Vec<Comparator>,
+        watched: &[String],
+        options: Options,
+    ) -> Result<Self, Error> {
+        if options.max_step_fs == 0 || options.stop_fs == 0 {
+            return Err(Error::InvalidParameter {
+                parameter: "max_step_fs and stop_fs",
+            });
+        }
+        if !drive.volts_per_count.is_finite() || !drive.unknown_voltage.is_finite() {
+            return Err(Error::InvalidParameter {
+                parameter: "volts_per_count and unknown_voltage",
+            });
+        }
+        if !drive.source.starts_with(['v', 'V']) || !is_name(&drive.source) {
+            return Err(Error::InvalidParameter {
+                parameter: "source",
+            });
+        }
+        for comparator in &comparators {
+            let ordered = comparator.low.is_finite()
+                && comparator.high.is_finite()
+                && comparator.low <= comparator.high;
+            if !ordered || !is_name(&comparator.node) {
+                return Err(Error::InvalidParameter {
+                    parameter: "comparator thresholds and nodes",
+                });
+            }
+        }
+        if !watched.iter().all(|node| is_name(node)) {
+            return Err(Error::InvalidParameter {
+                parameter: "watched nodes",
+            });
+        }
+        let mut columns = watched
+            .iter()
+            .map(|node| node.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        let comparators = comparators
+            .into_iter()
+            .map(|comparator| {
+                let node = comparator.node.to_ascii_lowercase();
+                if !columns.contains(&node) {
+                    columns.push(node.clone());
+                }
+                (
+                    node.clone(),
+                    ComparatorState {
+                        low: comparator.low,
+                        high: comparator.high,
+                        level: Logic::X,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let comparator_columns = comparators
+            .iter()
+            .map(|(node, _)| columns.iter().position(|column| column == node))
+            .collect::<Option<Vec<_>>>()
+            .expect("every comparator's node is a column");
+
+        let mut child = Command::new(program)
+            .args(["-n", "-p"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| Error::Spawn {
+                program: program.to_owned(),
+                message: error.to_string(),
+            })?;
+        let input = spawn_writer(child.stdin.take().expect("stdin is piped"));
+        let partial = Arc::new(Mutex::new(Vec::new()));
+        let (sender, lines) = std::sync::mpsc::channel();
+        spawn_reader(
+            child.stdout.take().expect("stdout is piped"),
+            partial.clone(),
+            move |line| sender.send(line).is_ok(),
+        );
+        let error_tail = Arc::new(Mutex::new(VecDeque::new()));
+        let error_lines = Arc::new(Mutex::new(0));
+        let (tail, count) = (error_tail.clone(), error_lines.clone());
+        spawn_reader(
+            child.stderr.take().expect("stderr is piped"),
+            Arc::default(),
+            move |line| {
+                let mut tail = tail.lock().expect("error tail");
+                if tail.len() == OUTPUT_TAIL_LINES {
+                    tail.pop_front();
+                }
+                tail.push_back(line);
+                *count.lock().expect("error count") += 1;
+                true
+            },
+        );
+        let mut engine = Self {
+            child,
+            input,
+            lines,
+            partial,
+            error_tail,
+            error_lines,
+            min_interval_fs: min_interval_fs(options.max_step_fs),
+            options,
+            drive: DriveState {
+                source: drive.source,
+                volts_per_count: drive.volts_per_count,
+                unknown_voltage: drive.unknown_voltage,
+                stamped: None,
+            },
+            comparators,
+            columns,
+            comparator_columns,
+            now_fs: 0,
+            volts: Vec::new(),
+            history: Vec::new(),
+            fresh: Vec::new(),
+            sentinel: 0,
+            statistics: Statistics::default(),
+        };
+        engine
+            .load(netlist)
+            .inspect_err(|_| {
+                let _ = engine.close(Duration::from_secs(1));
+            })
+            .map(|()| engine)
+    }
+
+    /// The counters of the run so far.
+    pub fn statistics(&self) -> Statistics {
+        self.statistics
+    }
+
+    /// The tick the engine is at.
+    pub fn now_fs(&self) -> u64 {
+        self.now_fs
+    }
+
+    /// The child's process id.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Ask the child to quit and wait for it, killing it after `grace` if
+    /// it does not. The child is reaped: no zombie is left behind.
+    pub fn shutdown(mut self, grace: Duration) -> io::Result<ExitStatus> {
+        self.close(grace)
+    }
+
+    fn close(&mut self, grace: Duration) -> io::Result<ExitStatus> {
+        if self.child.try_wait()?.is_none() {
+            let _ = self.input.send(b"quit\n".to_vec());
+            let deadline = Instant::now() + grace;
+            while self.child.try_wait()?.is_none() {
+                if Instant::now() >= deadline {
+                    let _ = self.child.kill();
+                    return self.child.wait();
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        self.child.wait()
+    }
+
+    /// Load the circuit: the netlist's lines, the engine's analysis and
+    /// `.end`, as `circbyline` commands, with full-precision printing.
+    fn load(&mut self, netlist: &str) -> Result<(), Error> {
+        let step = seconds(self.options.max_step_fs);
+        let stop = seconds(self.options.stop_fs);
+        // The first line is the netlist's title, whatever it looks like.
+        // The engine sends its own in that place, so that no line after it
+        // is read as the title.
+        let mut batch = String::from("set numdgt=17\ncircbyline cosim-bridge netlist\n");
+        for raw in netlist.lines().skip(1) {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('*') || line.eq_ignore_ascii_case(".end") {
+                continue;
+            }
+            if is_owned_line(line) {
+                return Err(Error::UnsupportedDeckLine {
+                    line: line.to_owned(),
+                });
+            }
+            batch.push_str("circbyline ");
+            batch.push_str(line);
+            batch.push('\n');
+        }
+        batch.push_str(&format!(
+            "circbyline .tran {step:.17e} {stop:.17e} 0 {step:.17e}\ncircbyline .end\n"
+        ));
+        self.exchange(&batch)?;
+        Ok(())
+    }
+
+    /// Send `batch` followed by a sentinel, and return the child's output
+    /// lines up to that sentinel.
+    fn exchange(&mut self, batch: &str) -> Result<Vec<String>, Error> {
+        self.sentinel += 1;
+        let sentinel = format!("@@{}", self.sentinel);
+        let command = batch
+            .trim_end()
+            .rsplit('\n')
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        let since = *self.error_lines.lock().expect("error count");
+        // One deadline covers the send and the whole answer.
+        let started = Instant::now();
+        let sent = format!("{batch}echo {sentinel}\n").into_bytes();
+        if self.input.send(sent).is_err() {
+            return Err(self.exited("its input closed", &[], since));
+        }
+        self.statistics.exchanges += 1;
+        let mut lines = Vec::new();
+        loop {
+            let remaining = self.options.timeout.saturating_sub(started.elapsed());
+            let received = if remaining.is_zero() {
+                Err(RecvTimeoutError::Timeout)
+            } else {
+                self.lines.recv_timeout(remaining)
+            };
+            match received {
+                Ok(line) => match strip_prompts(&line) {
+                    answer if answer == sentinel => return Ok(lines),
+                    answer => lines.push(answer.to_owned()),
+                },
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(Error::Timeout {
+                        command,
+                        timeout: self.options.timeout,
+                        context: self.unanswered(&lines, since),
+                    })
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    return Err(self.exited("it stopped answering", &lines, since));
+                }
+            }
+        }
+    }
+
+    /// What the child did emit in an exchange it never finished, bounded
+    /// to [`DIAGNOSIS_LINES`] of each stream.
+    fn unanswered(&self, lines: &[String], since: u64) -> String {
+        let stdout = lines[lines.len().saturating_sub(DIAGNOSIS_LINES)..].join("\n");
+        let partial = self.partial.lock().expect("partial line");
+        let partial = &partial[partial.len().saturating_sub(PARTIAL_BYTES)..];
+        let stderr = self.output_since(since);
+        let stderr = stderr.lines().collect::<Vec<_>>();
+        let stderr = stderr[stderr.len().saturating_sub(DIAGNOSIS_LINES)..].join("\n");
+        format!(
+            "stdout:\n{stdout}\nunterminated stdout: {:?}\nstderr:\n{stderr}",
+            String::from_utf8_lossy(partial)
+        )
+    }
+
+    /// The child's exit status when it has one, and the output it emitted
+    /// in the exchange it left in, `lines` of standard output and what it
+    /// wrote to standard error since `since`: nothing, when it was taken
+    /// away without a word.
+    fn exited(&mut self, what: &str, lines: &[String], since: u64) -> Error {
+        let status = self
+            .child
+            .try_wait()
+            .ok()
+            .flatten()
+            .map(|status| format!("exit status {status}"))
+            .unwrap_or_else(|| "no exit status yet".to_owned());
+        // Prompts alone say nothing.
+        let partial =
+            String::from_utf8_lossy(&self.partial.lock().expect("partial line")).into_owned();
+        let silent = lines
+            .iter()
+            .map(String::as_str)
+            .chain([strip_prompts(&partial)])
+            .all(|line| line.trim().is_empty())
+            && self.output_since(since).trim().is_empty();
+        let context = match silent {
+            false => format!(
+                "{what}: {status}; it emitted:\n{}",
+                self.unanswered(lines, since)
+            ),
+            true => format!("{what}: {status}, and it emitted no diagnostic"),
+        };
+        Error::Exited { context }
+    }
+
+    /// The last `count` lines of the child's standard error.
+    fn output_tail(&self, count: usize) -> String {
+        let tail = self.error_tail.lock().expect("error tail");
+        tail.iter()
+            .skip(tail.len().saturating_sub(count))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The lines of standard error the child wrote since `since`.
+    fn output_since(&self, since: u64) -> String {
+        let tail = self.error_tail.lock().expect("error tail");
+        let seen = *self.error_lines.lock().expect("error count");
+        let recent = seen.saturating_sub(since).min(tail.len() as u64) as usize;
+        tail.iter()
+            .skip(tail.len() - recent)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The standard error written since `since`, waiting a bounded while for
+    /// a line naming `node`: the stream has its own thread, so the sentinel
+    /// on standard output can overtake it.
+    fn output_naming(&self, since: u64, node: &str) -> String {
+        let mut output = self.output_since(since);
+        for _ in 0..100 {
+            if output.to_ascii_lowercase().contains(node) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            output = self.output_since(since);
+        }
+        output
+    }
+
+    /// The number of points in the child's plot, zero when it has none.
+    /// Read into the engine, so that no index is ever stored among the
+    /// circuit's vectors, where it would overwrite a node of the same name.
+    fn point_count(&mut self) -> Result<usize, Error> {
+        let lines = self.exchange("print length(time)\n")?;
+        let Some(text) = lines
+            .iter()
+            .find_map(|line| line.strip_prefix("length(time) = "))
+        else {
+            return Ok(0);
+        };
+        text.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|count| count.is_finite() && *count >= 0.0)
+            .map(|count| count as usize)
+            .ok_or_else(|| Error::Protocol {
+                message: format!("the child's point count reads `{text}`"),
+            })
+    }
+
+    /// Print the points `indices` of every column and parse them. A point is
+    /// left out when the child prints no time for it.
+    fn read_points(&mut self, indices: std::ops::Range<usize>) -> Result<Vec<Point>, Error> {
+        let since = *self.error_lines.lock().expect("error count");
+        let mut batch = String::new();
+        for index in indices.clone() {
+            // One `print` per column: a node the circuit does not have
+            // spoils its own line alone, and the others still answer.
+            batch.push_str(&format!("print time[{index}]\n"));
+            for column in &self.columns {
+                batch.push_str(&format!("print v({column})[{index}]\n"));
+            }
+        }
+        let lines = self.exchange(&batch)?;
+        let mut points = Vec::with_capacity(indices.len());
+        for index in indices {
+            let point = parse_point(&lines, &self.columns, index).map_err(|error| match error {
+                Error::UnknownNode { node, .. } => Error::UnknownNode {
+                    context: self.output_naming(since, &node),
+                    node,
+                },
+                other => other,
+            })?;
+            points.extend(point);
+        }
+        Ok(points)
+    }
+
+    fn read_point(&mut self, index: usize) -> Result<Option<Point>, Error> {
+        Ok(self.read_points(index..index + 1)?.pop())
+    }
+
+    /// The last point of the child's plot: the landing.
+    fn last_point(&mut self) -> Result<Option<Point>, Error> {
+        match self.point_count()? {
+            0 => Ok(None),
+            count => self.read_point(count - 1),
+        }
+    }
+
+    /// Every comparator that changes level on the child's points after
+    /// `from_fs`, read back as far as `quiet_fs`, before which the proposal
+    /// met no threshold, with the level it is left at: hysteresis is followed point
+    /// by point, so that a threshold passed and left again before the
+    /// landing still counts.
+    fn transitions(&mut self, from_fs: u64, quiet_fs: f64) -> Result<Vec<(usize, Logic)>, Error> {
+        let mut end = self.point_count()?;
+        let mut points = Vec::new();
+        let mut size = 4;
+        while end > 0 {
+            let start = end.saturating_sub(size);
+            size = (2 * size).min(POINTS_PER_EXCHANGE);
+            let chunk = self.read_points(start..end)?;
+            let far_enough = chunk
+                .first()
+                .is_some_and(|point| point.time_fs <= quiet_fs.max(from_fs as f64));
+            points.splice(0..0, chunk);
+            if far_enough {
+                break;
+            }
+            end = start;
+        }
+        let mut changed = Vec::new();
+        for (index, ((_, comparator), &column)) in self
+            .comparators
+            .iter()
+            .zip(&self.comparator_columns)
+            .enumerate()
+        {
+            let mut state = ComparatorState { ..*comparator };
+            let mut crossed = false;
+            for point in &points {
+                if point.time_fs <= from_fs as f64 || point.is_at(from_fs) {
+                    continue;
+                }
+                if let Some((_, level)) = state.reached(point.volts[column]) {
+                    state.level = level;
+                    crossed = true;
+                }
+            }
+            if crossed {
+                changed.push((index, state.level));
+            }
+        }
+        Ok(changed)
+    }
+
+    fn alter(&self, volts: f64) -> String {
+        format!("alter {} dc={volts:.17e}\n", self.drive.source)
+    }
+
+    /// Read the source back after a change, so that a change the child did
+    /// not take never enters the history.
+    fn verify_drive(&mut self, volts: f64, since: u64) -> Result<(), Error> {
+        let name = self.drive.source.to_ascii_lowercase();
+        let lines = self.exchange(&format!("print @{name}[dc]\n"))?;
+        let prefix = format!("@{name}[dc] = ");
+        let read = lines
+            .iter()
+            .filter_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix(&prefix)
+                    .map(str::to_owned)
+            })
+            .find_map(|value| value.trim().parse::<f64>().ok());
+        if read.is_some_and(|read| (read - volts).abs() <= 1.0e-12 * volts.abs()) {
+            return Ok(());
+        }
+        let stderr = self.output_naming(since, &name);
+        let said = lines[lines.len().saturating_sub(DIAGNOSIS_LINES)..].join("\n");
+        Err(Error::DriveRejected {
+            source: self.drive.source.clone(),
+            context: format!("asked for {volts} V\n{said}\n{stderr}"),
+        })
+    }
+
+    /// Make the source changes of a replayed landing.
+    fn re_alter(&mut self, alters: &[f64]) -> Result<(), Error> {
+        if alters.is_empty() {
+            return Ok(());
+        }
+        let batch = alters
+            .iter()
+            .map(|&volts| self.alter(volts))
+            .collect::<String>();
+        self.exchange(&batch)?;
+        Ok(())
+    }
+
+    /// The voltage the drive takes for `outputs`: `volts_per_count` times
+    /// the code they spell, most significant bit first, or
+    /// `unknown_voltage` while any of them is `x` or `z`. A code the voltage
+    /// cannot hold exactly is refused ([`Error::UnsupportedCode`]).
+    fn stamp(&self, outputs: &[Logic]) -> Result<f64, Error> {
+        if outputs
+            .iter()
+            .any(|level| matches!(level, Logic::X | Logic::Z))
+        {
+            return Ok(self.drive.unknown_voltage);
+        }
+        let bits = outputs
+            .iter()
+            .position(|&level| level == Logic::One)
+            .map_or(0, |first| outputs.len() - first);
+        if bits > f64::MANTISSA_DIGITS as usize {
+            return Err(Error::UnsupportedCode { bits });
+        }
+        let code = outputs.iter().fold(0u64, |code, &level| {
+            2 * code + u64::from(level == Logic::One)
+        });
+        let volts = self.drive.volts_per_count * code as f64;
+        match volts.is_finite() {
+            true => Ok(volts),
+            false => Err(Error::UnsupportedCode { bits }),
+        }
+    }
+
+    /// Bring the child back to the solution it had at `now_fs`, the last
+    /// committed landing, by re-enacting the history from tick zero. The
+    /// first stamp of tick zero goes in before the `run`, so the operating
+    /// point is solved with it; every later one is made where it was, at
+    /// its landing.
+    fn replay(&mut self) -> Result<(), Error> {
+        let history = self.history.clone();
+        let Some((&initial, later)) = history.first().and_then(|first| first.alters.split_first())
+        else {
+            return Err(Error::Protocol {
+                message: "a replay before the initial state".to_owned(),
+            });
+        };
+        self.statistics.replays += 1;
+        let batch = format!(
+            "{}destroy all\ndelete all\nstop after 1\nrun\n",
+            self.alter(initial)
+        );
+        self.exchange(&batch)?;
+        self.re_alter(later)?;
+        for landing in &history[1..] {
+            let resume = format!(
+                "delete all\nstop when time = {}f\nresume\n",
+                landing.tick_fs
+            );
+            self.exchange(&resume)?;
+            self.re_alter(&landing.alters)?;
+        }
+        let point = self.last_point()?;
+        match point {
+            Some(point) if point.is_at(self.now_fs) => {
+                let differs = point
+                    .volts
+                    .iter()
+                    .zip(&self.volts)
+                    .position(|(replayed, committed)| replayed.to_bits() != committed.to_bits());
+                let Some(column) = differs else {
+                    return Ok(());
+                };
+                self.statistics.replay_mismatches += 1;
+                Err(Error::ReplayMismatch {
+                    at_fs: self.now_fs,
+                    node: self.columns[column].clone(),
+                    committed: format!("{:e}", self.volts[column]),
+                    replayed: format!("{:e}", point.volts[column]),
+                })
+            }
+            Some(point) => Err(Error::Protocol {
+                message: format!(
+                    "a replay to {} fs landed at {} fs",
+                    self.now_fs, point.time_fs
+                ),
+            }),
+            None => Err(self.solver_stopped()),
+        }
+    }
+
+    /// The child's diagnosis for a run that stopped with nothing to show.
+    /// Its standard error may still be on its way, so an empty tail is
+    /// read again after a pause.
+    fn solver_stopped(&mut self) -> Error {
+        let mut diagnosis = nonempty(self.output_tail(DIAGNOSIS_LINES));
+        if diagnosis.is_none() {
+            std::thread::sleep(Duration::from_millis(50));
+            diagnosis = nonempty(self.output_tail(DIAGNOSIS_LINES));
+        }
+        classify(diagnosis.unwrap_or_else(|| "no output".to_owned()))
+    }
+
+    /// Every comparator that has reached an armed threshold at `point`,
+    /// with that threshold and the level it gives.
+    fn reached(&self, point: &Point) -> Vec<(usize, f64, Logic)> {
+        self.comparators
+            .iter()
+            .zip(&self.comparator_columns)
+            .enumerate()
+            .filter_map(|(index, ((_, comparator), &column))| {
+                let (threshold, level) = comparator.reached(point.volts[column])?;
+                Some((index, threshold, level))
+            })
+            .collect()
+    }
+
+    /// Date each crossing of `reached` between `before` and `now`, on the
+    /// child's own times, and return the earliest tick with the
+    /// comparators that cross by it, in index order.
+    fn landing(
+        &self,
+        reached: &[(usize, f64, Logic)],
+        before: &Point,
+        now: &Point,
+        from_fs: u64,
+    ) -> Result<(u64, Vec<(usize, Logic)>), Error> {
+        let mut ticks = Vec::with_capacity(reached.len());
+        for &(index, threshold, _) in reached {
+            let column = self.comparator_columns[index];
+            let (t0, v0) = (before.time_fs, before.volts[column]);
+            let (t1, v1) = (now.time_fs, now.volts[column]);
+            if v0 == v1 || !(v1 - v0).is_finite() {
+                return Err(Error::Protocol {
+                    message: format!(
+                        "v({}) reads {v0} V at {t0} fs and {v1} V at {t1} fs around its crossing",
+                        self.comparators[index].0
+                    ),
+                });
+            }
+            let fraction = ((threshold - v0) / (v1 - v0)).clamp(0.0, 1.0);
+            let time_fs = t0 + fraction * (t1 - t0);
+            // The first tick at or after the crossing, never the start
+            // itself: a comparator at its threshold at the start is not a
+            // new crossing. There is no allowance below the ceiling, and no
+            // crossing is dated where the child's time cannot resolve it.
+            if 4.0 * f64::EPSILON * time_fs >= 0.5 {
+                return Err(Error::TimingPrecision {
+                    at_fs: ceiling_tick(time_fs),
+                });
+            }
+            let tick_fs = ceiling_tick(time_fs);
+            ticks.push(tick_fs.max(from_fs.saturating_add(1)).min(now.tick_fs()));
+        }
+        let tick_fs = ticks.iter().copied().min().expect("a reached comparator");
+        let set = reached
+            .iter()
+            .zip(ticks)
+            .filter(|(_, tick)| *tick == tick_fs)
+            .map(|(&(index, _, level), _)| (index, level))
+            .collect();
+        Ok((tick_fs, set))
+    }
+
+    /// Take the levels of the crossing comparators over, and the point as
+    /// the committed one.
+    fn commit(&mut self, point: Point, tick_fs: u64, crossings: &[(usize, Logic)]) -> AnalogStep {
+        for &(index, level) in crossings {
+            self.comparators[index].1.level = level;
+        }
+        if self.history.last().map(|landing| landing.tick_fs) != Some(tick_fs) {
+            self.history.push(Landing {
+                tick_fs,
+                alters: Vec::new(),
+            });
+        }
+        self.now_fs = tick_fs;
+        self.volts.clone_from(&point.volts);
+        self.fresh.push(Sample {
+            tick_fs,
+            volts: point.volts,
+        });
+        AnalogStep {
+            reached_fs: self.now_fs,
+            crossings: crossings
+                .iter()
+                .map(|&(comparator, _)| Crossing {
+                    tick_fs: self.now_fs,
+                    comparator,
+                })
+                .collect(),
+            jumps: Vec::new(),
+            right_limit_pending: false,
+        }
+    }
+
+    /// Advance the proposal to `until_fs` and take the landing it gives:
+    /// the horizon, or the first crossing's tick, which the child is
+    /// replayed to when the proposal passed it.
+    fn propose(&mut self, from_fs: u64, until_fs: u64) -> Result<AnalogStep, Error> {
+        let mut batch = format!("delete all\nstop when time = {until_fs}f\n");
+        for (node, comparator) in &self.comparators {
+            for (threshold, level) in comparator.armed() {
+                let relation = if level == Logic::One { "ge" } else { "le" };
+                batch.push_str(&format!(
+                    "stop when v({node}) {relation} {threshold:.17e}\n"
+                ));
+            }
+        }
+        batch.push_str("resume\n");
+        let since = *self.error_lines.lock().expect("error count");
+        self.exchange(&batch)?;
+        let count = self.point_count()?;
+        let now = match count {
+            0 => None,
+            _ => self.read_point(count - 1)?,
+        };
+        let Some(now) = now else {
+            return Err(self.solver_stopped());
+        };
+        if now.tick_fs() > until_fs {
+            return Err(Error::Protocol {
+                message: format!(
+                    "asked to stop at {until_fs} fs, the child landed at {} fs",
+                    now.time_fs
+                ),
+            });
+        }
+        let reached = self.reached(&now);
+        if reached.is_empty() {
+            return match now.is_at(until_fs) {
+                true => Ok(self.commit(now, until_fs, &[])),
+                false => {
+                    let diagnosis = nonempty(self.output_since(since))
+                        .or_else(|| nonempty(self.output_tail(DIAGNOSIS_LINES)))
+                        .unwrap_or_else(|| "no output".to_owned());
+                    Err(classify(format!(
+                        "at {} fs before the horizon at {until_fs} fs: {diagnosis}",
+                        now.time_fs
+                    )))
+                }
+            };
+        };
+        let before = match count {
+            0 | 1 => None,
+            _ => self.read_point(count - 2)?,
+        };
+        let Some(before) = before else {
+            return Err(Error::Protocol {
+                message: "the child has no point before its landing".to_owned(),
+            });
+        };
+        let (tick_fs, mut set) = self.landing(&reached, &before, &now, from_fs)?;
+        if now.is_at(tick_fs) {
+            return Ok(self.commit(now, tick_fs, &set));
+        }
+        self.replay()?;
+        let resume = format!("delete all\nstop when time = {tick_fs}f\nresume\n");
+        self.exchange(&resume)?;
+        let Some(exact) = self.last_point()? else {
+            return Err(self.solver_stopped());
+        };
+        if !exact.is_at(tick_fs) {
+            return Err(Error::Protocol {
+                message: format!(
+                    "asked to land at {tick_fs} fs, the child landed at {} fs",
+                    exact.time_fs
+                ),
+            });
+        }
+        // The child stopped at the first threshold it reached. Others may
+        // cross, and even cross back, between there and the tick: the points
+        // up to the tick complete the set and give the levels.
+        // A step of margin: the replay may step differently near its stop.
+        let quiet_fs = before.time_fs - self.options.max_step_fs as f64;
+        for (index, level) in self.transitions(from_fs, quiet_fs)? {
+            match set.iter_mut().find(|(member, _)| *member == index) {
+                Some(member) => member.1 = level,
+                None => set.push((index, level)),
+            }
+        }
+        set.sort_by_key(|&(index, _)| index);
+        Ok(self.commit(exact, tick_fs, &set))
+    }
+}
+
+/// Write each batch to the child's standard input on a thread of its own.
+/// The thread ends, closing the pipe, when a write fails or the engine is
+/// dropped; a write blocked on a full pipe ends with the child.
+fn spawn_writer(mut stdin: ChildStdin) -> Sender<Vec<u8>> {
+    let (sender, batches) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        for batch in batches {
+            if stdin
+                .write_all(&batch)
+                .and_then(|()| stdin.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    sender
+}
+
+/// Read `stream` to its end on a thread of its own, handing each line to
+/// `deliver` until it declines. The bytes of a line still waiting for its
+/// newline are held in `partial`, where a timeout can report them.
+fn spawn_reader<R: io::Read + Send + 'static>(
+    mut stream: R,
+    partial: Arc<Mutex<Vec<u8>>>,
+    mut deliver: impl FnMut(String) -> bool + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let read = match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let mut pending = partial.lock().expect("partial line");
+            for &byte in &chunk[..read] {
+                if byte != b'\n' {
+                    pending.push(byte);
+                } else if !deliver(String::from_utf8_lossy(&std::mem::take(&mut *pending)).into()) {
+                    return;
+                }
+            }
+        }
+    });
+}
+
+/// The line without the prompts (`ngspice 12 -> `) the child put before it.
+fn strip_prompts(mut line: &str) -> &str {
+    while let Some((number, rest)) = line
+        .strip_prefix("ngspice ")
+        .and_then(|rest| rest.split_once(" -> "))
+    {
+        if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            break;
+        }
+        line = rest;
+    }
+    line
+}
+
+/// Whether the line is one the engine owns: an analysis or a control block.
+fn is_owned_line(line: &str) -> bool {
+    let first = line
+        .split(char::is_whitespace)
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    [
+        ".tran", ".op", ".dc", ".ac", ".tf", ".pz", ".noise", ".disto", ".sens", ".sp", ".control",
+    ]
+    .contains(&first.as_str())
+}
+
+/// Whether a node or source name stays one argument of the child's commands:
+/// ASCII letters, digits, `_`, `.` and `#`, so that nothing in it separates,
+/// quotes, substitutes or computes.
+fn is_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.#".contains(&byte))
+}
+
+fn seconds(tick_fs: u64) -> f64 {
+    tick_fs as f64 / FS_PER_SECOND
+}
+
+fn nonempty(text: String) -> Option<String> {
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// The error for a child that stopped, from its output: the solver's own
+/// failures are told apart from anything else.
+fn classify(diagnosis: String) -> Error {
+    let lower = diagnosis.to_ascii_lowercase();
+    if SOLVER_FAILURES.iter().any(|needle| lower.contains(needle)) {
+        Error::Convergence { diagnosis }
+    } else {
+        Error::Simulator { diagnosis }
+    }
+}
+
+/// Parse the lines of `print time[i] v(a)[i] ...`: a `name[i] = value` line
+/// per column. `None` when there is no time line: the child has no point.
+fn parse_point(lines: &[String], columns: &[String], index: usize) -> Result<Option<Point>, Error> {
+    let subscript = format!("[{index}] = ");
+    let value = |name: &str| -> Result<Option<f64>, Error> {
+        let found = lines
+            .iter()
+            .filter_map(|line| line.strip_prefix(name))
+            .find_map(|rest| rest.strip_prefix(subscript.as_str()));
+        match found {
+            None => Ok(None),
+            Some(value) => value
+                .trim()
+                .parse::<f64>()
+                .map(Some)
+                .map_err(|_| Error::Protocol {
+                    message: format!("a printed value reads `{value}`"),
+                }),
+        }
+    };
+    let Some(time_s) = value("time")? else {
+        return Ok(None);
+    };
+    let time_fs = time_s * FS_PER_SECOND;
+    if !time_fs.is_finite() || time_s < 0.0 || time_fs >= u64::MAX as f64 {
+        return Err(Error::Protocol {
+            message: format!("the child's time reads `{time_s}` s"),
+        });
+    }
+    let mut volts = Vec::with_capacity(columns.len());
+    for column in columns {
+        match value(&format!("v({column})"))? {
+            Some(volts_at_node) if volts_at_node.is_finite() => volts.push(volts_at_node),
+            Some(volts_at_node) => {
+                return Err(Error::Protocol {
+                    message: format!("v({column}) reads `{volts_at_node}` V"),
+                })
+            }
+            None => {
+                return Err(Error::UnknownNode {
+                    node: column.clone(),
+                    context: String::new(),
+                })
+            }
+        }
+    }
+    Ok(Some(Point { time_fs, volts }))
+}
+
+impl Drop for NgspiceEngine {
+    fn drop(&mut self) {
+        let _ = self.close(Duration::from_secs(2));
+    }
+}
+
+impl AnalogProbe for NgspiceEngine {
+    fn variables(&self) -> Vec<(String, Quantity)> {
+        self.columns
+            .iter()
+            .map(|column| (format!("v({column})"), Quantity::Voltage))
+            .collect()
+    }
+
+    fn drain_samples(&mut self, mut emit: impl FnMut(u64, &[f64])) {
+        for sample in self.fresh.drain(..) {
+            emit(sample.tick_fs, &sample.volts);
+        }
+    }
+}
+
+impl NgspiceEngine {
+    /// [`AnalogEngine::initialize`] with its failure typed.
+    pub fn try_initialize(&mut self, outputs: &[Logic]) -> Result<(), Error> {
+        let volts = self.stamp(outputs)?;
+        let batch = format!(
+            "{}destroy all\ndelete all\nstop after 1\nrun\n",
+            self.alter(volts)
+        );
+        let since = *self.error_lines.lock().expect("error count");
+        self.exchange(&batch)?;
+        let point = match self.read_point(0)? {
+            Some(point) => point,
+            None => return Err(self.solver_stopped()),
+        };
+        self.verify_drive(volts, since)?;
+        if !point.is_at(0) {
+            return Err(Error::Protocol {
+                message: format!(
+                    "the initial point lies at {} fs, not at tick zero",
+                    point.time_fs
+                ),
+            });
+        }
+        self.drive.stamped = Some(volts);
+        for ((_, comparator), &column) in self.comparators.iter_mut().zip(&self.comparator_columns)
+        {
+            let volts = point.volts[column];
+            comparator.level = if volts >= comparator.high {
+                Logic::One
+            } else if volts <= comparator.low {
+                Logic::Zero
+            } else {
+                Logic::X
+            };
+        }
+        self.now_fs = 0;
+        self.volts.clone_from(&point.volts);
+        self.history = vec![Landing {
+            tick_fs: 0,
+            alters: vec![volts],
+        }];
+        self.fresh.push(Sample {
+            tick_fs: 0,
+            volts: point.volts,
+        });
+        Ok(())
+    }
+
+    /// [`AnalogEngine::advance`] with its failure typed.
+    pub fn try_advance(&mut self, from_fs: u64, until_fs: u64) -> Result<AnalogStep, Error> {
+        if self.history.is_empty() {
+            return Err(Error::Uninitialized);
+        }
+        if from_fs != self.now_fs {
+            return Err(Error::NotAtTick {
+                now_fs: self.now_fs,
+                at_fs: from_fs,
+            });
+        }
+        if until_fs > self.options.stop_fs {
+            return Err(Error::BeyondStop {
+                until_fs,
+                stop_fs: self.options.stop_fs,
+            });
+        }
+        if until_fs > MAX_TICK_FS {
+            return Err(Error::TimingPrecision { at_fs: until_fs });
+        }
+        if until_fs.saturating_sub(from_fs) < self.min_interval_fs {
+            return Err(Error::IntervalTooShort {
+                from_fs,
+                until_fs,
+                min_interval_fs: self.min_interval_fs,
+            });
+        }
+        self.propose(from_fs, until_fs)
+    }
+
+    /// [`AnalogEngine::apply_outputs`] with its failure typed.
+    pub fn try_apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> Result<(), Error> {
+        if self.history.is_empty() {
+            return Err(Error::Uninitialized);
+        }
+        if at_fs != self.now_fs {
+            return Err(Error::NotAtTick {
+                now_fs: self.now_fs,
+                at_fs,
+            });
+        }
+        let volts = self.stamp(outputs)?;
+        if self.drive.stamped == Some(volts) {
+            return Ok(());
+        }
+        let since = *self.error_lines.lock().expect("error count");
+        self.exchange(&self.alter(volts))?;
+        self.verify_drive(volts, since)?;
+        self.drive.stamped = Some(volts);
+        self.history
+            .last_mut()
+            .expect("the history holds the initial state")
+            .alters
+            .push(volts);
+        Ok(())
+    }
+}
+
+impl AnalogEngine for NgspiceEngine {
+    type Checkpoint = ();
+
+    fn initialize(&mut self, outputs: &[Logic]) -> AnalogResult<()> {
+        self.try_initialize(outputs)
+            .map_err(|error| error.to_string())
+    }
+
+    fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
+        self.try_advance(from_fs, until_fs)
+            .map_err(|error| error.to_string())
+    }
+
+    fn add_breakpoint(&mut self, _at_fs: u64) {}
+
+    fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> AnalogResult<()> {
+        self.try_apply_outputs(at_fs, outputs)
+            .map_err(|error| error.to_string())
+    }
+
+    fn comparator_levels(&self) -> Vec<Logic> {
+        self.comparators
+            .iter()
+            .map(|(_, comparator)| comparator.level)
+            .collect()
+    }
+
+    fn restore(&mut self, _: ()) {
+        unreachable!("the conservative engine never offers a checkpoint");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_prompts;
+
+    #[test]
+    fn prompts_are_stripped_from_an_answer_and_not_from_its_echo() {
+        assert_eq!(strip_prompts("@@3"), "@@3");
+        assert_eq!(strip_prompts("ngspice 84 -> @@3"), "@@3");
+        assert_eq!(strip_prompts("ngspice 1 -> ngspice 2 -> @@3"), "@@3");
+        assert_eq!(strip_prompts("ngspice 84 -> echo @@3"), "echo @@3");
+        assert_eq!(strip_prompts("ngspice-47 done"), "ngspice-47 done");
+    }
+}

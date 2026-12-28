@@ -1,7 +1,9 @@
 # Local tooling landing fixes for PR #92 on top of Repo Skills v0.31.11.
-# Remove all four pins together once the release passes the direct, staged
+# Remove all six pins together once the release passes the direct, staged
 # and retry cases in scripts/test-staged-loom-landing.sh with its own guides.
 .claude/skills/repo/references/update-tools-update.md
 .agents/skills/repo/references/update-tools-update.md
 .claude/skills/repo/references/update-tools-landing.md
 .agents/skills/repo/references/update-tools-landing.md
+.claude/commands/repo/update-tools.md
+.agents/skills/repo-update-tools/SKILL.md

@@ -3,7 +3,7 @@
 Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 4, before applying the update, then finish the remaining landing procedure in step 5. The default landing behavior and explicit confirmation for pushing the `tooling/…` branch stay inline in the command.
 
 1. **Isolate the installer's footprint.** Reserve a private directory for this
-   update's path lists. For a direct install, record pre-existing edits after
+   update's path lists. For an in-place update, record pre-existing edits after
    confirmation and before applying. Use the same `$FOOTPRINT` for the rest
    of this tool's run.
 
@@ -15,8 +15,8 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    fi
    ```
 
-   After applying, collect the paths in `$APPLY`. A direct install uses the
-   paths that became dirty during the install. A fresh detached Loom checkout
+   After applying, collect the paths in `$APPLY`. An in-place update uses the
+   paths that became dirty during the install. A private tooling checkout
    uses its entire status. NUL-delimited records preserve literal filenames,
    including both sides of a rename. Include individual untracked files even
    when the user's status settings hide them.
@@ -51,7 +51,7 @@ PY
 
    An empty `$FOOTPRINT/paths` means the installer changed nothing. Report
    "already current" and skip the commit. The tooling block below also removes
-   an idle Loom staging checkout after Git verifies that it is clean.
+   an idle staging checkout after Git verifies that it is clean.
 
 2. **Cross-check the flagged set before committing.** Staging is the last point
    at which a dropped repo-local patch is still cheap to recover, so show the
@@ -60,40 +60,6 @@ PY
 
 ```bash
 comparison=(--cached)
-if [ -s "$FOOTPRINT/paths" ] && [ "$LAND_SHAPE" = tooling ] && [ "$APPLY" = "$LAND" ]; then
-  # Review and commit the same immutable tree. Compare its complete diff
-  # to the installer footprint before accepting it from a shared index.
-  DIRECT_TREE=$(git -C "$LAND" write-tree) || exit 1
-  python3 - "$LAND" "$LAND_BASE" "$DIRECT_TREE" "$FOOTPRINT/paths" <<'PY' || exit 1
-import os
-import subprocess
-import sys
-from pathlib import Path
-
-land, base, tree, footprint = sys.argv[1:]
-git = ["git", "-C", land, "--literal-pathspecs"]
-staged = subprocess.check_output(git + [
-    "diff", "--ignore-submodules=none", "--no-renames", "--name-only", "-z", base, tree, "--"
-])
-expected = set(Path(footprint).read_bytes().split(b"\0"))
-actual = set(staged.split(b"\0"))
-outside = actual - expected
-if outside:
-    sys.exit(f"Path {os.fsdecode(min(outside))!r} is outside the installer footprint. "
-             "Inspect the preserved index before retrying.")
-# Reapplying a consumer patch can restore the exact base bytes. An omitted
-# path must be clean, including a newly added file that someone unstaged.
-missing = expected - actual
-if missing:
-    dirty = subprocess.check_output(git + [
-        "status", "--porcelain=v1", "--untracked-files=all", "--ignored", "--", *sorted(missing)
-    ])
-    if dirty:
-        sys.exit("Installer changes missing from the staged tree: " + os.fsdecode(dirty).rstrip())
-    Path(footprint).write_bytes(staged)
-PY
-  comparison=("$LAND_BASE" "$DIRECT_TREE")
-fi
 paths=()
 while IFS= read -r -d '' path; do paths+=("$path"); done < "$FOOTPRINT/paths"
 if (( ${#paths[@]} )); then
@@ -118,7 +84,7 @@ fi
    flagged") so the absence is a reported result rather than an unasked
    question.
 
-   On Loom's staged path the staged set is the staging checkout's whole
+   On the tooling shape the staged set is the staging checkout's whole
    status, so this is also where a path that is *not* the update's would show
    — one a checkout hook left behind when the staging worktree was created
    (the resync warns when it sees such paths, and its own printed `git add`
@@ -138,8 +104,8 @@ fi
    reset local `$DEFAULT` afterwards (repo#530). That is why step 4 selected
    the checkout *before* the update ran: on the `tooling` shape every commit
    is made in a detached checkout based on the preview. Loom supplies that
-   checkout through `--output`. For direct installers the block copies the
-   staged tree into a disposable worktree before committing. Git locks the
+   checkout through `--output`. For direct installers step 4 creates the private
+   checkout before preview. Git locks the
    landing index, HEAD and branch before publishing the update.
    Choose the block for `$LAND_SHAPE`.
 
@@ -207,7 +173,7 @@ it from either branch:**
 ```bash
 if [ "$LAND_SHAPE" = "tooling" ]; then
   # An empty changed list = the updater was a no-op (repo#1614): land nothing,
-  # and on Loom's staged path drop the idle staging worktree — a PLAIN remove,
+  # and on the tooling path drop the idle staging worktree — a PLAIN remove,
   # which refuses one that still holds changes instead of discarding them.
   # `-c status.showUntrackedFiles=normal` keeps that refusal honest: the
   # remove's own clean check honours the operator's `no` setting, and would
@@ -225,15 +191,7 @@ if [ "$LAND_SHAPE" = "tooling" ]; then
     echo "already current — the updater changed nothing in $APPLY; nothing to commit."
   else
     if [ -z "${LANDED_COMMIT:-}" ]; then
-      # Copy a direct install into a detached checkout so commit hooks can
-      # run without writing through the landing checkout's HEAD.
-      if [ "$APPLY" = "$LAND" ]; then
-        [ -n "${DIRECT_TREE:-}" ] || { echo "Review the staged tree in step 2 before landing." >&2; exit 1; }
-        STAGING_ROOT=$(mktemp -d /tmp/update-tools-direct-XXXXXXXX) || exit 1
-        APPLY="$STAGING_ROOT/worktree"
-        git -C "$LAND" worktree add --detach --no-checkout "$APPLY" "$LAND_BASE" || exit 1
-        git -C "$APPLY" restore --source="$DIRECT_TREE" --staged --worktree -- :/ || exit 1
-      fi
+      [ "$APPLY" != "$LAND" ] || exit 1
       [ "$(git -C "$APPLY" rev-parse --verify HEAD)" = "$LAND_BASE" ] &&
         [ "$(git -C "$APPLY" rev-parse --abbrev-ref HEAD)" = HEAD ] ||
         { echo "ERROR: inspect the staging checkout at $APPLY. Expected detached HEAD at $LAND_BASE." >&2; exit 1; }
@@ -248,14 +206,14 @@ if [ "$LAND_SHAPE" = "tooling" ]; then
       [ "$(git -C "$APPLY" rev-parse --abbrev-ref HEAD)" = HEAD ] &&
       [ "$(git -C "$APPLY" rev-parse --verify HEAD)" = "$LANDED_COMMIT" ] ||
       { echo "ERROR: check the retained checkout and commit before retrying." >&2; exit 1; }
-    if ! python3 - "$LAND" "$BRANCH" "$LAND_BASE" "$LANDED_COMMIT" "$MSG" "${DIRECT_TREE:-}" <<'PY'
+    if ! python3 - "$LAND" "$BRANCH" "$LAND_BASE" "$LANDED_COMMIT" "$MSG" <<'PY'
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-land, branch, base, update, message, direct_tree = sys.argv[1:]
+land, branch, base, update, message = sys.argv[1:]
 git = ["git", "-C", land]
 
 def output(*args):
@@ -293,37 +251,31 @@ try:
             if (git_dir / state).exists():
                 sys.exit(f"Finish the Git operation in {land} ({state}) before landing.")
 
-        if direct_tree:
-            # A direct install already put its files in this checkout.
-            staged = subprocess.check_output(git + ["write-tree"], env=env, text=True).strip()
-            if staged != direct_tree or output("rev-parse", update + "^{tree}") != direct_tree:
-                sys.exit("The direct update index changed. Inspect both checkouts.")
-        else:
-            # Check local status on both sides of every file transition.
-            # Git status sees deleted files and the contents of directories,
-            # including ignored files that read-tree could silently replace.
-            changed = subprocess.check_output(git + [
-                "diff", "--ignore-submodules=none", "--no-renames", "--name-only", "-z", base, update, "--"
-            ])
-            paths = set()
-            for name in changed.split(b"\0")[:-1]:
-                path = Path(os.fsdecode(name))
-                # A local file or symlink can also obstruct a new descendant.
-                for parent in reversed(path.parents):
-                    entry = Path(land) / parent
-                    if entry.is_symlink() or (entry.exists() and not entry.is_dir()):
-                        path = parent
-                        break
-                paths.add(str(path))
-            if paths:
-                dirty = subprocess.check_output(git + [
-                    "--literal-pathspecs", "status", "--porcelain=v1", "--no-renames",
-                    "--untracked-files=all", "--ignore-submodules=none", "--ignored", "--", *sorted(paths)
-                ], env=env)
-                if dirty:
-                    sys.exit("Local changes overlap the update: " + os.fsdecode(dirty).rstrip())
-            subprocess.run(git + ["read-tree", "-m", "-u", base, update],
-                           env=env, check=True, stdin=subprocess.DEVNULL)
+        # Check local status on both sides of every file transition.
+        # Git status sees deleted files and the contents of directories,
+        # including ignored files that read-tree could silently replace.
+        changed = subprocess.check_output(git + [
+            "diff", "--ignore-submodules=none", "--no-renames", "--name-only", "-z", base, update, "--"
+        ])
+        paths = set()
+        for name in changed.split(b"\0")[:-1]:
+            path = Path(os.fsdecode(name))
+            # A local file or symlink can also obstruct a new descendant.
+            for parent in reversed(path.parents):
+                entry = Path(land) / parent
+                if entry.is_symlink() or (entry.exists() and not entry.is_dir()):
+                    path = parent
+                    break
+            paths.add(str(path))
+        if paths:
+            dirty = subprocess.check_output(git + [
+                "--literal-pathspecs", "status", "--porcelain=v1", "--no-renames",
+                "--untracked-files=all", "--ignore-submodules=none", "--ignored", "--", *sorted(paths)
+            ], env=env)
+            if dirty:
+                sys.exit("Local changes overlap the update: " + os.fsdecode(dirty).rstrip())
+        subprocess.run(git + ["read-tree", "-m", "-u", base, update],
+                       env=env, check=True, stdin=subprocess.DEVNULL)
         command("commit", "commit: ok")
         os.replace(lock, index)
 except BaseException:
@@ -334,7 +286,6 @@ PY
       echo "ERROR: inspect $LAND and the retained update at $APPLY. Restore '$BRANCH' at $LAND_BASE and resolve any overlap before retrying." >&2
       echo "Retained checkout: $APPLY" >&2
       echo "Retained commit: $LANDED_COMMIT" >&2
-      echo "Direct tree: ${DIRECT_TREE:-}" >&2
       exit 1
     fi
     # A PLAIN remove: the worktree is clean once its commit is on the branch.
@@ -349,11 +300,6 @@ PY
 fi
 ```
 
-   If a direct update stopped before commit creation because of a staged path
-   outside its footprint, inspect the landing index and move that change out
-   of staging. Restore any missing update path and repeat step 2 with the
-   original footprint before landing.
-
    **Retry a retained commit.** Inspect the update with
    `git -C "$APPLY" show --stat HEAD`. Check each checkout with
    `git -C "$APPLY" status --untracked-files=all` and
@@ -367,7 +313,6 @@ fi
    ```bash
    APPLY="<retained checkout>"
    LANDED_COMMIT="<full retained commit ID>"
-   DIRECT_TREE="<direct tree ID or empty string for Loom>"
    ```
 
    Fast-forward-merging into local `$DEFAULT` here would be worse than useless

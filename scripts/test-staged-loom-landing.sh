@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Run the installed update-tools blocks against local Git worktrees.
 # Pass a Repo Skills checkout at v0.31.14 (with v0.31.11 in its history)
-# to also run the installed resync's cross-version preview without network access.
+# to also run the installed resync's cross-version preview and install offline.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-fixture=$(mktemp -d)
+fixture=$(mktemp -d "$root/.landing-test-XXXXXXXX")
 trap 'rm -rf -- "$fixture"' EXIT
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
@@ -27,6 +27,7 @@ block() {
   ' "$1"
 }
 
+apply_update=$(block "$guide-update.md" "Loom's staged apply")
 setup=$(block "$guide-update.md" 'RESYNC=(')
 before_apply=$(block "$guide-landing.md" 'update-tools-footprint-')
 stage=$(block "$guide-landing.md" 'Stage ONLY those paths')
@@ -36,7 +37,7 @@ landing=$(block "$guide-landing.md" "Landed on '\$BRANCH'")
 preview=$(block "$guide-update.md" '/tmp/update-tools-dryrun.txt')
 run_preview() {
   # Run the guide in its own shell so it can interpret the dry-run's exit 2.
-  bash -c 'LAND=$1; shift; RESYNC=("$@"); source /dev/stdin' bash "$@" \
+  bash -c 'RESYNC_CWD=$1; shift; RESYNC=("$@"); source /dev/stdin' bash "$@" \
     <<< "${preview//\/tmp\/update-tools-/$fixture\/}"
 }
 
@@ -65,7 +66,7 @@ check_released_preview() (
   consumer="$fixture/consumer"
   git init -q "$consumer"
   # Exercise the installed v0.31.11 runner and its consumer metadata and pins.
-  git -C "$root" archive HEAD .claude/commands/repo .claude/skills/repo .agents/skills/repo \
+  git -C "$root" archive HEAD .claude/commands/repo .claude/skills/repo .agents/skills/repo .agents/skills/repo-update-tools \
     .repo/resync-ignore AGENTS.md CLAUDE.md | tar -x -C "$consumer"
   audit=.claude/commands/repo/audit.md
   echo 'consumer audit rule' >> "$consumer/$audit"
@@ -89,8 +90,60 @@ check_released_preview() (
   echo "PASS released-preview ($audit reaches confirmation)"
 )
 
-check_preview_records
-if (( $# > 0 )); then check_released_preview "$1"; fi
+check_released_install() {
+  local LAND_SHAPE BRANCH LAND CUR MSG PROTECTION_SOURCE RESYNC APPLY LAND_BASE
+  local src repo FOOTPRINT LANDED_COMMIT RESYNC_CWD runtime pin
+  local setup="$setup" apply_update="$apply_update"
+  src=$(cd "$1" && pwd -P)
+  repo="$fixture/consumer"
+  export LAND_SHAPE=tooling BRANCH=tooling/released LAND="$fixture/released"
+  export CUR=main MSG="update Repo Skills" PROTECTION_SOURCE=fixture
+  git -C "$repo" config user.name Fixture
+  git -C "$repo" config user.email fixture@example.invalid
+  git -C "$repo" worktree add -qb "$BRANCH" "$LAND" HEAD
+  setup=${setup//<tool-root>/.claude\/skills\/repo}
+  # shellcheck source=/dev/null
+  source /dev/stdin <<< "$setup"
+  export APPLY LAND_BASE
+  RESYNC+=(--source "$src")
+  apply_update=${apply_update//<tool-root>/.claude\/skills\/repo}
+  run_preview "$RESYNC_CWD" "${RESYNC[@]}"
+  # An overlapping draft exists before the footprint, and an unrelated
+  # edit arrives just after the actual updater returns.
+  echo 'local draft' >> "$LAND/AGENTS.md"
+  # shellcheck source=/dev/null
+  source /dev/stdin <<< "$before_apply"
+  export FOOTPRINT
+  # shellcheck source=/dev/null
+  source /dev/stdin <<< "$apply_update" > "$fixture/resync.log"
+  echo 'late edit' > "$LAND/README.md"
+  # shellcheck source=/dev/null
+  source /dev/stdin <<< "$stage"
+  # shellcheck source=/dev/null
+  source /dev/stdin <<< "$review" > "$fixture/release-stat"
+  if bash -c "$landing" > "$fixture/refusal" 2>&1; then exit 1; fi
+  grep -q 'Local changes overlap the update: .*AGENTS.md' "$fixture/refusal"
+  [[ "$(git -C "$LAND" rev-parse HEAD)" == "$LAND_BASE" ]]
+  [[ "$(tail -1 "$LAND/AGENTS.md")" == 'local draft' ]]
+  LANDED_COMMIT=$(git -C "$APPLY" rev-parse HEAD)
+  export LANDED_COMMIT
+  mv "$LAND/AGENTS.md" "$fixture/draft"
+  git -C "$LAND" restore AGENTS.md
+  bash -c "$landing"
+  [[ "$(git -C "$LAND" rev-parse HEAD)" == "$LANDED_COMMIT" ]]
+  [[ "$(git -C "$LAND" show HEAD:AGENTS.md)" == *v0.31.14* ]]
+  [[ "$(git -C "$LAND" show HEAD:AGENTS.md)" != *'local draft'* ]]
+  for runtime in .claude .agents; do
+    git -C "$LAND" show "HEAD:$runtime/skills/repo/install-metadata.json" |
+      jq -e '.version == "0.31.14"' >/dev/null
+  done
+  for pin in .claude/commands/repo/update-tools.md .agents/skills/repo-update-tools/SKILL.md; do
+    git -C "$LAND" diff --exit-code "$LAND_BASE" HEAD -- "$pin"
+  done
+  [[ "$(cat "$LAND/README.md")" == 'late edit' ]]
+  [[ "$(git -C "$LAND" status --porcelain)" == '?? README.md' ]]
+  echo "PASS released-install"
+}
 
 run_case() (
   scenario=$1
@@ -106,6 +159,16 @@ run_case() (
   if [[ $scenario == dir-* ]]; then
     mkdir "$repo/tracked-dir"
     echo original > "$repo/tracked-dir/one"
+  fi
+  if [[ $scenario == direct-hook ]]; then
+    mkdir "$repo/.githooks"
+    cat > "$repo/.githooks/post-commit" <<'HOOK'
+#!/bin/sh
+git rev-parse HEAD >> "$HOOK_LOG"
+HOOK
+    chmod +x "$repo/.githooks/post-commit"
+    export HOOK_LOG="$case_dir/commits"
+    git -C "$repo" config core.hooksPath .githooks
   fi
   git -C "$repo" add .
   git -C "$repo" commit -qm initial
@@ -128,7 +191,7 @@ run_case() (
     git -C "$repo" switch -q feature/topic
   fi
   main_tip=$(git -C "$repo" rev-parse main)
-  # Run the published preview setup with scratch files inside the fixture.
+  # Use the published checkout paths so relative hooks run as in production.
   if [[ $scenario == direct-* ]]; then
     setup=${setup//<tool-root>/.claude\/skills\/repo}
     BRANCH=tooling/update-repo-skills
@@ -136,15 +199,16 @@ run_case() (
   else
     setup=${setup//<tool-root>/.loom}
   fi
-  setup=${setup//\/tmp\/update-tools-loom-/$case_dir\/stage-}
   git -C "$repo" worktree add -qb "$BRANCH" "$LAND" "$base"
-  APPLY="$LAND"
   # shellcheck source=/dev/null
   source /dev/stdin <<< "$setup"
   export APPLY LAND_BASE
   [[ "$LAND_BASE" == "$base" ]]
   if [[ $scenario == direct-* ]]; then
-    [[ "$APPLY" == "$LAND" ]]
+    [[ "$APPLY" != "$LAND" && "$RESYNC_CWD" == "$APPLY" ]]
+    [[ "${RESYNC[0]}" == "$APPLY/.claude/skills/repo/scripts/resync-installed.sh" ]]
+    [[ "$(git -C "$APPLY" rev-parse HEAD)" == "$base" ]]
+    [[ "$(dirname "$STAGING_ROOT")" == "$case_dir" ]]
   else
     [[ "${RESYNC[*]:1}" == "--output $APPLY --base $base" ]]
     git -C "$repo" worktree add --detach -q "$APPLY" "$LAND_BASE"
@@ -153,11 +217,16 @@ run_case() (
     echo draft > "$LAND/notes"
   fi
   # Run the actual footprint and staging blocks around the installer writes.
-  before_apply=${before_apply//\/tmp\/update-tools-/$case_dir\/}
   # shellcheck source=/dev/null
   source /dev/stdin <<< "$before_apply"
   export FOOTPRINT
+  if [[ $scenario == direct-overlap ]]; then
+    echo draft > "$LAND/payload"
+  fi
   echo updated > "$APPLY/payload"
+  if [[ $scenario == direct-late-edit ]]; then
+    echo draft > "$LAND/notes"
+  fi
   echo installed > "$APPLY/ignored-file"
   git -C "$APPLY" add -f ignored-file
   if [[ $scenario == direct-success ]]; then
@@ -177,22 +246,15 @@ run_case() (
   source /dev/stdin <<< "$stage"
 
   if [[ $scenario == direct-early-stage ]]; then
-    # Stage a pre-existing draft between the real footprint and the first tree snapshot.
+    # Staging a local draft after the footprint must preserve its index entry.
     git -C "$LAND" add notes
-    before_review=$(git -C "$LAND" status --porcelain)
-    if bash -c "$review" > "$case_dir/review-log" 2>&1; then exit 1; fi
-    grep -Fq "'notes' is outside the installer footprint" "$case_dir/review-log"
-    [[ "$(git -C "$LAND" status --porcelain)" == "$before_review" ]]
-    [[ "$(git -C "$LAND" show :notes)" == draft && "$(git -C "$LAND" rev-parse HEAD)" == "$base" ]]
-    git -C "$LAND" restore --staged notes
   fi
   if [[ $scenario == direct-repatch ]]; then
     # Reapplying the consumer edit restores this path to its base contents.
-    git -C "$LAND" restore --source=HEAD --staged --worktree -- payload
+    git -C "$APPLY" restore --source=HEAD --staged --worktree -- payload
   fi
   # shellcheck source=/dev/null
   source /dev/stdin <<< "$review" > "$case_dir/diffstat"
-  export DIRECT_TREE
 
   case "$scenario" in
     switch|direct-switch) git -C "$LAND" switch -q main ;;  # identical OID, different branch
@@ -259,13 +321,12 @@ WRAPPER
   before_notes=$(cat "$LAND/notes")
   before=$(git -C "$LAND" status --porcelain)
   expected=$(git -C "$repo" rev-parse "$BRANCH")
-  recipe=${landing//\/tmp\/update-tools-/$case_dir\/}
   status=0
-  bash -c "$recipe" > "$case_dir/transcript" 2>&1 || status=$?
+  bash -c "$landing" > "$case_dir/transcript" 2>&1 || status=$?
   [[ "$(git -C "$repo" rev-parse main)" == "$main_tip" ]]
   [[ "$(git -C "$repo" rev-parse feature/topic)" == "$base" ]]
   case "$scenario" in
-  success|staged|direct-success|direct-early-stage|direct-repatch|locked|dir-clean)
+  success|staged|direct-success|direct-hook|direct-index|direct-late-edit|direct-early-stage|direct-repatch|locked|dir-clean)
     [[ $status == 0 ]] || { cat "$case_dir/transcript"; exit 1; }
     [[ -d "$LAND" ]]
     if git -C "$repo" worktree list --porcelain | grep -q '^detached$'; then exit 1; fi
@@ -288,7 +349,13 @@ WRAPPER
       [[ "$(cat "$LAND/tracked-dir")" == replacement ]]
       [[ "$(git -C "$LAND" show HEAD:tracked-dir)" == replacement ]]
       [[ -z "$(git -C "$LAND" status --porcelain)" ]]
-    elif [[ $scenario == direct-early-stage ]]; then
+    elif [[ $scenario == direct-hook ]]; then
+      [[ "$(tail -1 "$HOOK_LOG")" == "$(git -C "$LAND" rev-parse HEAD)" ]]
+      [[ "$(wc -l < "$HOOK_LOG")" == 3 ]]
+    elif [[ $scenario == direct-index ]]; then
+      [[ "$(git -C "$LAND" show :notes)" == local && "$(git -C "$LAND" show HEAD:notes)" == unrelated ]]
+    elif [[ $scenario == direct-early-stage || $scenario == direct-late-edit ]]; then
+      [[ "$(git -C "$LAND" status --porcelain)" == "$before" ]]
       [[ "$(git -C "$LAND" show HEAD:notes)" == unrelated && "$(cat "$LAND/notes")" == draft ]]
       [[ "$(git -C "$LAND" diff --name-only HEAD^ HEAD)" == $'ignored-file\npayload' ]]
     elif [[ $scenario == direct-success || $scenario == direct-repatch ]]; then
@@ -302,24 +369,12 @@ WRAPPER
     [[ $status != 0 && -d "$APPLY" ]]
     ! grep -q "Landed on" "$case_dir/transcript" || exit 1
     [[ "$(git -C "$repo" rev-parse "$BRANCH")" == "$expected" ]]
-    if [[ $scenario == direct-* ]]; then
-      if [[ $scenario == direct-restaged ]]; then
-        [[ "$(git -C "$LAND" show :payload)" == later ]]
-      else
-        [[ "$(git -C "$LAND" show :payload)" == updated ]]
-      fi
-      APPLY=$(sed -n 's/^Retained checkout: //p' "$case_dir/transcript")
-      DIRECT_TREE=$(sed -n 's/^Direct tree: //p' "$case_dir/transcript")
-      [[ -n "$DIRECT_TREE" ]]
-    fi
     LANDED_COMMIT=$(sed -n 's/^Retained commit: //p' "$case_dir/transcript")
     [[ "$(git -C "$APPLY" rev-parse HEAD)" == "$LANDED_COMMIT" ]]
     [[ "$(git -C "$APPLY" rev-parse HEAD^)" == "$base" ]]
     [[ "$(git -C "$APPLY" show HEAD:payload)" == updated ]]
     [[ "$(git -C "$APPLY" show HEAD:ignored-file)" == installed ]]
-    if [[ $scenario != direct-index ]]; then
-      [[ "$(git -C "$LAND" status --porcelain)" == "$before" ]]
-    fi
+    [[ "$(git -C "$LAND" status --porcelain)" == "$before" ]]
     case "$scenario" in
       dir-*)
         [[ "$(git -C "$APPLY" show HEAD:tracked-dir)" == replacement ]]
@@ -336,14 +391,14 @@ WRAPPER
         [[ "$(git -C "$LAND" rev-parse MERGE_HEAD)" == "$(git -C "$repo" rev-parse integrate)" ]]
         git -C "$LAND" merge --abort
         export LANDED_COMMIT
-        bash -c "$recipe"
+        bash -c "$landing"
         [[ "$(git -C "$LAND" rev-parse HEAD)" == "$LANDED_COMMIT" ]] ;;
       busy) [[ "$(cat "$index_lock")" == occupied ]] ;;
       ignored) [[ "$(cat "$LAND/ignored-file")" == local ]] ;;
       overlap|direct-switch)
-        export LANDED_COMMIT DIRECT_TREE
+        export LANDED_COMMIT
         # A retry must repeat the original guard while the refusal persists.
-        if bash -c "$recipe" >> "$case_dir/transcript" 2>&1; then exit 1; fi
+        if bash -c "$landing" >> "$case_dir/transcript" 2>&1; then exit 1; fi
         [[ "$(git -C "$APPLY" rev-parse HEAD)" == "$LANDED_COMMIT" ]]
         [[ "$(git -C "$repo" rev-parse "$BRANCH")" == "$expected" ]]
         if [[ $scenario == overlap ]]; then
@@ -352,21 +407,26 @@ WRAPPER
         else
           git -C "$LAND" switch -q "$BRANCH"
         fi
-        bash -c "$recipe"
+        bash -c "$landing"
         [[ "$(git -C "$repo" rev-parse "$BRANCH")" == "$LANDED_COMMIT" ]]
         [[ ! -d "$APPLY" && "$(cat "$LAND/payload")" == updated ]]
         [[ -z "$(git -C "$LAND" status --porcelain)" ]] ;;
       direct-restaged) [[ "$(cat "$LAND/payload")" == later ]] ;;
-      direct-index) [[ "$(git -C "$LAND" show :notes)" == local ]] ;;
-      direct-*) [[ "$(cat "$LAND/payload")" == updated ]] ;;
+      direct-overlap) [[ "$(cat "$LAND/payload")" == draft && "$(git -C "$LAND" show :payload)" == initial ]] ;;
       *) [[ "$(cat "$LAND/payload")" == initial ]] ;;
     esac ;;
   esac
   echo "PASS $scenario"
 )
 
-for scenario in direct-switch direct-rewind direct-index direct-success \
+for scenario in direct-hook direct-late-edit direct-overlap direct-switch direct-rewind direct-index direct-success \
                 switch detach rewind overlap ignored busy locked staged success \
                 direct-early-stage direct-restaged direct-repatch deleted parent-ignored dir-clean dir-untracked dir-ignored dir-staged merge; do
   run_case "$scenario"
 done
+
+check_preview_records
+if (( $# > 0 )); then
+  check_released_preview "$1"
+  check_released_install "$1"
+fi

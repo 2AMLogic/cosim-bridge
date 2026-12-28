@@ -1,0 +1,53 @@
+# The boundary of the relaxation oscillator: which Verilog port meets which
+# netlist node, and how each side reads the other. Times are in `timescale`
+# units. `main.rs` derives its expected period from the thresholds and output
+# resistances here, so a change to them changes the result it checks.
+
+timescale = "1ns"
+# The digital grid, 20 ps: an edge the netlist causes is seen at the next one.
+# Every grid tick is an exchange with both simulators, so a finer grid or a
+# longer run takes longer.
+precision = 0.02
+stop_time = 50
+
+[[supply_domains]]
+name = "core"
+nominal_voltage = 3.3
+vdd_net = "vdd"
+vss_net = "vss"
+
+# The design's output as a source behind 100 ohm, switching at once. Ramps and
+# load capacitance are not available on this path: put capacitance in the
+# netlist.
+[profiles.driver]
+kind = "l2e"
+v_low = 0.0
+v_high = 3.3
+r_out_low = 100.0
+r_out_high = 100.0
+r_off = 1.0e9
+c_load = 0.0
+t_rise = 0
+t_fall = 0
+x_policy = "hold_previous"
+
+# A receiver with hysteresis: 1 from 2.2 V up, 0 from 1.1 V down.
+[profiles.receiver]
+kind = "e2l"
+v_il = 1.1
+v_ih = 2.2
+t_glitch = 0
+
+[[bindings]]
+digital_port = "drive"
+direction = "l2e"
+profile = "driver"
+analog_node = "pin"
+supply_domain = "core"
+
+[[bindings]]
+digital_port = "sense"
+direction = "e2l"
+profile = "receiver"
+analog_node = "cap"
+supply_domain = "core"

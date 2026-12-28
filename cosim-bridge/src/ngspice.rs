@@ -452,7 +452,10 @@ struct DriveState {
     stamped: Option<f64>,
 }
 
+#[derive(Clone, Copy)]
 struct ComparatorState {
+    /// First sample column for this comparator's node.
+    column: usize,
     low: f64,
     high: f64,
     level: Logic,
@@ -504,11 +507,9 @@ pub struct NgspiceEngine {
     options: Options,
     min_interval_fs: u64,
     drive: DriveState,
-    comparators: Vec<(String, ComparatorState)>,
+    comparators: Vec<ComparatorState>,
     /// Columns of the sample: watched nodes, then compared nodes not watched.
     columns: Vec<String>,
-    /// Column of each comparator's node.
-    comparator_columns: Vec<usize>,
     now_fs: u64,
     /// The values read at `now_fs`, one per column.
     volts: Vec<f64>,
@@ -585,24 +586,22 @@ impl NgspiceEngine {
             .into_iter()
             .map(|comparator| {
                 let node = comparator.node.to_ascii_lowercase();
-                if !columns.contains(&node) {
-                    columns.push(node.clone());
+                let column = columns
+                    .iter()
+                    .position(|name| *name == node)
+                    .unwrap_or_else(|| {
+                        let index = columns.len();
+                        columns.push(node);
+                        index
+                    });
+                ComparatorState {
+                    column,
+                    low: comparator.low,
+                    high: comparator.high,
+                    level: Logic::X,
                 }
-                (
-                    node.clone(),
-                    ComparatorState {
-                        low: comparator.low,
-                        high: comparator.high,
-                        level: Logic::X,
-                    },
-                )
             })
-            .collect::<Vec<_>>();
-        let comparator_columns = comparators
-            .iter()
-            .map(|(node, _)| columns.iter().position(|column| column == node))
-            .collect::<Option<Vec<_>>>()
-            .expect("every comparator's node is a column");
+            .collect();
 
         let mut child = Command::new(program)
             .args(["-n", "-p"])
@@ -655,7 +654,6 @@ impl NgspiceEngine {
             },
             comparators,
             columns,
-            comparator_columns,
             now_fs: 0,
             volts: Vec::new(),
             history: Vec::new(),
@@ -951,19 +949,13 @@ impl NgspiceEngine {
             end = start;
         }
         let mut changed = Vec::new();
-        for (index, ((_, comparator), &column)) in self
-            .comparators
-            .iter()
-            .zip(&self.comparator_columns)
-            .enumerate()
-        {
-            let mut state = ComparatorState { ..*comparator };
+        for (index, mut state) in self.comparators.iter().copied().enumerate() {
             let mut crossed = false;
             for point in &points {
                 if point.time_fs <= from_fs as f64 || point.is_at(from_fs) {
                     continue;
                 }
-                if let Some((_, level)) = state.reached(point.volts[column]) {
+                if let Some((_, level)) = state.reached(point.volts[state.column]) {
                     state.level = level;
                     crossed = true;
                 }
@@ -1119,10 +1111,9 @@ impl NgspiceEngine {
     fn reached(&self, point: &Point) -> Vec<(usize, f64, Logic)> {
         self.comparators
             .iter()
-            .zip(&self.comparator_columns)
             .enumerate()
-            .filter_map(|(index, ((_, comparator), &column))| {
-                let (threshold, level) = comparator.reached(point.volts[column])?;
+            .filter_map(|(index, comparator)| {
+                let (threshold, level) = comparator.reached(point.volts[comparator.column])?;
                 Some((index, threshold, level))
             })
             .collect()
@@ -1140,14 +1131,14 @@ impl NgspiceEngine {
     ) -> Result<(u64, Vec<(usize, Logic)>), Error> {
         let mut ticks = Vec::with_capacity(reached.len());
         for &(index, threshold, _) in reached {
-            let column = self.comparator_columns[index];
+            let column = self.comparators[index].column;
             let (t0, v0) = (before.time_fs, before.volts[column]);
             let (t1, v1) = (now.time_fs, now.volts[column]);
             if v0 == v1 || !(v1 - v0).is_finite() {
                 return Err(Error::Protocol {
                     message: format!(
                         "v({}) reads {v0} V at {t0} fs and {v1} V at {t1} fs around its crossing",
-                        self.comparators[index].0
+                        self.columns[column]
                     ),
                 });
             }
@@ -1179,7 +1170,7 @@ impl NgspiceEngine {
     /// the committed one.
     fn commit(&mut self, point: Point, tick_fs: u64, crossings: &[(usize, Logic)]) -> AnalogStep {
         for &(index, level) in crossings {
-            self.comparators[index].1.level = level;
+            self.comparators[index].level = level;
         }
         if self.history.last().map(|landing| landing.tick_fs) != Some(tick_fs) {
             self.history.push(Landing {
@@ -1212,7 +1203,8 @@ impl NgspiceEngine {
     /// replayed to when the proposal passed it.
     fn propose(&mut self, from_fs: u64, until_fs: u64) -> Result<AnalogStep, Error> {
         let mut batch = format!("delete all\nstop when time = {until_fs}f\n");
-        for (node, comparator) in &self.comparators {
+        for comparator in &self.comparators {
+            let node = &self.columns[comparator.column];
             for (threshold, level) in comparator.armed() {
                 let relation = if level == Logic::One { "ge" } else { "le" };
                 batch.push_str(&format!(
@@ -1495,9 +1487,8 @@ impl NgspiceEngine {
             });
         }
         self.drive.stamped = Some(volts);
-        for ((_, comparator), &column) in self.comparators.iter_mut().zip(&self.comparator_columns)
-        {
-            let volts = point.volts[column];
+        for comparator in &mut self.comparators {
+            let volts = point.volts[comparator.column];
             comparator.level = if volts >= comparator.high {
                 Logic::One
             } else if volts <= comparator.low {
@@ -1600,7 +1591,7 @@ impl AnalogEngine for NgspiceEngine {
     fn comparator_levels(&self) -> Vec<Logic> {
         self.comparators
             .iter()
-            .map(|(_, comparator)| comparator.level)
+            .map(|comparator| comparator.level)
             .collect()
     }
 

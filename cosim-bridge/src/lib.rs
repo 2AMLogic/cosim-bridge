@@ -2,6 +2,7 @@
 
 pub mod boundary;
 pub mod connect;
+pub mod iverilog;
 pub mod manifest;
 pub mod scheduler;
 pub mod trace;

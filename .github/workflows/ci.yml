@@ -58,11 +58,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain
-      - name: Install Icarus Verilog
+      - name: Install Icarus Verilog and the adapter C compiler
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends iverilog
+          sudo apt-get install -y --no-install-recommends gcc iverilog
       - name: Cache the pinned ngspice
         id: ngspice
         uses: actions/cache@v4
@@ -96,6 +96,10 @@ jobs:
           COSIM_BRIDGE_REQUIRE_NGSPICE: "1"
       - name: Show what the Icarus Verilog comparison measured
         run: cargo test -p cosim-bridge --test iverilog -- --nocapture
+        env:
+          COSIM_BRIDGE_REQUIRE_IVERILOG: "1"
+      - name: Show what the Icarus Verilog adapter measured
+        run: cargo test -p cosim-bridge --test iverilog_engine -- --nocapture
         env:
           COSIM_BRIDGE_REQUIRE_IVERILOG: "1"
 

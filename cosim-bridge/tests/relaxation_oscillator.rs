@@ -53,11 +53,9 @@ use cosim_bridge::trace::{
     AnalogProbe, AnalogTrace, DigitalProbe, DigitalTrace, Quantity, RawEncoding, RecordingAnalog,
     RecordingDigital, Timescale,
 };
-use oracle::probe;
+use oracle::{probe, run_stage, unique_dir};
 use std::fs;
 use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 const FS_PER_SECOND: f64 = 1.0e15;
@@ -524,43 +522,30 @@ eprint rx
 .end
 ";
 
-fn oracle_dir() -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("relaxation-oscillator");
-    if dir.exists() {
-        fs::remove_dir_all(&dir).unwrap();
-    }
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-/// Run the deck with `tmax` and return the receiver's transitions in
-/// nanoseconds, as `(time, logic state)` from the oracle's `eprint`.
-fn oracle_transitions(dir: &Path, name: &str, tmax: &str) -> Vec<(f64, u8)> {
+/// Run the deck with `tmax` in a directory of its own and return the
+/// receiver's transitions in nanoseconds, as `(time, logic state)` from the
+/// oracle's `eprint`. The directory is removed once the transitions are
+/// read, and kept with the deck and the log when the oracle fails.
+fn oracle_transitions(name: &str, tmax: &str) -> Vec<(f64, u8)> {
+    let dir = unique_dir("relaxation-oscillator", name.trim_end_matches(".cir"));
     fs::write(dir.join(name), DECK.replace("TMAX", tmax)).unwrap();
-    let output = Command::new("ngspice")
-        .args(["-b", name])
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "ngspice failed on {name}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let block = stdout
+    let log = run_stage(&dir, "ngspice", &["-b", name], "ngspice.log", TIMEOUT)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let block = log
         .split_once("Time or Step")
-        .unwrap_or_else(|| panic!("no eprint block in {stdout}"))
+        .unwrap_or_else(|| panic!("no eprint block in {log}"))
         .1;
     let block = block.split_once("****").unwrap_or((block, "")).0;
-    block
+    let transitions: Vec<_> = block
         .lines()
         .filter_map(|line| {
             let (time, state) = line.split_once(char::is_whitespace)?;
             let state = state.trim().trim_end_matches('s');
             Some((time.parse::<f64>().ok()? * 1.0e9, state.parse::<u8>().ok()?))
         })
-        .collect()
+        .collect();
+    fs::remove_dir_all(&dir).unwrap();
+    transitions
 }
 
 /// The `ngspice` the contract pins, as its version banner names it.
@@ -623,13 +608,12 @@ fn ngspice_runs_the_same_oscillator_closer_to_the_closed_form_at_a_smaller_step(
         return;
     }
     let (period_ns, kappa) = closed_form();
-    let dir = oracle_dir();
     let mut periods = Vec::new();
     for (name, tmax, step_fs) in [
         ("osc_10p.cir", "10p", 10 * PS),
         ("osc_2p.cir", "2p", 2 * PS),
     ] {
-        let transitions = oracle_transitions(&dir, name, tmax);
+        let transitions = oracle_transitions(name, tmax);
         let rising: Vec<f64> = transitions
             .iter()
             .filter(|(_, state)| *state == 1)

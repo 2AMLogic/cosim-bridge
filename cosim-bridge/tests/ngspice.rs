@@ -110,10 +110,9 @@ mod oracle;
 mod common;
 
 use common::{Control, Fixture, Run};
-use oracle::{probe, run_bounded, unique_dir, LaunchError};
+use oracle::{probe, run_stage, unique_dir};
 use std::collections::BTreeSet;
-use std::fs::{self, File};
-use std::process::{Command, Stdio};
+use std::fs;
 use std::thread;
 use std::time::Duration;
 
@@ -645,25 +644,19 @@ fn compare(run: &Run, deck: &Deck, raw: &Raw) -> Result<Agreement, String> {
 fn run_oracle(name: &str, deck: &Deck) -> Result<Raw, String> {
     let dir = unique_dir("ngspice", name);
     fs::write(dir.join("oracle.cir"), deck.text()).unwrap();
-    let log = File::create(dir.join("oracle.log")).unwrap();
-    let status = run_bounded(
-        Command::new("ngspice")
-            .args(["-b", "-r", "oracle.raw", "oracle.cir"])
-            .current_dir(&dir)
-            .stdout(Stdio::from(log.try_clone().unwrap()))
-            .stderr(Stdio::from(log)),
+    let log = run_stage(
+        &dir,
+        "ngspice",
+        &["-b", "-r", "oracle.raw", "oracle.cir"],
+        "oracle.log",
         TIMEOUT,
-    )
-    .map_err(|error| match error {
-        LaunchError::Spawn(error) => format!("ngspice could not start: {error}"),
-        LaunchError::Timeout(timeout) => format!("ngspice did not finish within {timeout:?}"),
+    )?;
+    let bytes = fs::read(dir.join("oracle.raw")).map_err(|error| {
+        format!(
+            "ngspice wrote no rawfile: {error}; its files are in {}",
+            dir.display()
+        )
     })?;
-    let log = fs::read_to_string(dir.join("oracle.log")).unwrap_or_default();
-    if !status.success() {
-        return Err(format!("ngspice exited with {status}:\n{log}"));
-    }
-    let bytes = fs::read(dir.join("oracle.raw"))
-        .map_err(|error| format!("ngspice wrote no rawfile: {error}"))?;
     let raw = read_raw(&bytes).map_err(|problem| format!("{problem}:\n{log}"))?;
     fs::remove_dir_all(&dir).unwrap();
     Ok(raw)
@@ -838,9 +831,9 @@ fn a_clocked_reversal_short_of_its_threshold_has_no_crossing() {
     assert_eq!(agreement.crossings, 0);
 }
 
-/// The child of the timeout case below; it does nothing unless asked for.
+/// The child of the timeout cases below; it does nothing unless asked for.
 #[test]
-#[ignore = "a child process of only_an_absent_executable_is_skipped"]
+#[ignore = "a child process of only_an_absent_executable_is_skipped and a_failed_stage_names_the_stage_and_keeps_its_files"]
 fn a_child_that_outlives_its_probe() {
     thread::sleep(Duration::from_secs(10));
 }
@@ -868,6 +861,52 @@ fn only_an_absent_executable_is_skipped() {
     ];
     let error = probe(this, &child).unwrap_err();
     assert!(error.contains("did not answer"), "{error}");
+}
+
+/// Every way a stage fails names the stage and the directory whose files it
+/// keeps; a stage that ran has its log reported, and one that succeeds
+/// hands it back.
+#[test]
+fn a_failed_stage_names_the_stage_and_keeps_its_files() {
+    let this = std::env::current_exe().unwrap();
+    let this = this.to_str().unwrap();
+    let dir = unique_dir("ngspice", "stage");
+    let kept = dir.display().to_string();
+    let short = Duration::from_millis(200);
+    let error = run_stage(
+        &dir,
+        "cosim-bridge-no-such-program",
+        &[],
+        "stage.log",
+        short,
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("cosim-bridge-no-such-program could not start"),
+        "{error}"
+    );
+    assert!(error.contains(&kept), "{error}");
+    let error = run_stage(&dir, this, &["--no-such-option"], "stage.log", short).unwrap_err();
+    assert!(
+        error.contains(&format!("{} --no-such-option exited with", this)),
+        "{error}"
+    );
+    assert!(error.contains("Unrecognized option"), "{error}");
+    assert!(error.contains(&kept), "{error}");
+    let child = ["--exact", "a_child_that_outlives_its_probe", "--ignored"];
+    let error = run_stage(&dir, this, &child, "stage.log", short).unwrap_err();
+    assert!(error.contains("--ignored did not finish within"), "{error}");
+    assert!(error.contains(&kept), "{error}");
+    assert!(
+        dir.join("stage.log").is_file(),
+        "a failed stage must keep its files"
+    );
+    let log = run_stage(&dir, this, &["--list"], "stage.log", TIMEOUT).unwrap();
+    assert!(
+        log.contains("only_an_absent_executable_is_skipped"),
+        "{log}"
+    );
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 const TAU_FS: f64 = 10_000_000.0;

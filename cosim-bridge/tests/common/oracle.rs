@@ -1,13 +1,14 @@
 //! Running an external oracle: the black-box program a differential
-//! comparison replays a fixture through. `ngspice.rs`, `iverilog.rs` and
-//! `relaxation_oscillator.rs` include it by path.
+//! comparison replays a fixture through. `ngspice.rs`, `iverilog.rs`,
+//! `relaxation_oscillator.rs` and `trace.rs` include it by path.
 //!
 //! Every run is bounded by a timeout and writes its output to files in a
 //! directory of its own under the test target directory, never to a pipe
-//! that nothing drains. The directory is removed once its output is read
-//! and kept when the oracle fails. A missing executable is told apart from
-//! one that is there and cannot be launched: the first is a skip of an
-//! ordinary run, the second fails it.
+//! that nothing drains. Each batch stage goes through [`run_stage`]. The
+//! directory is removed once its output is read and kept when the oracle
+//! fails. A missing executable is told apart from one that is there and
+//! cannot be launched: the first is a skip of an ordinary run, the second
+//! fails it.
 
 use std::fs::{self, File};
 use std::io::ErrorKind;
@@ -58,6 +59,53 @@ pub fn unique_dir(oracle: &str, name: &str) -> PathBuf {
             Err(error) => panic!("cannot create {}: {error}", dir.display()),
         }
     }
+}
+
+/// Run one stage of an oracle's batch, `program` with `args`, in `dir`, a
+/// directory of its own: the stage reads nothing and writes its output to
+/// `log` in that directory. Returns the log once the stage has exited with
+/// status zero. Every other outcome is an error that names the stage and
+/// the directory, whose files are kept.
+pub fn run_stage(
+    dir: &Path,
+    program: &str,
+    args: &[&str],
+    log: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let stage = std::iter::once(program)
+        .chain(args.iter().copied())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let path = dir.join(log);
+    let output = File::create(&path).unwrap();
+    let status = run_bounded(
+        Command::new(program)
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(output.try_clone().unwrap()))
+            .stderr(Stdio::from(output)),
+        timeout,
+    )
+    .map_err(|error| match error {
+        LaunchError::Spawn(error) => format!(
+            "{stage} could not start: {error}; its files are in {}",
+            dir.display()
+        ),
+        LaunchError::Timeout(timeout) => format!(
+            "{stage} did not finish within {timeout:?}; its files are in {}",
+            dir.display()
+        ),
+    })?;
+    let log = fs::read_to_string(&path).unwrap_or_default();
+    if !status.success() {
+        return Err(format!(
+            "{stage} exited with {status}; its files are in {}:\n{log}",
+            dir.display()
+        ));
+    }
+    Ok(log)
 }
 
 /// What `program` printed for `args`, or none when no such executable

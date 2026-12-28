@@ -34,15 +34,12 @@
 //!
 //! Each settle is one command and one reply over the pipes. The switched RC
 //! and oscillator tests time their settles and print the mean with
-//! `--nocapture`. The figure depends on the host and on the `vvp` on the
-//! path, so none is asserted; the adapter's module documentation records
-//! what this file printed where it was written.
+//! `--nocapture`. The figure depends on the host and the `vvp` version.
 //!
 //! # Without the tools
 //!
-//! Without `iverilog` and `vvp` on the path these tests fail: the adapter
-//! is the thing under test. `COSIM_BRIDGE_REQUIRE_IVERILOG` only decides
-//! the message.
+//! The adapter tests require `iverilog`, `vvp` and a C compiler.
+//! `COSIM_BRIDGE_REQUIRE_IVERILOG` is included in the missing-tool diagnostic.
 
 #[path = "common/oracle.rs"]
 mod oracle;
@@ -70,6 +67,7 @@ use oracle::{probe, unique_dir};
 use oscillator::RcOscillator;
 use std::fs;
 use std::num::NonZeroU64;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -750,10 +748,7 @@ fn a_pulse_between_two_poll_points_fails_before_any_exchange_is_published() {
     assert!(digital.exit_status().is_some(), "the simulator was reaped");
 }
 
-/// Everything tick zero settles is tick zero: a change the design schedules
-/// from the power-on batch is due at the same tick as one a later settle of
-/// tick zero schedules, although the simulator puts the two batches a
-/// femtosecond apart, and the adapter shows both at that tick.
+/// Both startup batches schedule updates for the same physical tick.
 #[test]
 fn a_change_the_power_on_batch_schedules_is_shown_at_its_tick_after_tick_zero_settles_twice() {
     require_iverilog();
@@ -781,10 +776,7 @@ endmodule
         .unwrap();
     assert_eq!(summary.final_fs, 3 * NS);
     assert_eq!(summary.initial_solves, 1);
-    // The power-on One at the first settle of tick zero and the receiver's
-    // Zero at the second are both scheduled onto y for tick 1 ns, where the
-    // last of them, Zero, is what the analog side is shown; the One in
-    // between lasts less than a tick and is not delivered.
+    // The final update at 1 ns is Zero, from the second settle of tick zero.
     assert_eq!(
         analog.applied,
         [(0, vec![Logic::X]), (NS, vec![Logic::Zero])]
@@ -1062,14 +1054,18 @@ fn failures_are_typed_and_each_one_reaps_the_simulator() {
         "{error}"
     );
     assert!(error.to_string().contains("syntax error"), "{error}");
-    assert!(work.join("harness.v").is_file());
+    let Error::Compile { work_dir, .. } = error else {
+        unreachable!()
+    };
+    assert!(work_dir.starts_with(&work));
+    assert!(work_dir.join("harness.v").is_file());
     fs::remove_dir_all(&work).unwrap();
 
     // A finish at a tick the adapter was not settling cannot be honoured:
     // the analog landing stands and the last settled outputs with it.
     let mut early = one_bit_engine(
         "early",
-        "`timescale 1ps/1ps\nmodule early(output reg y, input a);\n    initial y = 1'b0;\n    always @(posedge a) begin #(1500) y = 1'b1; $finish; end\nendmodule\n",
+        "`timescale 1ps/1ps\nmodule early(output reg y, input a);\n    initial y = 1'b0;\n    always @(posedge a) begin #(1500) $finish; end\nendmodule\n",
     );
     let mut analog = Levels::new(vec![(NS, vec![Logic::One])], vec![Logic::Zero]);
     let error = run_with(&mut early, &mut analog, 3 * NS).unwrap_err();
@@ -1101,26 +1097,37 @@ fn failures_are_typed_and_each_one_reaps_the_simulator() {
         .exit_status()
         .is_some_and(|status| status.success()));
 
-    // A finish the design schedules from its own time zero falls one
-    // femtosecond before the testbench's report of the same tick, and the
-    // simulator stops there: there are no final outputs to show, so the
-    // finish is refused at its own tick rather than published with the last
-    // settled ones.
+    // A finish scheduled in an initial block uses the same time base
+    // even when the coordinator settles tick zero again.
     let mut anchored = one_bit_engine(
         "anchored",
         "`timescale 1ps/1ps\nmodule anchored(output reg y, input a);\n    initial begin y = 1'b0; #(2000) y = 1'b1; $finish; end\nendmodule\n",
     );
     let mut analog = Levels::new(vec![], vec![Logic::Zero]);
-    let error = run_with(&mut anchored, &mut analog, 3 * NS).unwrap_err();
-    assert_eq!(
-        error,
-        SchedulerError::FinishTickMismatch {
-            expected_fs: 2 * NS,
-            tick_fs: 2 * NS - 1,
-        }
+    let summary = run_with(&mut anchored, &mut analog, 3 * NS).unwrap();
+    assert_eq!(summary.final_fs, 2 * NS);
+    assert_eq!(summary.stop_reason, StopReason::DesignFinished);
+    assert_eq!(analog.applied.last(), Some(&(2 * NS, vec![Logic::One])));
+
+    let mut immediate = one_bit_engine(
+        "immediate",
+        "module immediate(output reg y, input a);\n    initial begin y = 1'b1; $finish; end\nendmodule\n",
     );
-    assert_eq!(anchored.outputs(), [Logic::Zero]);
-    assert_eq!(analog.applied, [(0, vec![Logic::Zero])]);
+    let mut analog = Levels::new(vec![], vec![Logic::Zero]);
+    match run_with(&mut immediate, &mut analog, NS) {
+        Ok(summary) => {
+            assert_eq!(summary.stop_reason, StopReason::DesignFinished);
+            assert_eq!(summary.final_fs, 0);
+            assert_eq!(analog.applied, [(0, vec![Logic::One])]);
+        }
+        Err(error) => {
+            assert_eq!(failure_kind(&error), Some(DigitalFailureKind::Protocol));
+            assert!(analog.applied.is_empty());
+        }
+    }
+    assert!(immediate
+        .exit_status()
+        .is_some_and(|status| status.success()));
 
     // A fatal exit is not a finish, and keeps the design's output.
     let mut fatal = one_bit_engine(
@@ -1327,4 +1334,349 @@ fn unsupported_bindings_are_refused_before_anything_is_compiled() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn power_on_and_internal_sampling_edges_see_the_current_batch() {
+    require_iverilog();
+    let mut digital = compile(
+        &[source(
+            "internal",
+            "
+`timescale 1ns/1ps
+module internal(input a, output reg startup, output reg sampled);
+    reg clk = 0;
+    initial startup = a;
+    initial #1 clk = 1;
+    always @(posedge clk) sampled <= a;
+endmodule
+",
+        )],
+        "internal",
+        &[
+            port("a", PortDirection::Input, 1),
+            port("startup", PortDirection::Output, 1),
+            port("sampled", PortDirection::Output, 1),
+        ],
+        &[signal("startup", None), signal("sampled", None)],
+        &scalar("a"),
+        adapter(NS, TIMEOUT),
+    );
+    let mut analog = Levels::new(vec![(NS, vec![Logic::Zero])], vec![Logic::One]);
+    Coordinator::new(precision(NS))
+        .with_power_on(&[Logic::One])
+        .run_to(&mut digital, &mut analog, NS)
+        .unwrap();
+    assert_eq!(
+        analog.applied,
+        [
+            (0, vec![Logic::One, Logic::X]),
+            (NS, vec![Logic::One, Logic::Zero]),
+        ]
+    );
+}
+
+#[test]
+fn a_one_femtosecond_pulse_after_a_repeated_startup_settle_is_off_grid() {
+    require_iverilog();
+    let mut digital = compile(
+        &[source(
+            "pulse_fs",
+            "
+`timescale 1fs/1fs
+module pulse_fs(input a, output reg y);
+    initial y = 0;
+    always @(posedge a) begin #999 y = 1; #1 y = 0; end
+endmodule
+",
+        )],
+        "pulse_fs",
+        &[
+            port("a", PortDirection::Input, 1),
+            port("y", PortDirection::Output, 1),
+        ],
+        &scalar("y"),
+        &scalar("a"),
+        adapter(1_000, TIMEOUT),
+    );
+    let mut analog = Levels::new(vec![(1_000, vec![Logic::One])], vec![Logic::Zero]);
+    Coordinator::new(precision(1_000))
+        .run_to(&mut digital, &mut analog, 3_000)
+        .unwrap_err();
+    assert!(matches!(
+        digital.take_failure(),
+        Some(Error::OffGrid {
+            tick_fs: 1_999,
+            settled_fs: Some(1_000),
+            settling_fs: 2_000,
+            ..
+        })
+    ));
+    assert_eq!(analog.applied, [(0, vec![Logic::Zero])]);
+}
+
+#[test]
+fn ascending_vectors_and_explicit_one_bit_selects_follow_hdl_indices() {
+    require_iverilog();
+    let mut digital = compile(
+        &[source(
+            "ranges",
+            "
+module ranges(input [0:3] a, input b, output [0:3] y, output [0:0] z);
+    assign y = {a[0], a[1], a[2], a[3]};
+    assign z = b;
+endmodule
+",
+        )],
+        "ranges",
+        &[
+            port("a", PortDirection::Input, 4),
+            port("b", PortDirection::Input, 1),
+            port("y", PortDirection::Output, 4),
+            port("z", PortDirection::Output, 1),
+        ],
+        &[
+            signal("y", Some(0)),
+            signal("y", Some(3)),
+            signal("z", Some(0)),
+        ],
+        &[
+            signal("a", Some(3)),
+            signal("a", Some(0)),
+            signal("b", Some(0)),
+        ],
+        adapter(NS, TIMEOUT),
+    );
+    digital.drive_inputs(0, &[Logic::Zero, Logic::One, Logic::Z]);
+    digital.run_until(0, |_| {});
+    assert_eq!(digital.take_failure(), None);
+    assert_eq!(digital.outputs(), [Logic::One, Logic::Zero, Logic::Z]);
+    digital.drive_inputs(NS, &[Logic::One, Logic::X, Logic::Zero]);
+    digital.run_until(NS, |_| {});
+    assert_eq!(digital.take_failure(), None);
+    assert_eq!(digital.outputs(), [Logic::X, Logic::One, Logic::Zero]);
+}
+
+#[test]
+fn compile_timeouts_are_typed_and_artifacts_are_isolated() {
+    require_iverilog();
+    let parent = unique_dir("iverilog-engine", "shared-parent");
+    let build = |text, timeout| {
+        IcarusDigital::compile(
+            &[source("constant", text)],
+            "constant",
+            &[port("y", PortDirection::Output, 1)],
+            &scalar("y"),
+            &[],
+            AdapterOptions {
+                work_dir: Some(parent.clone()),
+                ..adapter(NS, timeout)
+            },
+        )
+    };
+    let zero = "module constant(output y); assign y = 1'b0; endmodule";
+    let one = "module constant(output y); assign y = 1'b1; endmodule";
+    let timeout = Duration::from_micros(1);
+    assert!(matches!(build(zero, timeout), Err(Error::Timeout {
+        stage: Stage::Compile, tick_fs: None, timeout: elapsed, ..
+    }) if elapsed == timeout));
+    let mut first = build(zero, TIMEOUT).unwrap();
+    let mut second = build(one, TIMEOUT).unwrap();
+    assert_ne!(first.work_dir(), second.work_dir());
+    for (digital, expected) in [(&mut first, Logic::Zero), (&mut second, Logic::One)] {
+        digital.run_until(0, |_| {});
+        assert_eq!(digital.take_failure(), None);
+        assert_eq!(digital.outputs(), [expected]);
+    }
+    drop((first, second));
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn a_rejected_input_batch_reaps_a_live_simulation() {
+    require_iverilog();
+    let mut digital = one_bit_engine(
+        "echo",
+        "module echo(input a, output y); assign y = a; endmodule",
+    );
+    digital.drive_inputs(0, &[Logic::One]);
+    digital.run_until(0, |_| {});
+    let pid = digital.pid().unwrap();
+    digital.drive_inputs(NS, &[Logic::Zero, Logic::Zero]);
+    digital.run_until(NS, |_| {});
+    assert!(matches!(
+        digital.take_failure(),
+        Some(Error::Protocol {
+            tick_fs: Some(NS),
+            ..
+        })
+    ));
+    assert_eq!(digital.outputs(), [Logic::One]);
+    assert!(!pid_exists(pid));
+    assert!(digital.exit_status().is_some());
+}
+
+#[test]
+fn the_final_representable_tick_settles_without_advancing_time() {
+    require_iverilog();
+    let mut digital = compile(
+        &[source(
+            "last",
+            "module last(input a, output y); assign y = a; endmodule",
+        )],
+        "last",
+        &[
+            port("a", PortDirection::Input, 1),
+            port("y", PortDirection::Output, 1),
+        ],
+        &scalar("y"),
+        &scalar("a"),
+        adapter(u64::MAX, TIMEOUT),
+    );
+    let mut analog = Levels::new(vec![(u64::MAX, vec![Logic::One])], vec![Logic::Zero]);
+    let summary = Coordinator::new(precision(1))
+        .with_power_on(&[Logic::Zero])
+        .run_to(&mut digital, &mut analog, u64::MAX)
+        .unwrap();
+    assert_eq!(summary.final_fs, u64::MAX);
+    assert_eq!(
+        analog.applied,
+        [(0, vec![Logic::Zero]), (u64::MAX, vec![Logic::One])]
+    );
+    assert_eq!(digital.next_event_fs(), None);
+}
+
+fn executable(name: &str, script: &str) -> PathBuf {
+    let path = unique_dir("iverilog-engine", name).join("simulator");
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+#[test]
+fn each_ready_or_finished_exchange_requires_its_own_final_outputs() {
+    require_iverilog();
+    for response in [
+        "printf 'R 0\\n' >&2",
+        "printf 'test.v:1: $finish called at 0 (1fs)\\n'",
+    ] {
+        let simulator = executable(
+            "stale-snapshot",
+            &format!(
+                "#!/bin/sh
+read -r command
+printf 'O 0 0\\nR 0\\n' >&2
+read -r command
+{response}
+"
+            ),
+        );
+        let mut digital = compile(
+            &[source(
+                "stub",
+                "module stub(output y); assign y = 0; endmodule",
+            )],
+            "stub",
+            &[port("y", PortDirection::Output, 1)],
+            &scalar("y"),
+            &[],
+            AdapterOptions {
+                simulator: simulator.into_os_string(),
+                ..adapter(NS, TIMEOUT)
+            },
+        );
+        assert_eq!(digital.run_until(0, |_| {}), DigitalStatus::Running);
+        assert_eq!(digital.outputs(), [Logic::Zero]);
+        assert_eq!(digital.run_until(0, |_| {}), DigitalStatus::Running);
+        assert!(matches!(
+            digital.take_failure(),
+            Some(Error::Protocol {
+                tick_fs: Some(0),
+                ..
+            })
+        ));
+        assert_eq!(digital.outputs(), [Logic::Zero]);
+        assert!(digital.exit_status().is_some());
+    }
+}
+
+#[test]
+fn a_noisy_finish_is_classified_after_stdout_is_drained() {
+    require_iverilog();
+    let text = "
+`timescale 1ns/1ps
+module noisy(input a, output reg y);
+    integer i;
+    initial begin
+        y = 0;
+        #1;
+        for (i = 0; i < 1200; i = i + 1) $display(\"diagnostic message %0d\", i);
+        y = 1;
+        $finish;
+    end
+endmodule
+";
+    for _ in 0..12 {
+        let mut digital = one_bit_engine("noisy", text);
+        let mut analog = Levels::new(vec![], vec![Logic::Zero]);
+        let summary = run_with(&mut digital, &mut analog, 2 * NS).unwrap();
+        assert_eq!(summary.stop_reason, StopReason::DesignFinished);
+        assert_eq!(summary.final_fs, NS);
+        assert_eq!(analog.applied.last(), Some(&(NS, vec![Logic::One])));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pipe_backpressure_is_inside_the_settle_deadline() {
+    require_iverilog();
+    let simulator = executable(
+        "full-pipe",
+        r"#!/usr/bin/env python3
+import fcntl
+import sys
+import time
+sys.stdin.readline()
+fcntl.fcntl(sys.stdin, fcntl.F_SETPIPE_SZ, 4096)
+print('O 0 0\nR 0', file=sys.stderr, flush=True)
+time.sleep(30)
+",
+    );
+    let width = MAX_BOUND_BITS as u32;
+    let mut digital = compile(
+        &[source(
+            "wide_in",
+            &format!(
+                "module wide_in(input [{}:0] a, output y); assign y = a[0]; endmodule",
+                width - 1
+            ),
+        )],
+        "wide_in",
+        &[
+            port("a", PortDirection::Input, width),
+            port("y", PortDirection::Output, 1),
+        ],
+        &scalar("y"),
+        &slice("a", width - 1, 0),
+        AdapterOptions {
+            simulator: simulator.into_os_string(),
+            ..adapter(NS, Duration::from_secs(3))
+        },
+    );
+    digital.run_until(0, |_| {});
+    assert_eq!(digital.take_failure(), None);
+    let pid = digital.pid().unwrap();
+    digital.drive_inputs(NS, &vec![Logic::One; MAX_BOUND_BITS]);
+    let started = Instant::now();
+    digital.run_until(NS, |_| {});
+    assert!(matches!(
+        digital.take_failure(),
+        Some(Error::Timeout {
+            stage: Stage::Settle,
+            tick_fs: Some(NS),
+            ..
+        })
+    ));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(!pid_exists(pid));
 }

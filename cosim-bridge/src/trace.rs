@@ -1065,6 +1065,7 @@ pub struct RecordingDigital<D> {
     outputs: usize,
     inputs: usize,
     error: Option<Error>,
+    failure: Option<DigitalFailure>,
 }
 
 impl<D: DigitalEngine + DigitalProbe> RecordingDigital<D> {
@@ -1097,6 +1098,7 @@ impl<D: DigitalEngine + DigitalProbe> RecordingDigital<D> {
             outputs: outputs.len(),
             inputs: inputs.len(),
             error: None,
+            failure: None,
         })
     }
 
@@ -1125,6 +1127,7 @@ impl<D: DigitalEngine + DigitalProbe> RecordingDigital<D> {
             outputs,
             inputs,
             error,
+            ..
         } = self;
         let first_internal = *outputs + *inputs;
         inner.drain_events(|tick_fs, signal, value| {
@@ -1166,7 +1169,10 @@ impl<D: DigitalEngine + DigitalProbe> DigitalEngine for RecordingDigital<D> {
 
     fn run_until(&mut self, until_fs: u64, request_breakpoint: impl FnMut(u64)) -> DigitalStatus {
         let status = self.inner.run_until(until_fs, request_breakpoint);
-        self.capture(until_fs);
+        self.failure = self.inner.failure();
+        if self.failure.is_none() {
+            self.capture(until_fs);
+        }
         status
     }
 
@@ -1194,7 +1200,7 @@ impl<D: DigitalEngine + DigitalProbe> DigitalEngine for RecordingDigital<D> {
     }
 
     fn failure(&mut self) -> Option<DigitalFailure> {
-        self.inner.failure()
+        self.failure.clone()
     }
 }
 
@@ -1798,7 +1804,10 @@ mod tests {
 
     /// An engine that fails its first settle after tick zero.
     #[derive(Default)]
-    struct Failing(Option<DigitalFailure>);
+    struct Failing {
+        failure: Option<DigitalFailure>,
+        failed: bool,
+    }
 
     impl DigitalEngine for Failing {
         fn next_event_fs(&self) -> Option<u64> {
@@ -1807,7 +1816,8 @@ mod tests {
 
         fn run_until(&mut self, until_fs: u64, _: impl FnMut(u64)) -> DigitalStatus {
             if until_fs > 0 {
-                self.0 = Some(DigitalFailure {
+                self.failed = true;
+                self.failure = Some(DigitalFailure {
                     kind: crate::scheduler::DigitalFailureKind::Timeout,
                     tick_fs: until_fs,
                     diagnosis: "no reply".to_owned(),
@@ -1819,11 +1829,12 @@ mod tests {
         fn drive_inputs(&mut self, _: u64, _: &[Logic]) {}
 
         fn outputs(&self) -> Vec<Logic> {
+            assert!(!self.failed, "the recorder read a failed exchange");
             vec![Logic::Z]
         }
 
         fn failure(&mut self) -> Option<DigitalFailure> {
-            self.0.clone()
+            self.failure.take()
         }
     }
 

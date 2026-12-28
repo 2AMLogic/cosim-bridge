@@ -15,7 +15,8 @@ run. The first simulator adapter is in: `cosim_bridge::iverilog` runs a Verilog
 design in Icarus Verilog as the digital engine, compiling a testbench around it
 and exchanging commands and replies with a separate `vvp` process over pipes,
 on a polling lattice that keeps the coordinator from stepping past an output
-change. The analog adapters and the `iapyx` adapter are planned.
+change. The adapter uses a system C compiler to build the timing callback
+loaded by `vvp`. The analog adapters and the `iapyx` adapter are planned.
 
 The workspace also holds `cosim-bridge-wasm`, an unpublished WASI runner that
 drives an in-crate test plant for the browser workbench in [`site/`](site/).

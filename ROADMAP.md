@@ -79,7 +79,8 @@ The README plan has five items. Against them:
   Verilog design in Icarus Verilog as the digital engine: it compiles a
   generated testbench around the design with `iverilog`, starts a separate
   `vvp`, and settles each tick with one command and one reply over pipes,
-  taking its bit tables from the binder. A caller-chosen polling lattice is
+  taking its bit tables from the binder. A native callback in the external
+  process applies the input batch before the design runs events at that tick. A caller-chosen polling lattice is
   what it promises the coordinator as its next event; a design output change
   that falls between lattice ticks, a `$finish` the coordinator cannot
   honour, a silent exit and a timeout are typed failures that end the run

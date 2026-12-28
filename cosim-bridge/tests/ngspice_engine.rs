@@ -1280,3 +1280,133 @@ fn an_exit_carries_what_the_child_printed() {
         "{error}"
     );
 }
+
+/// Reading samples leaves the circuit's voltages alone, whatever its nodes
+/// are called.
+#[test]
+fn reading_a_sample_overwrites_no_node() {
+    if !pinned_ngspice() {
+        return;
+    }
+    for name in ["l", "m"] {
+        let mut engine = NgspiceEngine::spawn(
+            "ngspice",
+            &format!(
+                "Divider\nVtest a 0 1\nR1 a {name} 1k\nR2 {name} 0 1k\nVdrive d 0 0\nR3 d 0 1k"
+            ),
+            drive(0.0),
+            vec![comparator(name, 0.1, 0.9)],
+            &[name.to_owned()],
+            Options {
+                max_step_fs: 10,
+                ..options(1_000)
+            },
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        engine.try_initialize(&[Logic::Zero]).unwrap();
+        for (from_fs, until_fs) in [(0, 500), (500, 900)] {
+            engine.try_advance(from_fs, until_fs).unwrap();
+            let sample = last_sample(&mut engine);
+            assert!((sample.volts[0] - 0.5).abs() < 1.0e-9, "{name}: {sample:?}");
+        }
+    }
+}
+
+/// A comparator that reaches its threshold and leaves it again before the
+/// tick of an earlier crossing is part of that landing.
+#[test]
+fn a_threshold_passed_before_the_landing_tick_is_kept() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let mut engine = NgspiceEngine::spawn(
+        "ngspice",
+        "Pulse\nVa a 0 PWL(0 0 0.01f 0 0.2f 1 3f 1)\n\
+         Vb b 0 PWL(0 0 0.3f 0 0.5f 1 0.9f 0.5 3f 0.5)\nVdrive d 0 0\nR1 d 0 1k",
+        drive(0.0),
+        vec![comparator("a", 0.25, 0.75), comparator("b", 0.25, 0.75)],
+        &[],
+        Options {
+            max_step_fs: 1,
+            ..options(5)
+        },
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    engine.try_initialize(&[Logic::Zero]).unwrap();
+    let step = engine.try_advance(0, 3).unwrap();
+    assert_eq!(step.reached_fs, 1);
+    let crossed: Vec<usize> = step.crossings.iter().map(|c| c.comparator).collect();
+    assert_eq!(crossed, [0, 1]);
+    assert_eq!(engine.comparator_levels(), [Logic::One, Logic::One]);
+}
+
+/// A verified time stop is committed at the tick that was asked for, however
+/// late in the run, and a tick the child's time cannot resolve is refused.
+#[test]
+fn a_late_horizon_is_committed_at_its_tick() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let mut engine = NgspiceEngine::spawn(
+        "ngspice",
+        "Constant\nVtest out 0 1\nR1 out 0 1k\nVdrive d 0 0\nR2 d 0 1k",
+        drive(0.0),
+        vec![],
+        &["out".to_owned()],
+        Options {
+            max_step_fs: 1_000_000_000_000,
+            ..options(6_000_000_000_000_000)
+        },
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    engine.try_initialize(&[Logic::Zero]).unwrap();
+    let mut from_fs = 0;
+    for until_fs in [1_500_000_000_000_000, 4_000_000_000_000_000] {
+        let step = engine.try_advance(from_fs, until_fs).unwrap();
+        assert_eq!(step.reached_fs, until_fs);
+        from_fs = until_fs;
+    }
+    let at_fs = 5_000_000_000_000_000;
+    assert_eq!(
+        engine.try_advance(from_fs, at_fs),
+        Err(Error::TimingPrecision { at_fs })
+    );
+}
+
+/// A threshold a few units in the last place above the voltage at a tick is
+/// crossed after that tick.
+#[test]
+fn a_threshold_just_above_the_voltage_at_a_tick_lands_on_the_next() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let mut engine = ramp(
+        vec![comparator("out", 0.0, 0.500_000_000_000_000_3)],
+        1_000_000_000,
+        4_000_000_000_000,
+    );
+    let step = engine.try_advance(0, 3_000_000_000_000).unwrap();
+    assert_eq!(step.reached_fs, 2_000_000_000_001);
+}
+
+#[test]
+fn outputs_and_advances_before_initialisation_are_refused() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let mut engine = NgspiceEngine::spawn(
+        "ngspice",
+        "Title\nVdrive d 0 0\nR1 d 0 1k",
+        drive(0.0),
+        vec![],
+        &[],
+        options(1_000),
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        engine.try_apply_outputs(0, &[Logic::One]),
+        Err(Error::Uninitialized)
+    );
+    assert_eq!(engine.try_advance(0, 100), Err(Error::Uninitialized));
+    engine.try_initialize(&[Logic::Zero]).unwrap();
+}

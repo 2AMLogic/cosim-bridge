@@ -43,7 +43,14 @@
 //!    returns to the solution it had at `from_fs`. Then `stop when time =
 //!    <tick>` and `resume` put the solution exactly at the crossing tick,
 //!    where the feedback is applied before the next advance. Every
-//!    comparator that has reached its threshold there is reported with it.
+//!    comparator that reached a threshold on the child's points up to that
+//!    tick is reported with it, even one that has left the threshold again.
+//!
+//! A verified time stop is committed at the tick that was asked for. A
+//! crossing is dated at the ceiling of its interpolated time, with no
+//! allowance below it. Where the child's `f64` time in seconds cannot
+//! resolve a tick (a crossing past about `5.6e14` fs, a horizon past `2^52`
+//! fs) the advance fails with [`Error::TimingPrecision`].
 //!
 //! A replay costs the whole committed history, so the engine
 //! is conservative ([`AnalogEngine::checkpoint`] is `None`) and the
@@ -246,6 +253,14 @@ pub enum Error {
         /// Exit status and the last of its output.
         context: String,
     },
+    /// Outputs or an advance before the engine was initialised.
+    Uninitialized,
+    /// The child's time, an `f64` in seconds, cannot resolve a tick this
+    /// late: a crossing past about `5.6e14` fs, or a horizon past `2^52` fs.
+    TimingPrecision {
+        /// The tick that cannot be promised.
+        at_fs: u64,
+    },
     /// An answer the protocol does not know.
     Protocol {
         /// The answer.
@@ -330,6 +345,10 @@ impl fmt::Display for Error {
                 "the child did not answer `{command}` within {timeout:?}; {context}"
             ),
             Self::Exited { context } => write!(f, "the child left: {context}"),
+            Self::Uninitialized => write!(f, "the engine has not been initialised"),
+            Self::TimingPrecision { at_fs } => {
+                write!(f, "the child's time cannot resolve a tick at {at_fs} fs")
+            }
             Self::Protocol { message } => {
                 write!(f, "the child answered out of protocol: {message}")
             }
@@ -369,26 +388,35 @@ struct Point {
 impl Point {
     /// The first tick at or after the point.
     fn tick_fs(&self) -> u64 {
-        first_tick(self.time_fs)
+        let nearest = self.time_fs.round();
+        if self.is_at(nearest as u64) {
+            nearest as u64
+        } else {
+            ceiling_tick(self.time_fs)
+        }
     }
 
+    /// Whether the point is the child's readback of a stop at `tick_fs`.
     fn is_at(&self, tick_fs: u64) -> bool {
         (self.time_fs - tick_fs as f64).abs() <= readback_tolerance_fs(tick_fs as f64)
     }
 }
 
-/// How far a time may lie from a tick and still be on it: a few units in
-/// the last place, what the conversion of a requested stop to the child's
-/// seconds and back can cost. Anything further is a time of its own.
+/// How far the readback of a requested time stop may lie from its tick: a
+/// few units in the last place, what the conversion to the child's seconds
+/// and back can cost, and never more than half a tick.
 fn readback_tolerance_fs(time_fs: f64) -> f64 {
-    4.0 * f64::EPSILON * time_fs
+    (4.0 * f64::EPSILON * time_fs).min(0.5)
 }
 
-/// The first tick at or after `time_fs`, a time within
-/// [`readback_tolerance_fs`] after a tick being on it.
-fn first_tick(time_fs: f64) -> u64 {
-    commit_tick(time_fs - readback_tolerance_fs(time_fs)).unwrap_or(0)
+/// The scheduler's ceiling of a time, with no allowance below it.
+fn ceiling_tick(time_fs: f64) -> u64 {
+    commit_tick(time_fs).unwrap_or(0)
 }
+
+/// The latest horizon the engine advances to: beyond it an `f64` time no
+/// longer tells neighbouring ticks apart.
+const MAX_TICK_FS: u64 = 1 << 52;
 
 /// A solution point of the child: its tick and the voltages of the
 /// engine's columns, the watched nodes then the compared ones.
@@ -400,26 +428,8 @@ pub struct Sample {
     pub volts: Vec<f64>,
 }
 
-/// A point of the child's plot that [`NgspiceEngine`] prints.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PointIndex {
-    /// The first point: the initial solution at tick zero.
-    First,
-    /// The last point: the landing.
-    Last,
-    /// The point before the landing, to interpolate from.
-    BeforeLast,
-}
-
-impl PointIndex {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::First => "0",
-            Self::Last => "$&L",
-            Self::BeforeLast => "$&M",
-        }
-    }
-}
+/// The most points read in one exchange while walking the child's plot.
+const POINTS_PER_EXCHANGE: usize = 64;
 
 /// Counters of a run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -857,29 +867,112 @@ impl NgspiceEngine {
         output
     }
 
-    /// Print a point of every column and parse it. `None` when the child
-    /// prints no time, because its vectors are empty.
-    fn read_point(&mut self, index: PointIndex) -> Result<Option<Point>, Error> {
-        let since = *self.error_lines.lock().expect("error count");
-        let mut batch = match index {
-            PointIndex::First => String::new(),
-            PointIndex::Last => String::from("let L = length(time)-1\n"),
-            PointIndex::BeforeLast => String::from("let L = length(time)-1\nlet M = L-1\n"),
+    /// The number of points in the child's plot, zero when it has none.
+    /// Read into the engine, so that no index is ever stored among the
+    /// circuit's vectors, where it would overwrite a node of the same name.
+    fn point_count(&mut self) -> Result<usize, Error> {
+        let lines = self.exchange("print length(time)\n")?;
+        let Some(text) = lines
+            .iter()
+            .find_map(|line| line.strip_prefix("length(time) = "))
+        else {
+            return Ok(0);
         };
-        // One `print` per column: a node the circuit does not have spoils
-        // its own line alone, and the others still answer.
-        batch.push_str(&format!("print time[{}]\n", index.as_str()));
-        for column in &self.columns {
-            batch.push_str(&format!("print v({column})[{}]\n", index.as_str()));
+        text.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|count| count.is_finite() && *count >= 0.0)
+            .map(|count| count as usize)
+            .ok_or_else(|| Error::Protocol {
+                message: format!("the child's point count reads `{text}`"),
+            })
+    }
+
+    /// Print the points `indices` of every column and parse them. A point is
+    /// left out when the child prints no time for it.
+    fn read_points(&mut self, indices: std::ops::Range<usize>) -> Result<Vec<Point>, Error> {
+        let since = *self.error_lines.lock().expect("error count");
+        let mut batch = String::new();
+        for index in indices.clone() {
+            // One `print` per column: a node the circuit does not have
+            // spoils its own line alone, and the others still answer.
+            batch.push_str(&format!("print time[{index}]\n"));
+            for column in &self.columns {
+                batch.push_str(&format!("print v({column})[{index}]\n"));
+            }
         }
         let lines = self.exchange(&batch)?;
-        parse_point(&lines, &self.columns).map_err(|error| match error {
-            Error::UnknownNode { node, .. } => Error::UnknownNode {
-                context: self.output_naming(since, &node),
-                node,
-            },
-            other => other,
-        })
+        let mut points = Vec::with_capacity(indices.len());
+        for index in indices {
+            let point = parse_point(&lines, &self.columns, index).map_err(|error| match error {
+                Error::UnknownNode { node, .. } => Error::UnknownNode {
+                    context: self.output_naming(since, &node),
+                    node,
+                },
+                other => other,
+            })?;
+            points.extend(point);
+        }
+        Ok(points)
+    }
+
+    fn read_point(&mut self, index: usize) -> Result<Option<Point>, Error> {
+        Ok(self.read_points(index..index + 1)?.pop())
+    }
+
+    /// The last point of the child's plot: the landing.
+    fn last_point(&mut self) -> Result<Option<Point>, Error> {
+        match self.point_count()? {
+            0 => Ok(None),
+            count => self.read_point(count - 1),
+        }
+    }
+
+    /// Every comparator that changes level on the child's points after
+    /// `from_fs`, read back as far as `quiet_fs`, before which the proposal
+    /// met no threshold, with the level it is left at: hysteresis is followed point
+    /// by point, so that a threshold passed and left again before the
+    /// landing still counts.
+    fn transitions(&mut self, from_fs: u64, quiet_fs: f64) -> Result<Vec<(usize, Logic)>, Error> {
+        let mut end = self.point_count()?;
+        let mut points = Vec::new();
+        let mut size = 4;
+        while end > 0 {
+            let start = end.saturating_sub(size);
+            size = (2 * size).min(POINTS_PER_EXCHANGE);
+            let chunk = self.read_points(start..end)?;
+            let far_enough = chunk
+                .first()
+                .is_some_and(|point| point.time_fs <= quiet_fs.max(from_fs as f64));
+            points.splice(0..0, chunk);
+            if far_enough {
+                break;
+            }
+            end = start;
+        }
+        let mut changed = Vec::new();
+        for (index, ((_, comparator), &column)) in self
+            .comparators
+            .iter()
+            .zip(&self.comparator_columns)
+            .enumerate()
+        {
+            let mut state = ComparatorState { ..*comparator };
+            let mut crossed = false;
+            for point in &points {
+                if point.time_fs <= from_fs as f64 || point.is_at(from_fs) {
+                    continue;
+                }
+                if let Some((_, level)) = state.reached(point.volts[column]) {
+                    state.level = level;
+                    crossed = true;
+                }
+            }
+            if crossed {
+                changed.push((index, state.level));
+            }
+        }
+        Ok(changed)
     }
 
     fn alter(&self, volts: f64) -> String {
@@ -980,7 +1073,7 @@ impl NgspiceEngine {
             self.exchange(&resume)?;
             self.re_alter(&landing.alters)?;
         }
-        let point = self.read_point(PointIndex::Last)?;
+        let point = self.last_point()?;
         match point {
             Some(point) if point.is_at(self.now_fs) => {
                 let differs = point
@@ -1062,9 +1155,14 @@ impl NgspiceEngine {
             let time_fs = t0 + fraction * (t1 - t0);
             // The first tick at or after the crossing, never the start
             // itself: a comparator at its threshold at the start is not a
-            // new crossing. A crossing within the rounding of a tick is on
-            // it.
-            let tick_fs = first_tick(time_fs);
+            // new crossing. There is no allowance below the ceiling, and no
+            // crossing is dated where the child's time cannot resolve it.
+            if 4.0 * f64::EPSILON * time_fs >= 0.5 {
+                return Err(Error::TimingPrecision {
+                    at_fs: ceiling_tick(time_fs),
+                });
+            }
+            let tick_fs = ceiling_tick(time_fs);
             ticks.push(tick_fs.max(from_fs.saturating_add(1)).min(now.tick_fs()));
         }
         let tick_fs = ticks.iter().copied().min().expect("a reached comparator");
@@ -1079,11 +1177,10 @@ impl NgspiceEngine {
 
     /// Take the levels of the crossing comparators over, and the point as
     /// the committed one.
-    fn commit(&mut self, point: Point, crossings: &[(usize, Logic)]) -> AnalogStep {
+    fn commit(&mut self, point: Point, tick_fs: u64, crossings: &[(usize, Logic)]) -> AnalogStep {
         for &(index, level) in crossings {
             self.comparators[index].1.level = level;
         }
-        let tick_fs = point.tick_fs();
         if self.history.last().map(|landing| landing.tick_fs) != Some(tick_fs) {
             self.history.push(Landing {
                 tick_fs,
@@ -1126,7 +1223,12 @@ impl NgspiceEngine {
         batch.push_str("resume\n");
         let since = *self.error_lines.lock().expect("error count");
         self.exchange(&batch)?;
-        let Some(now) = self.read_point(PointIndex::Last)? else {
+        let count = self.point_count()?;
+        let now = match count {
+            0 => None,
+            _ => self.read_point(count - 1)?,
+        };
+        let Some(now) = now else {
             return Err(self.solver_stopped());
         };
         if now.tick_fs() > until_fs {
@@ -1140,7 +1242,7 @@ impl NgspiceEngine {
         let reached = self.reached(&now);
         if reached.is_empty() {
             return match now.is_at(until_fs) {
-                true => Ok(self.commit(now, &[])),
+                true => Ok(self.commit(now, until_fs, &[])),
                 false => {
                     let diagnosis = nonempty(self.output_since(since))
                         .or_else(|| nonempty(self.output_tail(DIAGNOSIS_LINES)))
@@ -1152,19 +1254,23 @@ impl NgspiceEngine {
                 }
             };
         };
-        let Some(before) = self.read_point(PointIndex::BeforeLast)? else {
+        let before = match count {
+            0 | 1 => None,
+            _ => self.read_point(count - 2)?,
+        };
+        let Some(before) = before else {
             return Err(Error::Protocol {
                 message: "the child has no point before its landing".to_owned(),
             });
         };
         let (tick_fs, mut set) = self.landing(&reached, &before, &now, from_fs)?;
         if now.is_at(tick_fs) {
-            return Ok(self.commit(now, &set));
+            return Ok(self.commit(now, tick_fs, &set));
         }
         self.replay()?;
         let resume = format!("delete all\nstop when time = {tick_fs}f\nresume\n");
         self.exchange(&resume)?;
-        let Some(exact) = self.read_point(PointIndex::Last)? else {
+        let Some(exact) = self.last_point()? else {
             return Err(self.solver_stopped());
         };
         if !exact.is_at(tick_fs) {
@@ -1175,16 +1281,19 @@ impl NgspiceEngine {
                 ),
             });
         }
-        // The child may have stopped past one threshold before it reached
-        // another that also crosses by this tick: the solution at the tick
-        // completes the set.
-        for (index, _, level) in self.reached(&exact) {
-            if !set.iter().any(|&(member, _)| member == index) {
-                set.push((index, level));
+        // The child stopped at the first threshold it reached. Others may
+        // cross, and even cross back, between there and the tick: the points
+        // up to the tick complete the set and give the levels.
+        // A step of margin: the replay may step differently near its stop.
+        let quiet_fs = before.time_fs - self.options.max_step_fs as f64;
+        for (index, level) in self.transitions(from_fs, quiet_fs)? {
+            match set.iter_mut().find(|(member, _)| *member == index) {
+                Some(member) => member.1 = level,
+                None => set.push((index, level)),
             }
         }
         set.sort_by_key(|&(index, _)| index);
-        Ok(self.commit(exact, &set))
+        Ok(self.commit(exact, tick_fs, &set))
     }
 }
 
@@ -1294,24 +1403,22 @@ fn classify(diagnosis: String) -> Error {
 
 /// Parse the lines of `print time[i] v(a)[i] ...`: a `name[i] = value` line
 /// per column. `None` when there is no time line: the child has no point.
-fn parse_point(lines: &[String], columns: &[String]) -> Result<Option<Point>, Error> {
+fn parse_point(lines: &[String], columns: &[String], index: usize) -> Result<Option<Point>, Error> {
+    let subscript = format!("[{index}] = ");
     let value = |name: &str| -> Result<Option<f64>, Error> {
         let found = lines
             .iter()
             .filter_map(|line| line.strip_prefix(name))
-            .find_map(|rest| rest.strip_prefix('['))
-            .and_then(|rest| rest.split_once("] = "));
+            .find_map(|rest| rest.strip_prefix(subscript.as_str()));
         match found {
             None => Ok(None),
-            Some((_, value)) => {
-                value
-                    .trim()
-                    .parse::<f64>()
-                    .map(Some)
-                    .map_err(|_| Error::Protocol {
-                        message: format!("a printed value reads `{value}`"),
-                    })
-            }
+            Some(value) => value
+                .trim()
+                .parse::<f64>()
+                .map(Some)
+                .map_err(|_| Error::Protocol {
+                    message: format!("a printed value reads `{value}`"),
+                }),
         }
     };
     let Some(time_s) = value("time")? else {
@@ -1374,7 +1481,7 @@ impl NgspiceEngine {
         );
         let since = *self.error_lines.lock().expect("error count");
         self.exchange(&batch)?;
-        let point = match self.read_point(PointIndex::First)? {
+        let point = match self.read_point(0)? {
             Some(point) => point,
             None => return Err(self.solver_stopped()),
         };
@@ -1414,6 +1521,9 @@ impl NgspiceEngine {
 
     /// [`AnalogEngine::advance`] with its failure typed.
     pub fn try_advance(&mut self, from_fs: u64, until_fs: u64) -> Result<AnalogStep, Error> {
+        if self.history.is_empty() {
+            return Err(Error::Uninitialized);
+        }
         if from_fs != self.now_fs {
             return Err(Error::NotAtTick {
                 now_fs: self.now_fs,
@@ -1425,6 +1535,9 @@ impl NgspiceEngine {
                 until_fs,
                 stop_fs: self.options.stop_fs,
             });
+        }
+        if until_fs > MAX_TICK_FS {
+            return Err(Error::TimingPrecision { at_fs: until_fs });
         }
         if until_fs.saturating_sub(from_fs) < self.min_interval_fs {
             return Err(Error::IntervalTooShort {
@@ -1438,6 +1551,9 @@ impl NgspiceEngine {
 
     /// [`AnalogEngine::apply_outputs`] with its failure typed.
     pub fn try_apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> Result<(), Error> {
+        if self.history.is_empty() {
+            return Err(Error::Uninitialized);
+        }
         if at_fs != self.now_fs {
             return Err(Error::NotAtTick {
                 now_fs: self.now_fs,

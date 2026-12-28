@@ -112,6 +112,14 @@
 //!   `$finish` ends the run after the current time step. The final outputs
 //!   still reach the analog engine. An analog failure ends the run with
 //!   the engine's diagnosis and the last synchronized tick, if any.
+//! - **Digital failures.** An engine that cannot settle a tick, because the
+//!   process behind it ended, stopped answering or broke its own contract,
+//!   reports it through [`DigitalEngine::failure`] after the
+//!   [`DigitalEngine::run_until`] call that failed. The coordinator
+//!   returns [`Error::DigitalFailure`] before it reads an output or shows
+//!   the analog side anything the engine settled, and calls neither engine
+//!   again. An engine that never fails needs no change: the method defaults
+//!   to none.
 //! - **Initialisation.** Before the first advance, the coordinator brings
 //!   both engines to one consistent state at tick zero, in the order
 //!   [section 4.5 of the co-simulation
@@ -214,6 +222,31 @@ pub enum DigitalStatus {
     },
 }
 
+/// Why a digital engine could not settle a tick, as far as the coordinator
+/// needs to tell the outcomes apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DigitalFailureKind {
+    /// The process behind the engine ended before it answered.
+    Exited,
+    /// The engine did not answer within its deadline.
+    Timeout,
+    /// The engine answered in a way its contract cannot hold: a malformed
+    /// reply, an I/O fault, or a change it had promised to show at another
+    /// tick.
+    Protocol,
+}
+
+/// A digital engine's failure to settle a tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigitalFailure {
+    /// What kind of failure it is.
+    pub kind: DigitalFailureKind,
+    /// The tick the engine was settling.
+    pub tick_fs: u64,
+    /// The engine's diagnosis, verbatim.
+    pub diagnosis: String,
+}
+
 /// An event-driven digital kernel behind a four-state logic boundary.
 ///
 /// A fresh engine sits at tick 0. Every timestamp is in integer femtoseconds
@@ -261,9 +294,32 @@ pub trait DigitalEngine {
     /// the design's first settle sees it.
     fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]);
 
+    /// Check the interval up to `until_fs`, a landing off the precision
+    /// grid, before the coordinator commits it. Nothing is exchanged there:
+    /// no batch is delivered and no output is applied. An engine that learns
+    /// what its design does only by running it, and so cannot announce every
+    /// change through [`Self::next_event_fs`], runs to `until_fs` here and
+    /// reports any output change through [`Self::failure`]. A finish is
+    /// reported as from [`Self::run_until`]. An engine whose
+    /// [`Self::next_event_fs`] is exact leaves the default, which does
+    /// nothing. A wrapper must forward the call.
+    fn observe_until(&mut self, _until_fs: u64) -> DigitalStatus {
+        DigitalStatus::Running
+    }
+
     /// The logic level driven onto each boundary output at the engine's
     /// current tick.
     fn outputs(&self) -> Vec<Logic>;
+
+    /// The failure that kept the engine from settling the tick of the last
+    /// [`Self::run_until`], once it has failed. The coordinator reads it
+    /// after every settle and, finding one, ends the run with
+    /// [`Error::DigitalFailure`] without reading an output. From then on
+    /// the engine is asked nothing. An engine that cannot fail leaves the
+    /// default.
+    fn failure(&mut self) -> Option<DigitalFailure> {
+        None
+    }
 }
 
 /// An analog operation returns its result or the engine's own diagnosis.
@@ -546,6 +602,15 @@ pub enum Error {
         /// Tick of the leftover event.
         tick_fs: u64,
     },
+    /// The digital engine failed to settle `failure`'s tick, as it reports
+    /// through [`DigitalEngine::failure`].
+    DigitalFailure {
+        /// Last tick at which both engines and their boundary updates were
+        /// committed, or `None` during initialisation.
+        last_committed_fs: Option<u64>,
+        /// What the engine reported.
+        failure: DigitalFailure,
+    },
     /// [`AnalogEngine::next_wakeup_fs`] reported a wakeup at `tick_fs`, at or
     /// before the tick the engine is at.
     StaleAnalogWakeup {
@@ -607,6 +672,21 @@ impl fmt::Display for Error {
                 f,
                 "digital engine still schedules an event at {tick_fs} fs, at or before the tick it has run to"
             ),
+            Self::DigitalFailure {
+                last_committed_fs,
+                failure,
+            } => match last_committed_fs {
+                Some(tick) => write!(
+                    f,
+                    "digital engine failed to settle {} fs after last committed tick {tick} fs: {}",
+                    failure.tick_fs, failure.diagnosis
+                ),
+                None => write!(
+                    f,
+                    "digital engine failed to settle {} fs before the initial state was committed: {}",
+                    failure.tick_fs, failure.diagnosis
+                ),
+            },
             Self::StaleAnalogWakeup { tick_fs } => write!(
                 f,
                 "analog engine still schedules a wakeup at {tick_fs} fs, at or before the tick it is at"
@@ -834,7 +914,8 @@ impl Coordinator {
     }
 
     /// Run the digital side to `now_fs` and register a breakpoint for every
-    /// tick its outputs request there or later.
+    /// tick its outputs request there or later. A failure the engine reports
+    /// ends the run before anything it settled is read.
     fn run_digital<D: DigitalEngine, A: AnalogEngine>(
         &mut self,
         digital: &mut D,
@@ -846,6 +927,22 @@ impl Coordinator {
                 analog.add_breakpoint(at_fs);
             }
         });
+        self.check_digital(digital, now_fs, status)
+    }
+
+    /// Refuse a failed engine and a finish at another tick than `now_fs`.
+    fn check_digital<D: DigitalEngine>(
+        &self,
+        digital: &mut D,
+        now_fs: u64,
+        status: DigitalStatus,
+    ) -> Result<DigitalStatus, Error> {
+        if let Some(failure) = digital.failure() {
+            return Err(Error::DigitalFailure {
+                last_committed_fs: self.last_synchronized_fs,
+                failure,
+            });
+        }
         match status {
             DigitalStatus::Finished { tick_fs } if tick_fs != now_fs => {
                 Err(Error::FinishTickMismatch {
@@ -893,7 +990,8 @@ impl Coordinator {
     /// the batch that is due is delivered before the design settles once,
     /// and the settled outputs are applied to the drivers; a level change
     /// that causes is queued for the next grid tick. Off the grid nothing is
-    /// shown to the digital engine.
+    /// shown to the digital engine, which only
+    /// [observes](DigitalEngine::observe_until) the interval.
     fn exchange<D: DigitalEngine, A: AnalogEngine>(
         &mut self,
         digital: &mut D,
@@ -904,6 +1002,11 @@ impl Coordinator {
             self.pending_fs = Some(self.grid_at_or_after(now_fs));
         }
         if !self.on_grid(now_fs) {
+            let status = digital.observe_until(now_fs);
+            let status = self.check_digital(digital, now_fs, status)?;
+            if matches!(status, DigitalStatus::Finished { .. }) {
+                self.complete_exchange(now_fs, status);
+            }
             return Ok(());
         }
         if self.pending_fs.is_some_and(|due_fs| due_fs <= now_fs) {
@@ -1163,6 +1266,9 @@ mod tests {
         ramp_fs: u64,
         run: Vec<u64>,
         driven: Vec<(u64, Vec<Logic>)>,
+        /// The settle (one-based) at which the engine fails, and its kind.
+        fail_at: Option<(usize, DigitalFailureKind)>,
+        failure: Option<DigitalFailure>,
     }
 
     impl MockDigital {
@@ -1172,6 +1278,8 @@ mod tests {
                 events: events.to_vec(),
                 finish: None,
                 sticky_event: None,
+                fail_at: None,
+                failure: None,
                 fired: false,
                 outputs: combine(&inputs, false),
                 inputs,
@@ -1195,6 +1303,11 @@ mod tests {
 
         fn with_sticky_event(mut self, tick_fs: u64) -> Self {
             self.sticky_event = Some(tick_fs);
+            self
+        }
+
+        fn failing_at(mut self, settle: usize, kind: DigitalFailureKind) -> Self {
+            self.fail_at = Some((settle, kind));
             self
         }
     }
@@ -1225,6 +1338,16 @@ mod tests {
                     request_breakpoint(until_fs + self.ramp_fs);
                 }
             }
+            if let Some((settle, kind)) =
+                self.fail_at.filter(|&(settle, _)| self.run.len() == settle)
+            {
+                self.failure = Some(DigitalFailure {
+                    kind,
+                    tick_fs: until_fs,
+                    diagnosis: format!("lost at settle {settle}"),
+                });
+                return DigitalStatus::Running;
+            }
             if let Some((settle, tick_fs)) = self.finish {
                 if self.run.len() == settle {
                     return DigitalStatus::Finished { tick_fs };
@@ -1240,6 +1363,10 @@ mod tests {
 
         fn outputs(&self) -> Vec<Logic> {
             self.outputs.clone()
+        }
+
+        fn failure(&mut self) -> Option<DigitalFailure> {
+            self.failure.clone()
         }
     }
 
@@ -2794,6 +2921,46 @@ mod tests {
             );
             assert_eq!(coordinator.now_fs(), 0);
             assert_eq!(analog.applied, [(0, zero())]);
+        }
+    }
+
+    /// A digital engine that fails settles its tick and nothing after it:
+    /// the coordinator reports the failure with the last committed tick,
+    /// shows the analog side none of the outputs the engine would have
+    /// driven, and stops there, during the run and at tick zero.
+    #[test]
+    fn a_digital_failure_ends_the_run_before_anything_it_settled_is_applied() {
+        // Tick zero settles twice: the engine starts shown an empty vector.
+        let cases = [
+            (3, Some(0), 10, "digital engine failed to settle 10 fs after last committed tick 0 fs: lost at settle 3"),
+            (2, None, 0, "digital engine failed to settle 0 fs before the initial state was committed: lost at settle 2"),
+        ];
+        for (settle, committed, tick_fs, message) in cases {
+            let mut digital = MockDigital::new(&[10, 20], toggled_output)
+                .failing_at(settle, DigitalFailureKind::Exited);
+            let mut analog = MockAnalog::new(1);
+            let error = Coordinator::new(Options::default())
+                .run_to(&mut digital, &mut analog, 20)
+                .unwrap_err();
+            assert_eq!(
+                error,
+                Error::DigitalFailure {
+                    last_committed_fs: committed,
+                    failure: DigitalFailure {
+                        kind: DigitalFailureKind::Exited,
+                        tick_fs,
+                        diagnosis: format!("lost at settle {settle}"),
+                    },
+                }
+            );
+            assert_eq!(error.to_string(), message);
+            assert_eq!(digital.run.len(), settle);
+            // The toggling design would have driven One at 10 fs.
+            assert!(analog.applied.iter().all(|&(at_fs, _)| at_fs < 10));
+            assert!(analog
+                .advances
+                .iter()
+                .all(|&(_, until_fs)| until_fs <= tick_fs));
         }
     }
 

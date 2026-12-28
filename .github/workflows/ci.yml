@@ -81,9 +81,6 @@ jobs:
       # The comparisons against ngspice and Icarus Verilog, and the live
       # ngspice engine, skip where the programs are not installed; here they
       # are required, so a missing one fails the job.
-      - name: TEMPORARY raw handshake probe
-        run: |
-          printf 'set numdgt=17\ncircbyline t\ncircbyline v1 a 0 1\ncircbyline r1 a 0 1k\ncircbyline .tran 1e-9 1e-6 0 1e-9\ncircbyline .end\necho @@1\nquit\n' | timeout 20 ngspice -n -p | cat -A
       - name: Test, with the oracle comparisons required
         run: cargo test --workspace
         env:

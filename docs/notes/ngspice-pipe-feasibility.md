@@ -33,6 +33,18 @@ its input until `quit`. The engine loads the netlist with `circbyline`
 commands instead of a deck file and reads values from `print` at
 `numdgt=17`, which prints a double with enough digits to round-trip.
 
+## Platforms
+
+The measurements in this note are from x86-64. CI also runs the adapter's
+tests on aarch64 (`ubuntu-24.04-arm`, the same release and configure
+line). There the engine's first version timed out on its first exchange,
+waiting for a line that was the sentinel and nothing else. The engine now
+removes leading `ngspice N -> ` prompts from each line before reading it,
+and the tests pass on that runner. That a prompt preceded the sentinel
+there is inferred from this change fixing the hang; the raw bytes of the
+aarch64 child were not captured. A timeout now carries what the child did
+emit, an unterminated line included.
+
 ## What the child does
 
 | Command | Observed |

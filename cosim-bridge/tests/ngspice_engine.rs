@@ -2761,36 +2761,10 @@ fn unsupported_settings_are_refused_before_the_child_starts() {
             "dut.d",
             "a load capacitance (`c_load`)",
         ),
-        (
-            "v_il = 0.5\n",
-            "v_il = { supply_relative = 0.4 }\n",
-            1,
-            "dut.q",
-            "a supply-relative `v_il`",
-        ),
-        (
-            "v_ih = 0.5\n",
-            "v_ih = { supply_relative = 0.6 }\n",
-            1,
-            "dut.q",
-            "a supply-relative `v_ih`",
-        ),
-        (
-            "profile = \"cmp\"\nanalog_node = \"nc\"\n",
-            "profile = \"cmp\"\nanalog_node = \"nc\"\nreference_node = \"ref\"\n",
-            1,
-            "dut.q",
-            "a reference node",
-        ),
     ] {
         let edited = toml.replace(from, to);
         assert_ne!(edited, toml, "{from:?} is not in the document");
-        let nodes: Vec<&str> = if setting == "a reference node" {
-            vec!["nc", "ref"]
-        } else {
-            vec!["nc"]
-        };
-        let error = refused(&edited, &nodes);
+        let error = refused(&edited, &["nc"]);
         assert_eq!(
             error,
             Error::UnsupportedBinding {
@@ -2801,6 +2775,14 @@ fn unsupported_settings_are_refused_before_the_child_starts() {
             "{edited}"
         );
     }
+    // A rail net that is not one argument of the child's commands.
+    let rails = toml
+        .replace("v_ih = 0.5\n", "v_ih = { supply_relative = 0.6 }\n")
+        .replace("vdd_net = \"vdd\"", "vdd_net = \"v dd\"");
+    assert_eq!(
+        refused(&rails, &["nc"]),
+        Error::InvalidParameter { parameter: "rails" }
+    );
     // The first unsupported binding in document order is the one named.
     let both = toml
         .replace("t_rise = 0\n", "t_rise = 1\n")

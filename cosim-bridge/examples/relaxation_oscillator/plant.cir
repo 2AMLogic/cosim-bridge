@@ -1,0 +1,8 @@
+Relaxation oscillator: the RC between the design's output and its input
+* The first line of a netlist is its title. Node `pin` is driven by the
+* manifest's `drive` binding, through its 100 ohm, and `sense` reads `cap`.
+* A netlist used with drivers must be self-contained: no .include or .lib.
+R1 pin cap 900
+C1 cap 0 10p
+.ic v(cap)=0
+.end

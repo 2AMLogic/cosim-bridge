@@ -195,8 +195,8 @@ be. The first initialisation sets every source and resistance to its
 driver's stamp before the first solve, and each update `alter`s the ones
 whose stamp moved and reads them back: `0` and `1` through the driven
 resistances, `z` as `v_low` through the finite `r_off`, and `x` by the
-profile's policy. Every `e2l` bit is a `stop when` on its node at its
-profile's fixed thresholds, with a comparator's rise `gt` where the
+profile's policy. Every `e2l` bit on a single node with fixed thresholds is
+a `stop when` on its node at those thresholds, with a comparator's rise `gt` where the
 `Drive` path's is `ge`, since a receiver with one threshold reads low at
 equality. A strict rise lands strictly after the interpolated equality
 time, with replay checking the rise when the candidate tick precedes the
@@ -228,9 +228,7 @@ nothing else in the vector is applied.
 What the path does not implement is refused before the child starts with
 `UnsupportedBinding`, naming the binding, its port and the setting:
 `c_load` other than zero (the capacitance belongs in the netlist), a ramp
-(`t_rise` or `t_fall` other than zero), a reference node, a
-supply-relative threshold (the rails would have to be proven fixed in the
-netlist), `t_glitch`, `t_x_grace` or `delay`, and a `bidir` binding, whose
+(`t_rise` or `t_fall` other than zero), and a `bidir` binding, whose
 pin is a driver and a receiver both. The generated identifiers are
 reserved. A case-insensitive clash with a top-level element named
 `Vcb<i>` or `Rcb<i>`, or a top-level node named `cbn<i>`, returns
@@ -243,6 +241,23 @@ be the same list in the same order, since the boundary names a node by its
 index in it, and the manifest's parser refuses two `l2e` bindings on one
 node (`DuplicateL2eDriver`), so the two-driver case is a manifest built by
 hand.
+
+### Reference nodes and supply-relative thresholds
+
+A `stop when` compares with a constant. On this release `stop when v(a) gt
+v(b)` fired where expected, but `stop when v(a)-0.2 gt 0.3` was listed by
+`status`, printed `no such node` on `run` and ran to the end. A generated
+behavioural source per threshold was rejected: a source naming a node the
+circuit lacks fails the operating point with a solver error instead of naming
+the node, and it would alter the user's circuit. So a receiver with a
+reference node or a supply-relative threshold (issue #117) sets no stop. The
+child solves to the horizon, the engine reads every point after the committed
+tick, finds the first at which a receiver reached a threshold, interpolates
+the watched voltage less the threshold, and replays to that tick. Each such
+advance therefore costs its whole interval, however early the crossing. The
+cases of [`ngspice_moving.rs`](../../cosim-bridge/tests/ngspice_moving.rs)
+hold ramping rails and grounds to 1 fs of the written waveform and an RC
+supply to 500 fs of its closed form.
 
 ## Verdict
 

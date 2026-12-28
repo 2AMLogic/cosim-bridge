@@ -190,7 +190,7 @@ impl Threshold {
         }
     }
 
-    fn resolve(self, v_dd: f64, v_ss: f64) -> f64 {
+    pub(crate) fn resolve(self, v_dd: f64, v_ss: f64) -> f64 {
         match self {
             Self::Fixed(v) => v,
             Self::SupplyRelative(0.0) => v_ss,

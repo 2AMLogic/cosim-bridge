@@ -117,10 +117,12 @@ The README plan has five items. Against them:
   [`Boundary`](cosim-bridge/src/boundary.rs) drives its node as a Thevenin
   source of its own, whose voltage and resistance follow the driver's stamp
   for `0`, `1`, `x` and `z`, and every `e2l` bit is a comparator with its
-  profile's fixed thresholds, reading low at equality where they are one.
+  profile's thresholds, reading low at equality where they are one.
+  A receiver with a reference node watches the difference, and a
+  supply-relative threshold follows the solved rail nets (#117,
+  `cosim-bridge/tests/ngspice_moving.rs`).
   What the child cannot take is refused before it starts, naming the
-  binding: ramps, load capacitance, reference nodes, supply-relative
-  thresholds and `bidir`. Receiver timers (`t_glitch`, `t_x_grace`,
+  binding: ramps, load capacitance and `bidir`. Receiver timers (`t_glitch`, `t_x_grace`,
   `delay`) run through the boundary's receivers, with their deadlines given
   to the coordinator as wakeups (#115). The adapter takes a
   self-contained deck when it generates drivers and reserves their

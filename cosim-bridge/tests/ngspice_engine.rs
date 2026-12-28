@@ -2741,27 +2741,6 @@ fn unsupported_settings_are_refused_before_the_child_starts() {
     };
     for (from, to, binding, port_name, setting) in [
         (
-            "t_rise = 0\n",
-            "t_rise = 1\n",
-            0,
-            "dut.d",
-            "a rise ramp (`t_rise`)",
-        ),
-        (
-            "t_fall = 0\n",
-            "t_fall = 1\n",
-            0,
-            "dut.d",
-            "a fall ramp (`t_fall`)",
-        ),
-        (
-            "c_load = 0.0\n",
-            "c_load = 1e-12\n",
-            0,
-            "dut.d",
-            "a load capacitance (`c_load`)",
-        ),
-        (
             "v_il = 0.5\n",
             "v_il = { supply_relative = 0.4 }\n",
             1,
@@ -2802,16 +2781,42 @@ fn unsupported_settings_are_refused_before_the_child_starts() {
         );
     }
     // The first unsupported binding in document order is the one named.
-    let both = toml
-        .replace("t_rise = 0\n", "t_rise = 1\n")
-        .replace("t_glitch = 0\n", "t_glitch = 1\n");
+    let both = document(
+        &format!(
+            "{profiles}{}",
+            receiver_toml("other", 0.5, 0.5)
+                .replace("v_ih = 0.5", "v_ih = { supply_relative = 0.6 }")
+        ),
+        &format!(
+            "{}{}{}",
+            binding_toml("dut.d", "l2e", "push", "nc"),
+            binding_toml("dut.q", "e2l", "other", "nc"),
+            binding_toml("dut.r", "e2l", "cmp", "nc").replace(
+                "analog_node = \"nc\"\n",
+                "analog_node = \"nc\"\nreference_node = \"ref\"\n"
+            )
+        ),
+    );
+    let ports_of_both = [
+        port("dut.d", PortDirection::Output, 1),
+        port("dut.q", PortDirection::Input, 1),
+        port("dut.r", PortDirection::Input, 1),
+    ];
     assert_eq!(
-        refused(&both, &["nc"]),
-        Error::UnsupportedBinding {
-            binding: 0,
-            port: "dut.d".to_owned(),
-            setting: "a rise ramp (`t_rise`)"
-        }
+        from_manifest(
+            "cosim-bridge-no-such-program",
+            "Title\nC1 nc 0 1p",
+            &both,
+            &ports_of_both,
+            &["nc", "ref"],
+            options(NS),
+        )
+        .err(),
+        Some(Error::UnsupportedBinding {
+            binding: 1,
+            port: "dut.q".to_owned(),
+            setting: "a supply-relative `v_ih`"
+        })
     );
     // A `bidir` binding is refused whole.
     let bidir = document(

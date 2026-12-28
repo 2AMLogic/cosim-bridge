@@ -79,9 +79,10 @@
 //! - A comparator is evaluated at the child's time points alone. One on a
 //!   node the drive steps directly, through no capacitance, is seen at the
 //!   first point after the step and dated up to one step late.
-//! - The drive is an ideal step: the source takes its new value at the
-//!   committed tick, after the point the engine has read there. A finite
-//!   rise belongs in the netlist.
+//! - A source change is a step: the source takes its new value at the
+//!   committed tick, after the point the engine has read there. On the
+//!   `Drive` path a finite rise belongs in the netlist; the manifest path
+//!   generates the ramps its profiles ask for (below).
 //! - The circuit starts from its operating point, solved with the stamps
 //!   the digital side settled at, as section 4.5 of the co-simulation
 //!   contract orders; a netlist prescribes its initial energy with `.ic`
@@ -125,19 +126,22 @@
 //! sample column, its voltage at its index. SPICE ground (`0`) has a
 //! constant 0 V column.
 //!
-//! The generated identifiers are `Vcb<i>`, `Rcb<i>` and the internal node
-//! `cbn<i>`, `i` the index in the output vector. Their top-level element
-//! and node names are reserved case-insensitively, and a clash is refused
+//! The generated identifiers of a driver without ramps are `Vcb<i>`,
+//! `Rcb<i>` and the internal node `cbn<i>`, `i` the index in the output
+//! vector. A driver with ramps has `Bcb<i>` in their place, with the
+//! control sources `Vcb<i>s`, `Vcb<i>g` and `Vcb<i>j` on the internal nodes
+//! `cbn<i>s`, `cbn<i>g` and `cbn<i>j`.
+//! A nonzero `c_load` adds the capacitor `Ccb<i>` from the bound node to
+//! ground; `c_load = 0` adds none. The top-level element and node names a
+//! deck generates are reserved case-insensitively, and a clash is refused
 //! with [`Error::ReservedIdentifier`]. A deck with generated drivers must
 //! be self-contained. External include and library directives in that
 //! deck return [`Error::UnsupportedDeckLine`] before the child starts.
 //!
 //! The supported subset of the manifest is what the adapter can make the
-//! child do: drivers without ramps (`t_rise = t_fall = 0`) and without load
-//! capacitance (`c_load = 0`: the capacitance belongs in the netlist), with
-//! any `x_policy`; and receivers on single nodes with fixed thresholds, with
-//! any timers. A ramp, a load capacitance, a reference node, a
-//! supply-relative threshold, whose rails
+//! child do: drivers with any ramps, load capacitance and `x_policy`; and
+//! receivers on single nodes with fixed thresholds, with any timers. A
+//! reference node, a supply-relative threshold, whose rails
 //! the netlist would have to prove fixed, or a `bidir` binding is
 //! refused with [`Error::UnsupportedBinding`] naming the binding and the
 //! setting, before the child starts. The fault policy fails at the stamp
@@ -149,8 +153,37 @@
 //! order, since a [`Signal`](crate::boundary::Signal) names its node by its
 //! index in it; its names follow the same character rule as the `Drive`
 //! path. The landing, the replay and the limits above are those of the
-//! `Drive` path, with every driver's voltage and resistance re-enacted at
-//! each landing of a replay.
+//! `Drive` path, with every change to a driver's values re-enacted at its
+//! landing of a replay.
+//!
+//! # Driver ramps
+//!
+//! A driver with `t_rise` or `t_fall` other than zero is one behavioural
+//! current source between its bound node and ground,
+//! `g (v(node) - s) - j`, whose `g`, `s` and `j` are piecewise linear
+//! sources. They give `g (v(node) - vs)` with the source voltage `vs` and
+//! the conductance `g` both linear over the ramp, as
+//! [`L2eDriver::drive`](crate::connect::l2e::L2eDriver::drive) defines
+//! them, and constant outside it. An update alters the three to run from
+//! the stamp of that instant to the target over the ramp's ticks, so an
+//! interrupted ramp continues from where it stands and a repeated target
+//! changes nothing. A rising or falling edge of zero duration on such a
+//! driver is a step, as on any other.
+//!
+//! `s` is never stepped: it holds `vs - c` and `j = g c` carries the offset
+//! `c` that a step of the voltage leaves. The child's first solve after an
+//! `alter` linearises a behavioural source where it last stood, and was
+//! observed to be in error there (ngspice-47) when both factors of a
+//! product stepped together.
+//!
+//! The ramp's start is the committed tick the change is made at. Its end is
+//! reported as [`AnalogEngine::next_wakeup_fs`] and the engine stops there
+//! even under a later horizon, so the child places a time point on both
+//! corners, whatever falls in between. The child cannot stop within
+//! [`min_interval_fs`] of where it stands: a ramp end that close to the
+//! committed tick, as of a very short ramp or after a landing just before
+//! it, fails the advance with [`Error::IntervalTooShort`] and is never
+//! skipped or taken late. A maximum step of 5 ps or less rules that out.
 //!
 //! # Receiver timers
 //!
@@ -180,9 +213,9 @@
 
 use crate::boundary::{Boundary, Signal, Stamps, Supply};
 use crate::connect::e2l::Threshold;
-use crate::connect::l2e::XPolicy;
+use crate::connect::l2e::{Stamp, XPolicy};
 use crate::connect::Logic;
-use crate::manifest::{Binding, E2lProfile, Manifest, Profile};
+use crate::manifest::{Binding, E2lProfile, L2eProfile, Manifest, Profile};
 use crate::scheduler::{commit_tick, AnalogEngine, AnalogResult, AnalogStep, Crossing};
 use crate::trace::{AnalogProbe, Quantity};
 use std::collections::{BTreeSet, VecDeque};
@@ -575,15 +608,64 @@ pub struct Statistics {
     pub replay_mismatches: u64,
 }
 
-/// One source change made while the child stands paused.
+/// One element value changed while the child stands paused.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Alter {
     /// The driver changed, as an index into the drive's sources.
     driver: usize,
+    setting: Setting,
+}
+
+/// A value of a driver the engine alters, with the value it takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Setting {
     /// The source's direct-current voltage.
-    voltage: f64,
-    /// The series resistor's resistance, for a Thevenin driver.
-    resistance: Option<f64>,
+    Voltage(f64),
+    /// The series resistor's resistance, of a driver without ramps.
+    Resistance(f64),
+    /// A control source of a driver with ramps, by its index in
+    /// [`CONTROLS`], and its piecewise linear waveform: two points, each a
+    /// time in seconds and a value.
+    Control(usize, [f64; 4]),
+}
+
+impl Setting {
+    /// The element's parameter and the numbers it takes.
+    fn parameter(&self) -> (&'static str, &[f64]) {
+        match self {
+            Self::Voltage(value) => ("dc", std::slice::from_ref(value)),
+            Self::Resistance(value) => ("resistance", std::slice::from_ref(value)),
+            Self::Control(_, points) => ("pwl", points),
+        }
+    }
+}
+
+/// The control sources of a driver with ramps, by their suffix: the source
+/// voltage less its offset, the conductance, and the conductance times the
+/// offset (module docs, driver ramps).
+const CONTROLS: [&str; 3] = ["s", "g", "j"];
+
+/// What the control sources of a driver with ramps were last set to.
+#[derive(Clone, Copy, Debug)]
+struct Ramp {
+    /// The stamp the ramp ends on.
+    target: Stamp,
+    start_fs: u64,
+    /// At or before `start_fs` for a static stamp.
+    end_fs: u64,
+    /// The `s` control at the start and at the end.
+    s: (f64, f64),
+}
+
+impl Ramp {
+    /// The `s` control at `at_fs`, at or after the start.
+    fn s_at(&self, at_fs: u64) -> f64 {
+        if at_fs >= self.end_fs {
+            return self.s.1;
+        }
+        let done = (at_fs - self.start_fs) as f64 / (self.end_fs - self.start_fs) as f64;
+        self.s.0 + done * (self.s.1 - self.s.0)
+    }
 }
 
 /// How the digital outputs reach the circuit.
@@ -618,39 +700,116 @@ struct BitsDrive {
     faults: Vec<Option<usize>>,
 }
 
-/// A generated Thevenin source: `source` from the internal node `node` to
-/// ground, `resistor` from `node` to the bound node.
+/// The generated driver of one output bit.
 struct Pin {
-    source: String,
-    resistor: String,
-    node: String,
+    /// The output-vector index, which names the generated identifiers.
+    index: usize,
     /// This driver's index among the stamps on its bound node.
     stamp_index: usize,
-    /// Voltage and resistance applied since the last `alter`.
-    stamped: Option<(f64, f64)>,
+    /// The load capacitance in farads, zero for none.
+    c_load: f64,
+    source: PinSource,
+}
+
+/// The elements of a generated driver, and what was last applied to them.
+enum PinSource {
+    /// A voltage source behind a series resistor, for a driver without
+    /// ramps: `Vcb<i>` from `cbn<i>` to ground, `Rcb<i>` from `cbn<i>` to
+    /// the bound node. Holds the voltage and resistance applied.
+    Step(Option<(f64, f64)>),
+    /// A behavioural current source `Bcb<i>` and its [`CONTROLS`], for a
+    /// driver with ramps. Holds the ramp applied.
+    Ramp(Option<Ramp>),
 }
 
 impl Pin {
-    /// The driver of output-vector index `index`: `Vcb<i>` behind `Rcb<i>`
-    /// on `cbn<i>`.
-    fn new(index: usize, stamp_index: usize) -> Self {
+    fn new(index: usize, stamp_index: usize, profile: Option<&L2eProfile>) -> Self {
+        let ramps = profile.is_some_and(|profile| profile.t_rise_fs > 0 || profile.t_fall_fs > 0);
         Self {
-            source: format!("Vcb{index}"),
-            resistor: format!("Rcb{index}"),
-            node: format!("cbn{index}"),
+            index,
             stamp_index,
-            stamped: None,
+            c_load: profile.map_or(0.0, |profile| profile.c_load),
+            source: match ramps {
+                true => PinSource::Ramp(None),
+                false => PinSource::Step(None),
+            },
         }
     }
 
-    /// The element lines of the driver, driving `node` through its
-    /// resistor: 0 V behind [`OFF_RESISTANCE_OHM`] until the first
-    /// initialisation sets the stamp, which it does before the first solve.
+    /// The name of the element a setting alters.
+    fn element(&self, setting: &Setting) -> String {
+        let index = self.index;
+        match *setting {
+            Setting::Voltage(_) => format!("Vcb{index}"),
+            Setting::Resistance(_) => format!("Rcb{index}"),
+            Setting::Control(control, _) => format!("Vcb{index}{}", CONTROLS[control]),
+        }
+    }
+
+    /// The names of the generated elements.
+    fn elements(&self) -> Vec<String> {
+        let index = self.index;
+        let mut names = match self.source {
+            PinSource::Step(_) => vec![format!("Vcb{index}"), format!("Rcb{index}")],
+            PinSource::Ramp(_) => std::iter::once(format!("Bcb{index}"))
+                .chain(CONTROLS.map(|control| format!("Vcb{index}{control}")))
+                .collect(),
+        };
+        if self.c_load != 0.0 {
+            names.push(format!("Ccb{index}"));
+        }
+        names
+    }
+
+    /// The names of the generated internal nodes.
+    fn internal_nodes(&self) -> Vec<String> {
+        let index = self.index;
+        match self.source {
+            PinSource::Step(_) => vec![format!("cbn{index}")],
+            PinSource::Ramp(_) => CONTROLS
+                .map(|control| format!("cbn{index}{control}"))
+                .to_vec(),
+        }
+    }
+
+    /// The element lines of the driver on `node`: the Z stamp at 0 V behind
+    /// [`OFF_RESISTANCE_OHM`] until the first initialisation sets the stamp,
+    /// which it does before the first solve.
     fn deck(&self, node: &str) -> String {
-        format!(
-            "{} {} 0 {:.17e}\n{} {} {} {:.17e}\n",
-            self.source, self.node, 0.0, self.resistor, self.node, node, OFF_RESISTANCE_OHM
-        )
+        let index = self.index;
+        let mut deck = match self.source {
+            PinSource::Step(_) => format!(
+                "Vcb{index} cbn{index} 0 {:.17e}\nRcb{index} cbn{index} {node} {:.17e}\n",
+                0.0, OFF_RESISTANCE_OHM
+            ),
+            PinSource::Ramp(_) => {
+                let mut deck = String::new();
+                for (control, value) in CONTROLS.iter().zip([0.0, OFF_RESISTANCE_OHM.recip(), 0.0])
+                {
+                    deck.push_str(&format!(
+                        "Vcb{index}{control} cbn{index}{control} 0 \
+                         PWL(0 {value:.17e} 1 {value:.17e})\n"
+                    ));
+                }
+                deck.push_str(&format!(
+                    "Bcb{index} {node} 0 \
+                     I=v(cbn{index}g)*(v({node})-v(cbn{index}s))-v(cbn{index}j)\n"
+                ));
+                deck
+            }
+        };
+        if self.c_load != 0.0 {
+            deck.push_str(&format!("Ccb{index} {node} 0 {:.17e}\n", self.c_load));
+        }
+        deck
+    }
+
+    /// The end of the last ramp applied, zero for none.
+    fn ramp_end_fs(&self) -> u64 {
+        match self.source {
+            PinSource::Ramp(Some(ramp)) => ramp.end_fs,
+            _ => 0,
+        }
     }
 }
 
@@ -986,7 +1145,15 @@ impl NgspiceEngine {
             .enumerate()
             .map(|(index, signal)| {
                 let count = &mut drivers_per_node[signal.node];
-                let pin = Pin::new(index, *count);
+                let profile = manifest
+                    .bindings
+                    .iter()
+                    .filter(|binding| claims(binding, &signal.port, signal.bit))
+                    .find_map(|binding| match manifest.profiles.get(&binding.profile) {
+                        Some(Profile::L2e(profile)) => Some(profile),
+                        _ => None,
+                    });
+                let pin = Pin::new(index, *count, profile);
                 *count += 1;
                 pin
             })
@@ -1443,30 +1610,30 @@ impl NgspiceEngine {
         Ok(changed)
     }
 
-    /// The commands of `alters`: one `alter` per source, and per series
-    /// resistor where the driver has one.
+    /// The element an alter changes.
+    fn element(&self, alter: &Alter) -> String {
+        match &self.drive {
+            Coupling::Code(drive) => drive.source.clone(),
+            Coupling::Bits(drive) => drive.pins[alter.driver].element(&alter.setting),
+        }
+    }
+
+    /// The commands of `alters`: one `alter` per value.
     fn alter(&self, alters: &[Alter]) -> String {
         let mut batch = String::new();
-        for &Alter {
-            driver,
-            voltage,
-            resistance,
-        } in alters
-        {
-            match &self.drive {
-                Coupling::Code(drive) => {
-                    batch.push_str(&format!("alter {} dc={voltage:.17e}\n", drive.source));
+        for alter in alters {
+            let name = self.element(alter);
+            match alter.setting.parameter() {
+                (parameter @ "pwl", points) => {
+                    batch.push_str(&format!("alter @{name}[{parameter}] = ["));
+                    for point in points {
+                        batch.push_str(&format!(" {point:.17e}"));
+                    }
+                    batch.push_str(" ]\n");
                 }
-                Coupling::Bits(drive) => {
-                    batch.push_str(&format!(
-                        "alter {} dc={voltage:.17e}\n",
-                        drive.pins[driver].source
-                    ));
-                    if let Some(resistance) = resistance {
-                        batch.push_str(&format!(
-                            "alter {} resistance={resistance:.17e}\n",
-                            drive.pins[driver].resistor
-                        ));
+                (parameter, values) => {
+                    for value in values {
+                        batch.push_str(&format!("alter {name} {parameter}={value:.17e}\n"));
                     }
                 }
             }
@@ -1474,83 +1641,44 @@ impl NgspiceEngine {
         batch
     }
 
-    /// Read every changed source back, and every changed resistance, so
-    /// that a change the child did not take never enters the history.
+    /// Read every changed value back, so that a change the child did not
+    /// take never enters the history.
     fn verify_drive(&mut self, alters: &[Alter], since: u64) -> Result<(), Error> {
         if alters.is_empty() {
             return Ok(());
         }
         // The child spells a device in lower case in its `@` answers, and
         // finds no other spelling, so each is asked for that way.
-        let spelling: Vec<(String, String, Option<String>)> = alters
+        let spelling: Vec<(String, String, &str)> = alters
             .iter()
-            .map(|alter| match &self.drive {
-                Coupling::Code(drive) => (
-                    drive.source.clone(),
-                    drive.source.to_ascii_lowercase(),
-                    None,
-                ),
-                Coupling::Bits(drive) => {
-                    let pin = &drive.pins[alter.driver];
-                    (
-                        pin.source.clone(),
-                        pin.source.to_ascii_lowercase(),
-                        Some(pin.resistor.to_ascii_lowercase()),
-                    )
-                }
+            .map(|alter| {
+                let name = self.element(alter);
+                let (parameter, _) = alter.setting.parameter();
+                let lower = name.to_ascii_lowercase();
+                (name, lower, parameter)
             })
             .collect();
-        let mut batch = String::new();
-        for (_, source, resistor) in &spelling {
-            batch.push_str(&format!("print @{source}[dc]\n"));
-            if let Some(resistor) = resistor {
-                batch.push_str(&format!("print @{resistor}[resistance]\n"));
-            }
-        }
+        let batch: String = spelling
+            .iter()
+            .map(|(_, name, parameter)| format!("print @{name}[{parameter}]\n"))
+            .collect();
         let lines = self.exchange(&batch)?;
-        let read = |name: &str, parameter: &str| -> Option<f64> {
-            let prefix = format!("@{name}[{parameter}] = ");
-            lines
-                .iter()
-                .filter_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix(&prefix)
-                        .map(str::to_owned)
-                })
-                .find_map(|value| value.trim().parse::<f64>().ok())
-        };
-        let taken = |read: Option<f64>, asked: f64| {
-            read.is_some_and(|read| (read - asked).abs() <= 1.0e-12 * asked.abs())
-        };
-        for (
-            Alter {
-                voltage,
-                resistance,
-                ..
-            },
-            (name, source, resistor),
-        ) in alters.iter().zip(&spelling)
-        {
-            let source_taken = taken(read(source, "dc"), *voltage);
-            let resistance_taken = match (resistor, resistance) {
-                (Some(resistor), Some(resistance)) => {
-                    taken(read(resistor, "resistance"), *resistance)
-                }
-                (None, None) => true,
-                _ => unreachable!("a pin's alter names its resistance, a code's does not"),
-            };
-            if source_taken && resistance_taken {
+        for (alter, (name, lower, parameter)) in alters.iter().zip(&spelling) {
+            let (_, asked) = alter.setting.parameter();
+            let read = read_back(&lines, lower, parameter);
+            let taken = read.len() == asked.len()
+                && read
+                    .iter()
+                    .zip(asked)
+                    .all(|(read, asked)| (read - asked).abs() <= 1.0e-12 * asked.abs());
+            if taken {
                 continue;
             }
-            let stderr = self.output_naming(since, source);
+            let stderr = self.output_naming(since, lower);
             let said = lines[lines.len().saturating_sub(DIAGNOSIS_LINES)..].join("\n");
             return Err(Error::DriveRejected {
                 source: name.clone(),
-                context: format!(
-                    "asked for {voltage} V{}\n{said}\n{stderr}",
-                    resistance
-                        .map_or_else(String::new, |resistance| format!(" and {resistance} ohm"))
-                ),
+                context: format!("asked for {parameter} = {asked:?}\n{said}\n{stderr}"),
             });
         }
         Ok(())
@@ -1570,7 +1698,7 @@ impl NgspiceEngine {
     /// committed landing, by re-enacting the history from tick zero. The
     /// first batch of tick zero goes in before the `run`, so the operating
     /// point is solved with it; every later change is made where it was, at
-    /// its landing, every driver's voltage and resistance.
+    /// its landing, every value of every driver.
     fn replay(&mut self) -> Result<(), Error> {
         let history = self.history.clone();
         let Some(first) = history.first() else {
@@ -1885,6 +2013,32 @@ impl NgspiceEngine {
     }
 }
 
+/// The numbers of the child's `@name[parameter] = value` answer: one, or a
+/// vector's in parentheses, which it wraps over lines. Empty when there is
+/// no such answer or it does not parse.
+fn read_back(lines: &[String], name: &str, parameter: &str) -> Vec<f64> {
+    let prefix = format!("@{name}[{parameter}] = ");
+    let mut lines = lines.iter().map(|line| line.to_ascii_lowercase());
+    let Some(mut text) = lines.find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+    else {
+        return Vec::new();
+    };
+    if text.trim_start().starts_with('(') {
+        while !text.contains(')') {
+            let Some(line) = lines.next() else {
+                return Vec::new();
+            };
+            text.push(' ');
+            text.push_str(&line);
+        }
+    }
+    text.split(|c: char| c.is_whitespace() || "(),".contains(c))
+        .filter(|field| !field.is_empty())
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .unwrap_or_default()
+}
+
 /// Write each batch to the child's standard input on a thread of its own.
 /// The thread ends, closing the pipe, when a write fails or the engine is
 /// dropped; a write blocked on a full pipe ends with the child.
@@ -1980,18 +2134,11 @@ fn check_options(options: &Options) -> Result<(), Error> {
 }
 
 /// What the binding asks for that the manifest path does not implement, by
-/// the setting's name as the manifest spells it: a driver's ramp or load
-/// capacitance, a receiver's supply-relative threshold or reference
+/// the setting's name as the manifest spells it: a receiver's supply-relative threshold or reference
 /// node, or a `bidir` binding, whose pin is a driver and a receiver both.
 fn unsupported(binding: &Binding, profile: &Profile) -> Option<&'static str> {
     match profile {
-        Profile::L2e(profile) => [
-            (profile.t_rise_fs > 0, "a rise ramp (`t_rise`)"),
-            (profile.t_fall_fs > 0, "a fall ramp (`t_fall`)"),
-            (profile.c_load != 0.0, "a load capacitance (`c_load`)"),
-        ]
-        .into_iter()
-        .find_map(|(asked, setting)| asked.then_some(setting)),
+        Profile::L2e(_) => None,
         Profile::E2l(profile) => unsupported_receiver(profile)
             .or((!binding.reference_nodes.is_empty()).then_some("a reference node")),
         Profile::Bidir(_) => Some("a `bidir` binding"),
@@ -2049,14 +2196,18 @@ fn claims(binding: &Binding, port: &str, bit: Option<u32>) -> bool {
 /// Validate the same cards that will be sent to the child. ngspice folds
 /// case and expands continuations and subcircuits before solving the deck.
 fn manifest_deck(netlist: &str, pins: &[Pin], nodes: &[impl AsRef<str>]) -> Result<String, Error> {
+    let reserved_nodes: Vec<String> = pins.iter().flat_map(Pin::internal_nodes).collect();
+    let reserved_elements: Vec<String> = pins.iter().flat_map(Pin::elements).collect();
     let node_name = |token: &str| {
-        pins.iter()
-            .map(|pin| pin.node.as_str())
+        reserved_nodes
+            .iter()
+            .map(String::as_str)
             .find(|name| name.eq_ignore_ascii_case(token))
     };
     let element_name = |token: &str| {
-        pins.iter()
-            .flat_map(|pin| [pin.source.as_str(), pin.resistor.as_str()])
+        reserved_elements
+            .iter()
+            .map(String::as_str)
             .find(|name| name.eq_ignore_ascii_case(token))
     };
     for node in nodes {
@@ -2445,7 +2596,8 @@ impl NgspiceEngine {
         if until_fs > MAX_TICK_FS {
             return Err(Error::TimingPrecision { at_fs: until_fs });
         }
-        // A receiver's timer ends the interval, however late the horizon.
+        // A receiver's timer or a ramp's end ends the interval, however late
+        // the horizon.
         let until_fs = self
             .next_wakeup_fs()
             .map_or(until_fs, |wakeup_fs| until_fs.min(wakeup_fs));
@@ -2496,8 +2648,7 @@ impl Coupling {
                 drive.stamped = Some(volts);
                 vec![Alter {
                     driver: 0,
-                    voltage: volts,
-                    resistance: None,
+                    setting: Setting::Voltage(volts),
                 }]
             }),
             Self::Bits(drive) => {
@@ -2506,7 +2657,7 @@ impl Coupling {
                     .boundary
                     .initialize_outputs(outputs)
                     .map_err(BitsDrive::refused)?;
-                Ok(drive.changes(&stamps, true))
+                drive.changes(&stamps, 0, true)
             }
         }
     }
@@ -2523,8 +2674,7 @@ impl Coupling {
                 drive.stamped = Some(volts);
                 Ok(vec![Alter {
                     driver: 0,
-                    voltage: volts,
-                    resistance: None,
+                    setting: Setting::Voltage(volts),
                 }])
             }
             Self::Bits(drive) => {
@@ -2533,12 +2683,10 @@ impl Coupling {
                     .boundary
                     .apply_outputs(at_fs, outputs)
                     .map_err(BitsDrive::refused)?;
-                if driven.breakpoints.iter().any(|&tick_fs| tick_fs > at_fs) {
-                    return Err(Error::Protocol {
-                        message: "a driver asked for a time point beyond its tick".to_owned(),
-                    });
-                }
-                Ok(drive.changes(&driven.stamps, false))
+                // The requested breakpoints are not used: ramp ends are
+                // taken from the drivers, so an interrupted ramp's is
+                // dropped.
+                drive.changes(&driven.stamps, at_fs, false)
             }
         }
     }
@@ -2627,29 +2775,71 @@ impl BitsDrive {
             .map_or(Ok(()), Err)
     }
 
-    /// The changes the stamps ask for, next to the ones applied: every
-    /// driver at `all`, as at tick zero, and otherwise those whose voltage
-    /// or resistance moves.
-    fn changes(&mut self, stamps: &Stamps, all: bool) -> Vec<Alter> {
+    /// The changes the drivers ask for at `at_fs`, whose stamps there are
+    /// `stamps`, next to the ones applied: every driver at `all`, as at tick
+    /// zero, and otherwise a driver without ramps whose voltage or
+    /// resistance moves and a driver with ramps whose target or ramp end
+    /// does. A ramp that has just started still has its starting stamp, so
+    /// the stamp alone would not show it.
+    fn changes(&mut self, stamps: &Stamps, at_fs: u64, all: bool) -> Result<Vec<Alter>, Error> {
         let mut alters = Vec::new();
         let outputs = self.boundary.outputs();
-        for (index, (signal, pin)) in outputs.iter().zip(&mut self.pins).enumerate() {
+        for (driver, (signal, pin)) in outputs.iter().zip(&mut self.pins).enumerate() {
             let stamp = stamps
                 .on(signal.node)
                 .get(pin.stamp_index)
                 .expect("the boundary gives every driver its stamp");
-            let applied = (stamp.voltage, stamp.conductance.recip());
-            if !all && pin.stamped == Some(applied) {
-                continue;
+            let mut alter = |setting| alters.push(Alter { driver, setting });
+            match &mut pin.source {
+                PinSource::Step(applied) => {
+                    let new = (stamp.voltage, stamp.conductance.recip());
+                    if all || *applied != Some(new) {
+                        *applied = Some(new);
+                        alter(Setting::Voltage(new.0));
+                        alter(Setting::Resistance(new.1));
+                    }
+                }
+                PinSource::Ramp(applied) => {
+                    let (target, end_fs) = self.boundary.ramp(driver).map_err(Self::refused)?;
+                    let same =
+                        applied.is_some_and(|ramp| ramp.target == target && ramp.end_fs == end_fs);
+                    if same && !all {
+                        continue;
+                    }
+                    let ramping = !all && end_fs > at_fs;
+                    // The stamp at the start: a step is at its target.
+                    let from = if ramping { *stamp } else { target };
+                    // `s` carries on from where it stands.
+                    let s = match *applied {
+                        Some(ramp) if !all => ramp.s_at(at_fs),
+                        _ => target.voltage,
+                    };
+                    let offset = from.voltage - s;
+                    let s_end = if ramping { target.voltage - offset } else { s };
+                    *applied = Some(Ramp {
+                        target,
+                        start_fs: at_fs,
+                        end_fs,
+                        s: (s, s_end),
+                    });
+                    let (start_s, end_s) = match ramping {
+                        true => (seconds(at_fs), seconds(end_fs)),
+                        false => (0.0, 1.0),
+                    };
+                    for (control, (first, last)) in [
+                        (s, s_end),
+                        (from.conductance, target.conductance),
+                        (from.conductance * offset, target.conductance * offset),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        alter(Setting::Control(control, [start_s, first, end_s, last]));
+                    }
+                }
             }
-            pin.stamped = Some(applied);
-            alters.push(Alter {
-                driver: index,
-                voltage: applied.0,
-                resistance: Some(applied.1),
-            });
         }
-        alters
+        Ok(alters)
     }
 }
 
@@ -2684,8 +2874,14 @@ impl AnalogEngine for NgspiceEngine {
         match &self.drive {
             Coupling::Code(_) => None,
             // Only receivers with timers are ever sampled past tick zero,
-            // and no other arms one.
-            Coupling::Bits(drive) => drive.boundary.next_wakeup_fs(),
+            // and no other arms one. A ramp ahead ends on a time point too.
+            Coupling::Bits(drive) => drive
+                .pins
+                .iter()
+                .map(Pin::ramp_end_fs)
+                .filter(|&end_fs| end_fs > self.now_fs)
+                .chain(drive.boundary.next_wakeup_fs())
+                .min(),
         }
     }
 

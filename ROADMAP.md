@@ -116,11 +116,13 @@ The README plan has five items. Against them:
   (`NgspiceEngine::from_manifest`): every `l2e` bit of a
   [`Boundary`](cosim-bridge/src/boundary.rs) drives its node as a Thevenin
   source of its own, whose voltage and resistance follow the driver's stamp
-  for `0`, `1`, `x` and `z`, and every `e2l` bit is a comparator with its
+  for `0`, `1`, `x` and `z`; a driver with `t_rise` or `t_fall` is a
+  behavioural source that follows the connect module's ramps, with a time
+  point on every ramp end, and `c_load` is a generated capacitor (#118).
+  Every `e2l` bit is a comparator with its
   profile's fixed thresholds, reading low at equality where they are one.
   What the child cannot take is refused before it starts, naming the
-  binding: ramps, load capacitance, reference nodes, supply-relative
-  thresholds and `bidir`. Receiver timers (`t_glitch`, `t_x_grace`,
+  binding: reference nodes, supply-relative thresholds and `bidir`. Receiver timers (`t_glitch`, `t_x_grace`,
   `delay`) run through the boundary's receivers, with their deadlines given
   to the coordinator as wakeups (#115). The adapter takes a
   self-contained deck when it generates drivers and reserves their
@@ -130,7 +132,8 @@ The README plan has five items. Against them:
   crossing-triggered replay after both changed, a node released through its
   finite off resistance, the three X policies, the reserved identifiers,
   the unsupported settings and the low-at-equality rule, each against its
-  closed form.
+  closed form, and `cosim-bridge/tests/ngspice_ramps.rs` checks the ramps
+  and load capacitance.
   Since #108, the two external engines run together under the
   coordinator ([`cosim-bridge/tests/both_engines.rs`](cosim-bridge/tests/both_engines.rs),
   required in CI like the adapters' own files): a SAR converter's loop

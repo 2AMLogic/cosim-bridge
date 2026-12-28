@@ -149,13 +149,14 @@ numerical matter bounded by the step settings.
   probe. A comparator on a node the drive steps directly, through no
   capacitance, is seen at the first point after the step and dated up to
   one step late. A pulse shorter than a step can be missed altogether.
-- **The drive is an ideal step.** The source changes at the committed tick,
-  after the point read there. A finite rise belongs in the netlist.
+- **A source change is a step.** The source changes at the committed tick,
+  after the point read there. On the `Drive` path a finite rise belongs in
+  the netlist; the manifest path generates its drivers' ramps (below).
 - **Operating point, not `uic`.** The engine writes the analysis line, with
   no `uic`, so the circuit starts from the operating point the stamps of
   tick zero give, the order section 4.5 of the co-simulation contract
   fixes. A netlist prescribes its initial energy with `.ic`.
-- **A driver ramp belongs in the netlist.** The section 4.9 relaxation
+- **On the `Drive` path a driver ramp belongs in the netlist.** The section 4.9 relaxation
   oscillator of
   [`relaxation_oscillator.rs`](../../cosim-bridge/tests/relaxation_oscillator.rs)
   has a driver that ramps over 1 ns. Live, the netlist follows the engine's
@@ -225,16 +226,39 @@ keeps the voltage it had; an `x` under the fault policy is a typed fault
 naming the binding, at the initialisation and at a later update, and
 nothing else in the vector is applied.
 
+A nonzero `c_load` (#118) is a generated capacitor `Ccb<i>` from the bound
+node to ground; zero adds none. A driver with `t_rise` or `t_fall` (#118)
+is not the source and resistor above but one behavioural current source
+`Bcb<i>`, `g (v(node) - s) - j`, over three piecewise linear sources
+`Vcb<i>s`, `Vcb<i>g` and `Vcb<i>j` that each update `alter`s at the paused
+tick (`alter @Vcb0g[pwl] = [ t0 g0 t1 g1 ]`), so that the source voltage and
+the conductance are linear over the ramp as the connect module has them.
+Each ramp's end is a wakeup of the engine, so the child is stopped there;
+an end within `min_interval_fs` of the committed tick is
+`IntervalTooShort`.
+
+Two observations fixed that form. With the ramp written as a function of
+`time` and `alter`ed DC constants, the child's first solve after the
+`alter` was in error: a conductance from 1/3000 S to 1 GOhm over 1 ns into
+1 pF and 2 kOhm was 4.1e-4 V off 250 ps after the change at a 5 ps
+maximum step and 8.1e-5 V at 1 ps, where continuous `PWL` controls gave
+1.4e-6 V and 5.6e-8 V. A step of the conductance together with the source
+voltage showed the same (7.8e-4 V at 5 ps), so `s` is never stepped and `j`
+carries the offset a voltage step leaves. A source `alter`ed at tick zero,
+before the child's first step, was also seen to charge a capacitor at once;
+the coordinator makes no such change, and a direct caller of
+`try_apply_outputs` at tick zero can.
+
 What the path does not implement is refused before the child starts with
-`UnsupportedBinding`, naming the binding, its port and the setting:
-`c_load` other than zero (the capacitance belongs in the netlist), a ramp
-(`t_rise` or `t_fall` other than zero), a reference node, a
-supply-relative threshold (the rails would have to be proven fixed in the
-netlist), `t_glitch`, `t_x_grace` or `delay`, and a `bidir` binding, whose
-pin is a driver and a receiver both. The generated identifiers are
+`UnsupportedBinding`, naming the binding, its port and the setting: a
+reference node, a supply-relative threshold (the rails would have to be
+proven fixed in the netlist) and a `bidir` binding, whose pin is a driver
+and a receiver both. The generated identifiers are
 reserved. A case-insensitive clash with a top-level element named
 `Vcb<i>` or `Rcb<i>`, or a top-level node named `cbn<i>`, returns
-`ReservedIdentifier`. Identifiers in other namespaces, subcircuit-local
+`ReservedIdentifier`, as does one with the names a ramped driver (`Bcb<i>`,
+`Vcb<i>s`, `Vcb<i>g`, `Vcb<i>j` and their nodes) or a load capacitance
+(`Ccb<i>`) generates in their place. Identifiers in other namespaces, subcircuit-local
 names and comments can use those spellings. When the adapter generates
 drivers, it takes a self-contained deck and refuses external `.include`
 and `.lib` directives with `UnsupportedDeckLine`. The node list given to
@@ -256,4 +280,5 @@ a convergence failure carries the child's `Timestep too small`, an unknown
 watched or compared node carries the child's message about it, a killed
 child is reported with its exit status and no diagnostic, and the child is
 reaped after each. Since #109 the same file checks the manifest path
-against the closed forms, as the table above records.
+against the closed forms, as the table above records; the ramps and load
+capacitance of #118 are checked in `cosim-bridge/tests/ngspice_ramps.rs`.

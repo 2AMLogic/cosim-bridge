@@ -3,9 +3,12 @@
 //!
 //! # The circuits
 //!
-//! The three switched-RC fixtures of `common/mod.rs`, the relaxation
-//! oscillator of `relaxation_oscillator.rs` and a transistor-level CMOS
-//! inverter, each as a netlist the child solves live. The switched-RC
+//! The three switched-RC fixtures of `common/mod.rs` (PWM filter,
+//! relaxation feedback and SAR converter) and a transistor-level CMOS
+//! inverter, each as a netlist the child solves live. The section 4.9
+//! relaxation oscillator of `relaxation_oscillator.rs` is not run live: its
+//! driver ramps over 1 ns, and this adapter's drive is an ideal step. The
+//! switched-RC
 //! decks are a resistance of 1 kOhm into the fixture's capacitance, its
 //! initial capacitor voltage prescribed by `.ic` and solved as the
 //! operating point the engine's initialisation orders; the drive is an
@@ -25,7 +28,7 @@
 //! and the initial level. The child's solution is the trapezoidal rule at
 //! a step no larger than [`MAX_STEP_FS`], so at a point `T` into a run of
 //! swing `|Vs - v|` it is off by at most `|Vs - v| (T / tau) (tmax /
-//! tau)^2 / 12` (`ngspice.rs`): 1.3e-7 V for the relaxation oscillator over
+//! tau)^2 / 12` (`ngspice.rs`): 1.3e-7 V for the relaxation fixture over
 //! its 45 ns and 6.7e-6 V for the SAR converter over its 160 ns, at a time
 //! constant of 14.4 ns. The voltage tolerance is [`VOLTAGE_TOLERANCE_V`],
 //! 1e-5 V, above the larger bound.
@@ -390,6 +393,43 @@ fn pipe_mode_landings_against_the_closed_form() {
         );
         engine.shutdown(Duration::from_secs(5)).unwrap();
     }
+}
+
+/// Two stamps at tick zero, then a crossing the proposal passes: the replay
+/// re-enacts both, so the landing has the second stamp's solution and not
+/// that of the source the child's run started from.
+#[test]
+fn a_replay_re_enacts_every_stamp_of_tick_zero() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let mut engine = NgspiceEngine::spawn(
+        "ngspice",
+        &deck(0.0, 1.0e-12),
+        drive(0.5),
+        vec![comparator("nc", 0.0, 0.5)],
+        &["nc".to_owned()],
+        options(5_000_000),
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    engine.try_initialize(&[Logic::Zero]).unwrap();
+    engine.try_apply_outputs(0, &[Logic::One]).unwrap();
+    let step = engine.try_advance(0, 3_000_000).unwrap();
+    assert_eq!(step.crossings.len(), 1);
+    assert_eq!(engine.statistics().replays, 1);
+    assert_eq!(engine.statistics().replay_mismatches, 0);
+    let crossing_fs = tau_ln_ratio(0.5);
+    assert!(
+        (step.reached_fs as f64 - crossing_fs).abs() <= TIME_TOLERANCE_FS,
+        "landed at {} fs, the closed form crosses at {crossing_fs:.3} fs",
+        step.reached_fs
+    );
+    let landed = last_sample(&mut engine);
+    assert!(
+        (landed.volts[0] - 0.5).abs() <= VOLTAGE_TOLERANCE_V,
+        "{landed:?}"
+    );
+    engine.shutdown(Duration::from_secs(5)).unwrap();
 }
 
 /// Two comparators on one node that round to the same landing: both are

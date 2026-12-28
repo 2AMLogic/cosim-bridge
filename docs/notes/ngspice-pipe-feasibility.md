@@ -155,6 +155,19 @@ numerical matter bounded by the step settings.
   no `uic`, so the circuit starts from the operating point the stamps of
   tick zero give, the order section 4.5 of the co-simulation contract
   fixes. A netlist prescribes its initial energy with `.ic`.
+- **The section 4.9 relaxation oscillator is not run live.** The deck of
+  [`relaxation_oscillator.rs`](../../cosim-bridge/tests/relaxation_oscillator.rs)
+  has a driver that ramps over 1 ns, which an ideal-step drive cannot
+  express, and its closed-form period includes that ramp. Shaping the ramp
+  inside the netlist from the engine's step was not tried. That deck is
+  still compared with its closed form by `ngspice` running it alone, with
+  its own bridge elements. The relaxation feedback that does run live is
+  the switched-RC fixture of `common/mod.rs`.
+- **Comparator chatter.** A comparator with no hysteresis (`low == high`)
+  can re-arm on the threshold it has just landed on. A stop that then fires
+  at the start point ends the run with `AnalogStoppedOutside`.
+- **A replay mismatch is counted, not fatal.** The engine goes on from the
+  replayed state; `Statistics::replay_mismatches` is for the caller to check.
 - **Cost of a crossing.** Each crossing the proposal passes costs a replay
   of the whole committed history, so a run with many crossings costs
   quadratically in its length. The live tests take under a second each on

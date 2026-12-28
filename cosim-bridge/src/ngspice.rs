@@ -36,8 +36,9 @@
 //! 2. **The landing.** When a comparator reached its threshold at a point
 //!    later than the tick its crossing rounds up to, the engine replays the
 //!    run to `from_fs`: the child's plots and stops are cleared, every
-//!    source is set back to its stamp of tick zero, and the committed
-//!    landings are re-enacted, each pause at its own tick, so the child
+//!    source is set back to its first stamp of tick zero, and the committed
+//!    landings are re-enacted, each pause at its own tick with every source
+//!    change made there, tick zero's included, so the child
 //!    returns to the solution it had at `from_fs`. Then `stop when time =
 //!    <tick>` and `resume` put the solution exactly at the crossing tick,
 //!    where the feedback is applied before the next advance.
@@ -78,7 +79,13 @@
 //! - One child serves one engine. A run is deterministic because the
 //!   command sequence is; [`Statistics::replay_mismatches`] counts the
 //!   replays that did not reproduce the committed values, and is zero on
-//!   the pinned release.
+//!   the pinned release. It is a counter, not a guard: on a mismatch the
+//!   engine goes on from the replayed state and returns no error, so a
+//!   caller that needs the guarantee checks the count.
+//! - A comparator with `low == high` can re-arm on the threshold it has just
+//!   landed on, where the solution is within the solver's error of it. A
+//!   stop that then fires at the start point advances nothing, and the
+//!   coordinator ends the run with `AnalogStoppedOutside`.
 
 use crate::connect::Logic;
 use crate::scheduler::{commit_tick, AnalogEngine, AnalogResult, AnalogStep, Crossing};
@@ -146,7 +153,8 @@ pub struct Comparator {
     /// Falling threshold in volts.
     pub low: f64,
     /// Rising threshold in volts, at or above `low`: equal to it for a
-    /// comparator without hysteresis.
+    /// comparator without hysteresis, which may stop a run by chattering on
+    /// its threshold (module docs, limits).
     pub high: f64,
 }
 
@@ -788,6 +796,19 @@ impl NgspiceEngine {
         format!("alter {} dc={volts:.17e}\n", self.drive.source)
     }
 
+    /// Make the source changes of a replayed landing.
+    fn re_alter(&mut self, alters: &[f64]) -> Result<(), Error> {
+        if alters.is_empty() {
+            return Ok(());
+        }
+        let batch = alters
+            .iter()
+            .map(|&volts| self.alter(volts))
+            .collect::<String>();
+        self.exchange(&batch)?;
+        Ok(())
+    }
+
     /// The voltage the drive takes for `outputs`: `volts_per_count` times
     /// the code they spell, most significant bit first, or
     /// `unknown_voltage` while any of them is `x` or `z`.
@@ -806,32 +827,32 @@ impl NgspiceEngine {
     }
 
     /// Bring the child back to the solution it had at `now_fs`, the last
-    /// committed landing, by re-enacting the history from tick zero.
+    /// committed landing, by re-enacting the history from tick zero. The
+    /// first stamp of tick zero goes in before the `run`, so the operating
+    /// point is solved with it; every later one is made where it was, at
+    /// its landing.
     fn replay(&mut self) -> Result<(), Error> {
-        let Some(first) = self.history.first().cloned() else {
+        let history = self.history.clone();
+        let Some((&initial, later)) = history.first().and_then(|first| first.alters.split_first())
+        else {
             return Err(Error::Protocol {
                 message: "a replay before the initial state".to_owned(),
             });
         };
         self.statistics.replays += 1;
-        let mut batch = String::from("destroy all\ndelete all\nstop after 1\nrun\n");
-        batch.insert_str(0, &self.alter(first.alters[0]));
+        let batch = format!(
+            "{}destroy all\ndelete all\nstop after 1\nrun\n",
+            self.alter(initial)
+        );
         self.exchange(&batch)?;
-        for index in 1..self.history.len() {
-            let landing = self.history[index].clone();
+        self.re_alter(later)?;
+        for landing in &history[1..] {
             let resume = format!(
                 "delete all\nstop when time = {}f\nresume\n",
                 landing.tick_fs
             );
             self.exchange(&resume)?;
-            let alters = landing
-                .alters
-                .iter()
-                .map(|&volts| self.alter(volts))
-                .collect::<String>();
-            if !alters.is_empty() {
-                self.exchange(&alters)?;
-            }
+            self.re_alter(&landing.alters)?;
         }
         let point = self.read_point(PointIndex::Last)?;
         match point {

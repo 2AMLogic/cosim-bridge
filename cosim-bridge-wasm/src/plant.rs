@@ -440,19 +440,18 @@ impl PlantAnalog {
     /// `node_idx` at `at_fs` (`at_fs >= self.time_fs`).
     fn node_thevenin_at(&self, node_idx: usize, at_fs: u64) -> (f64, f64, f64, f64, f64) {
         let node = &self.nodes[node_idx];
-        let mut g_total = 0.0_f64;
-        let mut i_total = 0.0_f64;
         let mut g_cm = 0.0_f64;
         let mut i_cm = 0.0_f64;
         let mut c_total = node.c_ext_f;
 
         self.stamps_on(node_idx, at_fs, |st| {
-            g_total += st.conductance;
-            i_total += st.conductance * st.voltage;
             g_cm += st.conductance;
             i_cm += st.conductance * st.voltage;
             c_total += st.c_load;
         });
+
+        let mut g_total = g_cm;
+        let mut i_total = i_cm;
 
         if let Some(r_pull) = node.r_pull_ohm {
             let g_pull = r_pull.recip();

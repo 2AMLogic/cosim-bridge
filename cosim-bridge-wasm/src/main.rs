@@ -578,6 +578,31 @@ analog_node = "vctrl_cal"
 supply_domain = "io"
 "#;
 
+    const PRESET_E2L_ONLY_TOML: &str = r#"
+timescale = "1ps"
+stop_time = 6000
+
+[[supply_domains]]
+name = "io"
+nominal_voltage = 3.3
+vdd_net = "VDDIO"
+vss_net = "VSSIO"
+
+[profiles.e2l_only_rx]
+kind = "e2l"
+v_il = { supply_relative = 0.30 }
+v_ih = { supply_relative = 0.70 }
+t_glitch = 25
+t_x_grace = 400
+
+[[bindings]]
+digital_port = "dut.u_rx.sense"
+direction = "e2l"
+profile = "e2l_only_rx"
+analog_node = "undriven_net"
+supply_domain = "io"
+"#;
+
     fn req(scenario: &str, toml: &str, speculative: bool) -> SimRequest {
         SimRequest {
             manifest_format: "toml".to_owned(),
@@ -760,6 +785,39 @@ supply_domain = "io"
         assert!(clean.diagnostics.is_empty());
         let sim = ok_resp.simulation.unwrap();
         assert_eq!(sim.analog_nodes.len(), 3);
+    }
+
+    #[test]
+    fn a_driverless_node_reports_its_sweep_as_driver_current() {
+        let spec = run_request(&req("custom", PRESET_E2L_ONLY_TOML, true)).unwrap();
+        let cons = run_request(&req("custom", PRESET_E2L_ONLY_TOML, false)).unwrap();
+        assert_eq!(spec.status, "ok");
+        let s_sim = spec.simulation.unwrap();
+        let c_sim = cons.simulation.unwrap();
+        assert_eq!(s_sim.artifacts.vcd, c_sim.artifacts.vcd);
+        assert_eq!(s_sim.artifacts.raw_ascii, c_sim.artifacts.raw_ascii);
+
+        assert_eq!(s_sim.analog_nodes.len(), 1);
+        let node = &s_sim.analog_nodes[0];
+        assert_eq!(node.name, "undriven_net");
+        assert!(node.r_pull_ohm.is_none());
+        assert_eq!(node.v_node.len(), node.v_drv.len());
+        assert_eq!(node.i_drv_ma.len(), node.v_drv.len());
+
+        let v_drv_min = node.v_drv.iter().copied().fold(f64::MAX, f64::min);
+        let v_drv_max = node.v_drv.iter().copied().fold(0.0_f64, f64::max);
+        assert!(v_drv_min < 0.05 * node.v_dd, "v_drv_min={v_drv_min}");
+        assert!(v_drv_max > 0.95 * node.v_dd, "v_drv_max={v_drv_max}");
+
+        let g_syn = 1.0 / 200.0;
+        for ((i_ma, v_drv), v_pin) in node.i_drv_ma.iter().zip(&node.v_drv).zip(&node.v_node) {
+            let expected_ma = g_syn * (v_drv - v_pin) * 1.0e3;
+            assert!(
+                (i_ma - expected_ma).abs() < 1.0e-9,
+                "i_drv_ma={i_ma} expected={expected_ma}"
+            );
+        }
+        assert!(node.i_drv_ma.iter().any(|i| i.abs() > 1.0e-3));
     }
 
     #[test]

@@ -42,6 +42,23 @@
 //! lies at the tick the engine stopped at, and the feedback is applied
 //! there, as the coordinator's own checks enforce.
 //!
+//! # The manifest path
+//!
+//! [`NgspiceEngine::from_manifest`] binds the child to a
+//! [`Boundary`](cosim_bridge::boundary::Boundary) instead: every `l2e` bit
+//! is a Thevenin source of its own and every `e2l` bit a receiver with its
+//! profile's thresholds. Two switched RC nodes with different time
+//! constants run through the coordinator from a manifest with a descending
+//! and an ascending bit slice; two drivers of unequal resistance on one
+//! node, a manifest built by hand, are followed through `0`, `1`, `z` and
+//! `x` with a crossing-triggered replay after both have changed; a node
+//! released through its finite off resistance discharges with the closed
+//! form's time constant. The voltages are held to [`VOLTAGE_TOLERANCE_V`]
+//! and the crossing ticks to [`TIME_TOLERANCE_FS`] as above, each replay
+//! must reproduce the committed sample bit for bit, and the three X
+//! policies, the reserved identifiers, the unsupported settings and the
+//! low-at-equality rule of a comparator are each checked.
+//!
 //! # Without the child
 //!
 //! An ordinary run without `ngspice` on the path skips. With
@@ -56,7 +73,14 @@ mod oracle;
 mod common;
 
 use common::{Fixture, Run};
+use cosim_bridge::boundary::{Boundary, Port, PortDirection};
+use cosim_bridge::connect::e2l::Threshold;
+use cosim_bridge::connect::l2e::XPolicy;
 use cosim_bridge::connect::Logic;
+use cosim_bridge::manifest::{
+    Binding, Direction, E2lProfile, L2eProfile, Limits, Manifest, Profile, SupplyDomain,
+    DEFAULT_CROSSING_TIME_BOUND_FS,
+};
 use cosim_bridge::ngspice::{Comparator, Drive, Error, NgspiceEngine, Options, Sample, Statistics};
 use cosim_bridge::scheduler::{
     AnalogEngine, Coordinator, DigitalEngine, DigitalStatus, Options as CoordinatorOptions,
@@ -67,6 +91,7 @@ use cosim_bridge::trace::{
 };
 use oracle::{probe, required_ngspice};
 use std::collections::BTreeMap;
+use std::f64::consts::LN_2;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -1405,4 +1430,1594 @@ fn outputs_and_advances_before_initialisation_are_refused() {
     );
     assert_eq!(engine.try_advance(0, 100), Err(Error::Uninitialized));
     engine.try_initialize(&[Logic::Zero]).unwrap();
+}
+
+// The manifest path: the boundary's drivers as Thevenin sources and its
+// receivers as comparators, checked against the closed forms above.
+
+const NS: u64 = 1_000_000;
+
+/// One driver profile of a TOML manifest: both driven resistances `r_out`,
+/// the least `r_off`, no ramp, no load capacitance and `policy` as written.
+fn driver_toml(name: &str, r_out_low: f64, r_out_high: f64, policy: &str) -> String {
+    format!(
+        "[profiles.{name}]\nkind = \"l2e\"\nv_low = 0.0\nv_high = 1.0\nr_out_low = {r_out_low}\n\
+         r_out_high = {r_out_high}\nr_off = 1.0e9\nc_load = 0.0\nt_rise = 0\nt_fall = 0\n\
+         x_policy = \"{policy}\"\n\n"
+    )
+}
+
+/// One receiver profile of a TOML manifest: fixed thresholds and no timer.
+fn receiver_toml(name: &str, v_il: f64, v_ih: f64) -> String {
+    format!("[profiles.{name}]\nkind = \"e2l\"\nv_il = {v_il}\nv_ih = {v_ih}\nt_glitch = 0\n\n")
+}
+
+fn document(profiles: &str, bindings: &str) -> String {
+    format!(
+        "timescale = \"1ns\"\nstop_time = 60\n\n[[supply_domains]]\nname = \"core\"\n\
+         nominal_voltage = 1.0\nvdd_net = \"vdd\"\nvss_net = \"vss\"\n\n{profiles}{bindings}"
+    )
+}
+
+/// A one-bit binding of a TOML manifest.
+fn binding_toml(port: &str, direction: &str, profile: &str, node: &str) -> String {
+    format!(
+        "[[bindings]]\ndigital_port = \"{port}\"\ndirection = \"{direction}\"\n\
+         profile = \"{profile}\"\nanalog_node = \"{node}\"\nsupply_domain = \"core\"\n\n"
+    )
+}
+
+/// The switched RC nodes of the manifest path: a descending output slice
+/// `d[1:0]` on two RC nodes of time constants 1 ns and 2 ns, a comparator
+/// on the first capacitor and a band receiver on the second, bound through
+/// the ascending bits `q[0]` and `q[1]` of one input port.
+const SWITCHED_TOML: &str = r#"
+timescale = "1ns"
+stop_time = 12
+
+[[supply_domains]]
+name = "core"
+nominal_voltage = 1.0
+vdd_net = "vdd"
+vss_net = "vss"
+
+[profiles.push]
+kind = "l2e"
+v_low = 0.0
+v_high = 1.0
+r_out_low = 1000.0
+r_out_high = 1000.0
+r_off = 1.0e9
+c_load = 0.0
+t_rise = 0
+t_fall = 0
+
+[profiles.cmp]
+kind = "e2l"
+v_il = 0.5
+v_ih = 0.5
+t_glitch = 0
+
+[profiles.band]
+kind = "e2l"
+v_il = 0.3
+v_ih = 0.7
+t_glitch = 0
+
+[[bindings]]
+digital_port = "dut.d"
+bits = "1:0"
+direction = "l2e"
+profile = "push"
+analog_nodes = ["na", "nb"]
+supply_domain = "core"
+
+[[bindings]]
+digital_port = "dut.q"
+bits = "0:0"
+direction = "e2l"
+profile = "cmp"
+analog_node = "nc1"
+supply_domain = "core"
+
+[[bindings]]
+digital_port = "dut.q"
+bits = "1:1"
+direction = "e2l"
+profile = "band"
+analog_node = "nc2"
+supply_domain = "core"
+"#;
+
+const SWITCHED_NETLIST: &str = "\
+    Two switched RC nodes driven from the manifest\n\
+    R1 na nc1 1k\n\
+    C1 nc1 0 1p\n\
+    R2 nb nc2 2k\n\
+    C2 nc2 0 1p";
+const SWITCHED_NODES: [&str; 4] = ["na", "nb", "nc1", "nc2"];
+/// The driver's resistance and each capacitor: 1 kOhm and 1 pF, so the
+/// time constants are `(1 kOhm + R) C`, 2 ns and 3 ns.
+const R_OUT: f64 = 1.0e3;
+const C_PF: f64 = 1.0;
+
+/// A digital side whose outputs follow a script: the levels at each tick
+/// of `schedule`, taken when the engine is run to it. Every input batch is
+/// recorded with its tick.
+#[derive(Debug)]
+struct Scripted {
+    schedule: Vec<(u64, Vec<Logic>)>,
+    outputs: Vec<Logic>,
+    inputs: Vec<(u64, Vec<Logic>)>,
+}
+
+impl Scripted {
+    fn new(schedule: Vec<(u64, Vec<Logic>)>) -> Self {
+        let outputs = vec![Logic::Zero; schedule[0].1.len()];
+        Self {
+            schedule,
+            outputs,
+            inputs: Vec::new(),
+        }
+    }
+}
+
+impl DigitalEngine for Scripted {
+    fn next_event_fs(&self) -> Option<u64> {
+        self.schedule.first().map(|&(tick_fs, _)| tick_fs)
+    }
+
+    fn run_until(
+        &mut self,
+        until_fs: u64,
+        mut request_breakpoint: impl FnMut(u64),
+    ) -> DigitalStatus {
+        while self
+            .schedule
+            .first()
+            .is_some_and(|(tick_fs, _)| *tick_fs <= until_fs)
+        {
+            let (tick_fs, levels) = self.schedule.remove(0);
+            self.outputs = levels;
+            request_breakpoint(tick_fs);
+        }
+        DigitalStatus::Running
+    }
+
+    fn drive_inputs(&mut self, at_fs: u64, inputs: &[Logic]) {
+        self.inputs.push((at_fs, inputs.to_vec()));
+    }
+
+    fn outputs(&self) -> Vec<Logic> {
+        self.outputs.clone()
+    }
+}
+
+impl DigitalProbe for Scripted {}
+
+fn accepted(text: &str) -> Manifest {
+    Manifest::from_toml(text, Limits::default()).expect("the manifest should be accepted")
+}
+
+fn port(name: &str, direction: PortDirection, width: u32) -> Port {
+    Port {
+        name: name.to_owned(),
+        direction,
+        width,
+    }
+}
+
+/// `toml` bound to `ports` over `nodes`, and the engine of the manifest
+/// path on `netlist`, given the same node list.
+fn from_manifest(
+    program: &str,
+    netlist: &str,
+    toml: &str,
+    ports: &[Port],
+    nodes: &[&str],
+    options: Options,
+) -> Result<NgspiceEngine, Error> {
+    let manifest = accepted(toml);
+    let boundary = Boundary::bind(&manifest, ports, nodes, Limits::default())
+        .unwrap_or_else(|report| panic!("the manifest should bind: {:?}", report.diagnostics));
+    NgspiceEngine::from_manifest(program, netlist, &manifest, boundary, nodes, options)
+}
+
+/// Advance `engine` from where it stands to `until_fs`, through every
+/// crossing landing on the way, and return the landings' ticks.
+fn advance_through(engine: &mut NgspiceEngine, until_fs: u64) -> Vec<u64> {
+    let mut landings = Vec::new();
+    while engine.now_fs() < until_fs {
+        let step = engine
+            .try_advance(engine.now_fs(), until_fs)
+            .unwrap_or_else(|error| panic!("the advance to {until_fs} fs failed: {error}"));
+        assert!(step.reached_fs <= until_fs, "{step:?}");
+        if step.reached_fs < until_fs {
+            assert!(
+                !step.crossings.is_empty(),
+                "a landing before the horizon reports its crossing: {step:?}"
+            );
+            assert_eq!(
+                engine.statistics().replay_mismatches,
+                0,
+                "a replay did not reproduce the committed sample"
+            );
+            landings.push(step.reached_fs);
+        }
+    }
+    landings
+}
+
+/// The voltage of `node` in the last sample the engine has not reported.
+fn voltage(engine: &mut NgspiceEngine, node: usize) -> f64 {
+    last_sample(engine).volts[node]
+}
+
+#[test]
+fn a_driver_can_follow_a_receiver_in_the_node_list() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let toml = document(
+        &format!(
+            "{}{}",
+            driver_toml("push", 1000.0, 1000.0, "mid_rail"),
+            receiver_toml("cmp", 0.5, 0.5)
+        ),
+        &format!(
+            "{}{}",
+            binding_toml("dut.d", "l2e", "push", "n"),
+            binding_toml("dut.q", "e2l", "cmp", "probe")
+        ),
+    );
+    let ports = [
+        port("dut.d", PortDirection::Output, 1),
+        port("dut.q", PortDirection::Input, 1),
+    ];
+    let mut engine = from_manifest(
+        "ngspice",
+        "Receiver before driver\nVprobe probe 0 0.25\nRload n 0 1k",
+        &toml,
+        &ports,
+        &["probe", "n"],
+        options(2 * NS),
+    )
+    .unwrap();
+
+    engine.try_initialize(&[Logic::One]).unwrap();
+    assert_eq!(engine.comparator_levels(), [Logic::Zero]);
+    let volts = last_sample(&mut engine).volts;
+    assert_eq!(volts[0], 0.25);
+    assert!((volts[1] - 0.5).abs() < 1e-12, "{volts:?}");
+
+    advance_through(&mut engine, NS);
+    engine.try_apply_outputs(NS, &[Logic::Zero]).unwrap();
+    advance_through(&mut engine, 2 * NS);
+    assert_eq!(last_sample(&mut engine).volts, [0.25, 0.0]);
+    engine.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn ground_is_sampled_in_node_order_at_initialization_and_on_replay() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let toml = document(
+        &format!(
+            "{}{}{}",
+            driver_toml("push", 1000.0, 1000.0, "mid_rail"),
+            receiver_toml("cmp", 0.5, 0.5),
+            receiver_toml("ground", 0.0, 0.0)
+        ),
+        &format!(
+            "{}{}{}",
+            binding_toml("dut.d", "l2e", "push", "n"),
+            binding_toml("dut.q", "e2l", "cmp", "p"),
+            binding_toml("dut.g", "e2l", "ground", "0")
+        ),
+    );
+    let ports = [
+        port("dut.d", PortDirection::Output, 1),
+        port("dut.q", PortDirection::Input, 1),
+        port("dut.g", PortDirection::Input, 1),
+    ];
+    let mut engine = from_manifest(
+        "ngspice",
+        "Ground and moving node\nRload n 0 1k\nVp p 0 PWL(0 0 2p 1)",
+        &toml,
+        &ports,
+        &["n", "0", "p"],
+        Options {
+            max_step_fs: 5,
+            ..options(2000)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        engine.variables()[1],
+        ("v(0)".to_owned(), Quantity::Voltage)
+    );
+    engine.try_initialize(&[Logic::One]).unwrap();
+    let initial = last_sample(&mut engine);
+    assert!((initial.volts[0] - 0.5).abs() < 1e-12);
+    assert_eq!(initial.volts[1..], [0.0, 0.0]);
+    assert_eq!(engine.comparator_levels(), [Logic::Zero, Logic::Zero]);
+
+    let step = engine.try_advance(0, 2000).unwrap();
+    assert_eq!(step.reached_fs, 1001);
+    assert_eq!(step.crossings.len(), 1);
+    assert_eq!(step.crossings[0].comparator, 0);
+    assert_eq!(engine.comparator_levels(), [Logic::One, Logic::Zero]);
+    assert_eq!(last_sample(&mut engine).volts[1], 0.0);
+    assert!(engine.statistics().replays > 0);
+    assert_eq!(engine.statistics().replay_mismatches, 0);
+}
+
+#[test]
+fn a_boundary_with_an_out_of_range_supply_domain_is_refused_before_spawn() {
+    let manifest = accepted(&document(
+        &receiver_toml("cmp", 0.5, 0.5),
+        &binding_toml("dut.q", "e2l", "cmp", "n"),
+    ));
+    let mut other_manifest = manifest.clone();
+    other_manifest.supply_domains.insert(
+        0,
+        SupplyDomain {
+            name: "aux".to_owned(),
+            nominal_voltage: 1.0,
+            vdd_net: "aux_vdd".to_owned(),
+            vss_net: "aux_vss".to_owned(),
+        },
+    );
+    let ports = [port("dut.q", PortDirection::Input, 1)];
+    let nodes = ["n"];
+    let boundary = Boundary::bind(&other_manifest, &ports, &nodes, Limits::default()).unwrap();
+    let error = NgspiceEngine::from_manifest(
+        "cosim-bridge-no-such-program",
+        "Receiver\nV1 n 0 0.25",
+        &manifest,
+        boundary,
+        &nodes,
+        options(NS),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        error,
+        Error::InvalidParameter {
+            parameter: "manifest"
+        }
+    );
+}
+
+/// The closed form of one switched RC node: a capacitor of `c_pf` pF
+/// driven from its pin through `r_series` by a driver of resistance
+/// `r_out` at `v_inf`, switched at `since_fs` when the capacitor held `v0`.
+/// The pin node sits between the two resistances.
+struct Switched {
+    v0: f64,
+    v_inf: f64,
+    since_fs: u64,
+    tau_fs: f64,
+    /// `r_series / (r_series + r_out)`, the share of the charging current's
+    /// drop that lies before the pin.
+    share: f64,
+}
+
+impl Switched {
+    fn new(v0: f64, v_inf: f64, since_fs: u64, r_out: f64, r_series: f64, c_pf: f64) -> Self {
+        Self {
+            v0,
+            v_inf,
+            since_fs,
+            tau_fs: (r_out + r_series) * c_pf * 1.0e3,
+            share: r_series / (r_out + r_series),
+        }
+    }
+
+    fn capacitor(&self, tick_fs: u64) -> f64 {
+        self.v_inf
+            + (self.v0 - self.v_inf) * (-((tick_fs - self.since_fs) as f64) / self.tau_fs).exp()
+    }
+
+    /// `v_pin = v_c + R_series C dv_c / dt`, with `C dv_c / dt` the current
+    /// through both resistances.
+    fn pin(&self, tick_fs: u64) -> f64 {
+        let volts = self.capacitor(tick_fs);
+        volts + self.share * (self.v_inf - volts)
+    }
+}
+
+/// Two RC nodes of different time constants, each switched on at 1 ns from
+/// the manifest, the first off at 4 ns and the second at 6 ns, through the
+/// coordinator: the output vector follows the descending slice `d[1:0]`, so
+/// `outputs[0]` is bit 1 on `nc1`, and the input vector the ascending
+/// `q[0]`, `q[1]`. A comparator reads `nc1` and a band receiver `nc2`,
+/// whose time constant of 3 ns brings it to its high threshold only at
+/// 4.61 ns. Each of the four crossings is a landing reached by a replay
+/// that reproduced the committed sample. The capacitor voltages follow
+/// `v_inf + (v0 - v_inf) exp(-t / tau)` from each switch, with the
+/// driver's own resistance in `tau`, and the pin nodes lie between the
+/// driven rail and the capacitor.
+#[test]
+fn two_switched_nodes_run_from_a_manifest_through_the_coordinator() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let ports = [
+        port("dut.d", PortDirection::Output, 2),
+        port("dut.q", PortDirection::Input, 2),
+    ];
+    let manifest = accepted(SWITCHED_TOML);
+    let boundary = Boundary::bind(&manifest, &ports, &SWITCHED_NODES, Limits::default()).unwrap();
+    let stop_fs = 11 * NS;
+    let engine = NgspiceEngine::from_manifest(
+        "ngspice",
+        SWITCHED_NETLIST,
+        &manifest,
+        boundary,
+        &SWITCHED_NODES,
+        options(stop_fs),
+    )
+    .unwrap_or_else(|error| panic!("the child could not start: {error}"));
+    assert_eq!(
+        engine.variables(),
+        ["v(na)", "v(nb)", "v(nc1)", "v(nc2)"].map(|name| (name.to_owned(), Quantity::Voltage))
+    );
+    let mut analog = RecordingAnalog::new(engine).unwrap();
+    let mut digital = Scripted::new(vec![
+        (NS, vec![Logic::One, Logic::One]),
+        (4 * NS, vec![Logic::Zero, Logic::One]),
+        (6 * NS, vec![Logic::Zero, Logic::Zero]),
+    ]);
+    let run = Coordinator::new(CoordinatorOptions::default())
+        .run_to(&mut digital, &mut analog, stop_fs)
+        .unwrap_or_else(|error| panic!("the live run failed: {error}"));
+    let (engine, trace) = analog.finish().unwrap();
+    let statistics = engine.statistics();
+    let status = engine.shutdown(Duration::from_secs(5)).unwrap();
+    assert!(status.success(), "the child left with {status}");
+    assert_eq!(run.final_fs, stop_fs);
+    assert_eq!(statistics.replay_mismatches, 0);
+    assert!(statistics.replays >= 4, "{statistics:?}");
+
+    // The voltage each capacitor holds when its node is switched off, at
+    // the end of `tau ln` of a charge towards 1 V: 1 - exp(-3 ns / tau).
+    let v4_1 = 1.0 - (-1.5_f64).exp();
+    let v6_2 = 1.0 - (-5.0_f64 / 3.0).exp();
+    let (tau1, tau2) = (2.0 * NS as f64, 3.0 * NS as f64);
+    // Each node: on at 1 ns towards 1 V from 0 V, off at `off_fs` towards
+    // 0 V from the voltage reached there. The pin sits between the driven
+    // rail and the capacitor, `v_pin = v_c + R_series C dv_c / dt`.
+    let node = |tick_fs: u64, r_series: f64, off_fs: u64, v_off: f64| match tick_fs {
+        tick_fs if tick_fs <= NS => Switched::new(0.0, 0.0, 0, R_OUT, r_series, C_PF),
+        tick_fs if tick_fs <= off_fs => Switched::new(0.0, 1.0, NS, R_OUT, r_series, C_PF),
+        _ => Switched::new(v_off, 0.0, off_fs, R_OUT, r_series, C_PF),
+    };
+    let (r1, r2) = (1.0e3, 2.0e3);
+    let mut points = 0;
+    let mut max_error_v = 0.0_f64;
+    for (tick_fs, volts) in trace.points() {
+        points += 1;
+        for (measured, expected, what) in [
+            (
+                volts[0],
+                node(tick_fs, r1, 4 * NS, v4_1).pin(tick_fs),
+                "v(na)",
+            ),
+            (
+                volts[1],
+                node(tick_fs, r2, 6 * NS, v6_2).pin(tick_fs),
+                "v(nb)",
+            ),
+            (
+                volts[2],
+                node(tick_fs, r1, 4 * NS, v4_1).capacitor(tick_fs),
+                "v(nc1)",
+            ),
+            (
+                volts[3],
+                node(tick_fs, r2, 6 * NS, v6_2).capacitor(tick_fs),
+                "v(nc2)",
+            ),
+        ] {
+            max_error_v = max_error_v.max((measured - expected).abs());
+            assert!(
+                (measured - expected).abs() <= VOLTAGE_TOLERANCE_V,
+                "at {tick_fs} fs {what} is {measured:e} V, the closed form's {expected:e} V"
+            );
+        }
+    }
+    assert!(points >= 8, "{points} trace points");
+
+    // The crossings: nc1 through 0.5 V up and down, nc2 through 0.7 V up
+    // and 0.3 V down, each at `tau ln` of the ratio of its distances.
+    let expected = [
+        (NS as f64 + tau1 * LN_2, [Logic::One, Logic::Zero]),
+        (
+            NS as f64 + tau2 * (1.0_f64 / 0.3).ln(),
+            [Logic::One, Logic::One],
+        ),
+        (
+            4.0 * NS as f64 + tau1 * (v4_1 / 0.5).ln(),
+            [Logic::Zero, Logic::One],
+        ),
+        (
+            6.0 * NS as f64 + tau2 * (v6_2 / 0.3).ln(),
+            [Logic::Zero, Logic::Zero],
+        ),
+    ];
+    // The operating point's levels arrive at tick zero, then each crossing.
+    assert_eq!(digital.inputs[0], (0, vec![Logic::Zero, Logic::Zero]));
+    let inputs = digital.inputs[1..]
+        .iter()
+        .map(|(tick, _)| *tick)
+        .collect::<Vec<_>>();
+    assert_eq!(inputs.len(), expected.len(), "the inputs at {inputs:?}");
+    let mut max_time_error_fs = 0.0_f64;
+    for ((tick_fs, levels), (crossing_fs, expected_levels)) in
+        digital.inputs[1..].iter().zip(&expected)
+    {
+        assert_eq!(levels, expected_levels, "the batch at {tick_fs} fs");
+        let error_fs = (*tick_fs as f64 - crossing_fs).abs();
+        max_time_error_fs = max_time_error_fs.max(error_fs);
+        assert!(
+            error_fs <= TIME_TOLERANCE_FS,
+            "the input batch arrives at {tick_fs} fs, the closed form's crossing at \
+             {crossing_fs:.3} fs"
+        );
+    }
+    eprintln!(
+        "switched nodes: {points} trace points within {max_error_v:.1e} V; inputs at {inputs:?}, \
+         within {max_time_error_fs:.3} fs of the closed form; {statistics:?}"
+    );
+}
+
+/// A manifest built by hand, as a document that the parser would refuse:
+/// two `l2e` bindings on one node are `DuplicateL2eDriver` to it, where the
+/// boundary keeps one stamp per driver.
+fn manual(bindings: Vec<Binding>, profiles: Vec<(&str, Profile)>) -> Manifest {
+    let options = CoordinatorOptions::default();
+    Manifest {
+        timescale_fs: NS,
+        precision_fs: options.precision_fs,
+        stop_time_fs: 60 * NS,
+        max_initial_solves: options.max_initial_solves,
+        crossing_time_bound_fs: DEFAULT_CROSSING_TIME_BOUND_FS,
+        supply_domains: vec![SupplyDomain {
+            name: "core".to_owned(),
+            nominal_voltage: 1.0,
+            vdd_net: "vdd".to_owned(),
+            vss_net: "vss".to_owned(),
+        }],
+        profiles: profiles
+            .into_iter()
+            .map(|(name, profile)| (name.to_owned(), profile))
+            .collect(),
+        bindings,
+    }
+}
+
+/// A driver of `v_low = 0`, `v_high = 1`, both driven resistances `r_out`,
+/// the least `r_off`, no ramp, no load capacitance and the X policy given.
+fn driver(r_out: f64, x_policy: XPolicy) -> Profile {
+    Profile::L2e(L2eProfile {
+        v_low: 0.0,
+        v_high: 1.0,
+        r_out_low: r_out,
+        r_out_high: r_out,
+        r_off: 1.0e9,
+        c_load: 0.0,
+        t_rise_fs: 0,
+        t_fall_fs: 0,
+        x_policy,
+    })
+}
+
+/// A receiver of fixed thresholds and no timer.
+fn receiver(v_il: f64, v_ih: f64) -> Profile {
+    Profile::E2l(E2lProfile {
+        v_il: Threshold::Fixed(v_il),
+        v_ih: Threshold::Fixed(v_ih),
+        t_glitch_fs: 0,
+        t_x_grace_fs: None,
+        delay_fs: 0,
+    })
+}
+
+/// A one-bit binding of `profile` from `port` to `node`.
+fn binding(port: &str, direction: Direction, profile: &str, node: &str) -> Binding {
+    Binding {
+        digital_port: port.to_owned(),
+        bits: None,
+        direction,
+        profile: profile.to_owned(),
+        analog_nodes: vec![node.to_owned()],
+        reference_nodes: Vec::new(),
+        supply_domain: "core".to_owned(),
+        power_on: Logic::X,
+    }
+}
+
+/// The one Thevenin source that several in parallel make: their open-circuit
+/// voltages weighted by conductance, and the reciprocal of the summed
+/// conductance.
+fn thevenin(pins: [(f64, f64); 2]) -> (f64, f64) {
+    let conductance = pins.iter().map(|(_, r)| 1.0 / r).sum::<f64>();
+    (
+        pins.iter().map(|(v, r)| v / r).sum::<f64>() / conductance,
+        1.0 / conductance,
+    )
+}
+
+/// The stamp of a driver of resistance `r`: `(voltage, resistance)` for
+/// `0`, `1`, `z` and a mid-rail `x`.
+fn stamp(logic: Logic, r: f64) -> (f64, f64) {
+    match logic {
+        Logic::Zero => (0.0, r),
+        Logic::One => (1.0, r),
+        Logic::Z => (0.0, 1.0e9),
+        Logic::X => (0.5, r),
+    }
+}
+
+/// The time constant, in femtoseconds, of a resistance in ohms into 1 pF.
+fn tau_fs(r: f64) -> f64 {
+    r * 1.0e3
+}
+
+/// The voltage of a node relaxing from `v0` towards `v_inf` with time
+/// constant `tau_fs`, `dt_fs` after the change.
+fn relax(v0: f64, v_inf: f64, tau_fs: f64, dt_fs: f64) -> f64 {
+    v_inf + (v0 - v_inf) * (-dt_fs / tau_fs).exp()
+}
+
+/// Two drivers of unequal resistance, 1 kOhm and 3 kOhm, on one node with
+/// a 1 pF capacitor and a comparator at 0.8 V. Each state of the two
+/// outputs is one Thevenin source, `v_inf` through `r_eq`, and the node
+/// relaxes to it with `tau = r_eq C`: driven one and zero it settles at
+/// 0.75 V, where neither driver alone would. The rise crossing at 0.8 V
+/// comes after both drivers changed, at 1 ns and 2 ns, and the replay it
+/// triggers must re-enact both; the fall crossing comes after four
+/// changes. Every sample is held to the closed form, each segment from
+/// the voltage the engine last showed, and each replay must reproduce the
+/// committed sample bit for bit.
+#[test]
+fn two_drivers_on_one_node_contribute_through_a_replay() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let (strong, weak) = (1.0e3, 3.0e3);
+    let manifest = manual(
+        vec![
+            binding("dut.a", Direction::L2e, "strong", "n"),
+            binding("dut.b", Direction::L2e, "weak", "n"),
+            binding("dut.q", Direction::E2l, "cmp", "n"),
+        ],
+        vec![
+            ("strong", driver(strong, XPolicy::MidRail)),
+            ("weak", driver(weak, XPolicy::MidRail)),
+            ("cmp", receiver(0.8, 0.8)),
+        ],
+    );
+    let ports = [
+        port("dut.a", PortDirection::Output, 1),
+        port("dut.b", PortDirection::Output, 1),
+        port("dut.q", PortDirection::Input, 1),
+    ];
+    let nodes = ["n"];
+    let boundary = Boundary::bind(&manifest, &ports, &nodes, Limits::default()).unwrap();
+    let mut engine = NgspiceEngine::from_manifest(
+        "ngspice",
+        "Two drivers on one node\nC1 n 0 1p",
+        &manifest,
+        boundary,
+        &nodes,
+        options(12 * NS),
+    )
+    .unwrap_or_else(|error| panic!("the child could not start: {error}"));
+    let mut max_error_v = 0.0_f64;
+    let mut at = |engine: &mut NgspiceEngine, tick_fs: u64, expected: f64, what: &str| -> f64 {
+        let measured = voltage(engine, 0);
+        max_error_v = max_error_v.max((measured - expected).abs());
+        assert!(
+            (measured - expected).abs() <= VOLTAGE_TOLERANCE_V,
+            "{what}: at {tick_fs} fs the node is {measured:e} V, the closed form's {expected:e} V"
+        );
+        measured
+    };
+
+    // Tick zero: both drivers at 0 V, so the node is at 0 V and the
+    // comparator reads low.
+    engine.try_initialize(&[Logic::Zero, Logic::Zero]).unwrap();
+    assert_eq!(engine.comparator_levels(), [Logic::Zero]);
+    at(&mut engine, 0, 0.0, "the operating point");
+    let mut expected = 0.0;
+
+    // 1 ns: the strong driver at 1 V and the weak at 0 V, a source of
+    // 0.75 V through 750 Ohm.
+    advance_through(&mut engine, NS);
+    engine
+        .try_apply_outputs(NS, &[Logic::One, Logic::Zero])
+        .unwrap();
+    let (v_inf, r_eq) = thevenin([stamp(Logic::One, strong), stamp(Logic::Zero, weak)]);
+    assert_eq!((v_inf, r_eq), (0.75, 750.0));
+    let mut tau = tau_fs(r_eq);
+    let mut since_fs = NS;
+    advance_through(&mut engine, 2 * NS);
+    expected = relax(expected, v_inf, tau, (2 * NS - since_fs) as f64);
+    at(&mut engine, 2 * NS, expected, "driven one and zero");
+    since_fs = 2 * NS;
+
+    // 2 ns: both at 1 V; the node rises from `expected` to 1 V and crosses
+    // 0.8 V at `tau ln((1 - expected) / 0.2)` after 2 ns.
+    engine
+        .try_apply_outputs(2 * NS, &[Logic::One, Logic::One])
+        .unwrap();
+    let (v_inf, r_eq) = thevenin([stamp(Logic::One, strong), stamp(Logic::One, weak)]);
+    tau = tau_fs(r_eq);
+    let rise_fs = 2.0 * NS as f64 + tau * ((1.0 - expected) / 0.2).ln();
+    let step = engine.try_advance(2 * NS, 5 * NS).unwrap();
+    let landing_fs = step.reached_fs;
+    assert_eq!(step.crossings.len(), 1);
+    assert_eq!(step.crossings[0].tick_fs, landing_fs);
+    assert_eq!(engine.comparator_levels(), [Logic::One]);
+    assert!(
+        (landing_fs as f64 - rise_fs).abs() <= TIME_TOLERANCE_FS,
+        "landed at {landing_fs} fs, the closed form crosses at {rise_fs:.3} fs"
+    );
+    assert!(
+        engine.statistics().replays >= 1,
+        "the crossing after two drivers changed is reached by a replay: {:?}",
+        engine.statistics()
+    );
+    // The segments after a landing start from the voltage landed at, as
+    // the engine shows it: the landing tick is the engine's own.
+    expected = at(
+        &mut engine,
+        landing_fs,
+        relax(expected, v_inf, tau, (landing_fs - since_fs) as f64),
+        "the rise landing",
+    );
+    since_fs = landing_fs;
+
+    // At the landing: the strong driver released, so the node keeps rising
+    // towards 1 V through the weak driver alone.
+    engine
+        .try_apply_outputs(landing_fs, &[Logic::Z, Logic::One])
+        .unwrap();
+    let (v_inf, r_eq) = thevenin([stamp(Logic::Z, strong), stamp(Logic::One, weak)]);
+    assert!(
+        (v_inf - 1.0).abs() < 1.0e-5 && r_eq > 2_999.0,
+        "({v_inf}, {r_eq})"
+    );
+    tau = tau_fs(r_eq);
+    assert!(advance_through(&mut engine, 5 * NS).is_empty());
+    expected = relax(expected, v_inf, tau, (5 * NS - since_fs) as f64);
+    at(&mut engine, 5 * NS, expected, "released and weak");
+    since_fs = 5 * NS;
+
+    // 5 ns: both at 0 V; the node falls from `expected` and crosses 0.8 V
+    // at `tau ln(expected / 0.8)` after 5 ns.
+    engine
+        .try_apply_outputs(5 * NS, &[Logic::Zero, Logic::Zero])
+        .unwrap();
+    let (v_inf, r_eq) = thevenin([stamp(Logic::Zero, strong), stamp(Logic::Zero, weak)]);
+    assert_eq!((v_inf, r_eq), (0.0, 750.0));
+    tau = tau_fs(r_eq);
+    let fall_fs = 5.0 * NS as f64 + tau * (expected / 0.8).ln();
+    let step = engine.try_advance(5 * NS, 8 * NS).unwrap();
+    assert_eq!(step.crossings.len(), 1);
+    assert_eq!(step.crossings[0].tick_fs, step.reached_fs);
+    assert_eq!(engine.comparator_levels(), [Logic::Zero]);
+    assert!(
+        (step.reached_fs as f64 - fall_fs).abs() <= TIME_TOLERANCE_FS,
+        "landed at {} fs, the closed form crosses at {fall_fs:.3} fs",
+        step.reached_fs
+    );
+    assert!(
+        engine.statistics().replays >= 2,
+        "two crossings, two replays: {:?}",
+        engine.statistics()
+    );
+    assert_eq!(engine.statistics().replay_mismatches, 0);
+    let fall_landing_fs = step.reached_fs;
+    expected = at(
+        &mut engine,
+        fall_landing_fs,
+        relax(expected, v_inf, tau, (fall_landing_fs - since_fs) as f64),
+        "the fall landing",
+    );
+    since_fs = fall_landing_fs;
+    advance_through(&mut engine, 8 * NS);
+    expected = relax(expected, v_inf, tau, (8 * NS - since_fs) as f64);
+    at(&mut engine, 8 * NS, expected, "both at zero");
+    since_fs = 8 * NS;
+
+    // 8 ns: a mid-rail x on the strong driver, 0.5 V through 1 kOhm, and
+    // the weak at 1 V: 0.625 V through 750 Ohm.
+    engine
+        .try_apply_outputs(8 * NS, &[Logic::X, Logic::One])
+        .unwrap();
+    let (v_inf, r_eq) = thevenin([stamp(Logic::X, strong), stamp(Logic::One, weak)]);
+    assert_eq!((v_inf, r_eq), (0.625, 750.0));
+    tau = tau_fs(r_eq);
+    assert!(advance_through(&mut engine, 10 * NS).is_empty());
+    expected = relax(expected, v_inf, tau, (10 * NS - since_fs) as f64);
+    at(&mut engine, 10 * NS, expected, "mid-rail x and one");
+    since_fs = 10 * NS;
+
+    // 10 ns: the weak driver released; the node follows the x alone,
+    // 0.5 V through 1 kOhm to within the off resistance's share.
+    engine
+        .try_apply_outputs(10 * NS, &[Logic::X, Logic::Z])
+        .unwrap();
+    let (v_inf, r_eq) = thevenin([stamp(Logic::X, strong), stamp(Logic::Z, weak)]);
+    tau = tau_fs(r_eq);
+    assert!(advance_through(&mut engine, 12 * NS).is_empty());
+    expected = relax(expected, v_inf, tau, (12 * NS - since_fs) as f64);
+    at(&mut engine, 12 * NS, expected, "mid-rail x and released");
+    eprintln!(
+        "two drivers: landed at {landing_fs} fs on the rise (closed form {rise_fs:.3} fs) and \
+         {fall_landing_fs} fs on the fall ({fall_fs:.3} fs); every sample within {max_error_v:.1e} V \
+         of the closed form; {:?}",
+        engine.statistics()
+    );
+    engine.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+/// A node released at 1 ns discharges through the driver's finite off
+/// resistance, 1 GOhm into 0.1 fF, with the closed form's time constant of
+/// 100 ns, `exp(-(t - 1 ns) / 100 ns)`, where a driven discharge takes
+/// the 10 ns of the driver's 100 MOhm. The comparator's fall through 0.9 V
+/// at `1 ns + 100 ns ln(1 / 0.9)` is a landing reached by a replay after
+/// the release, and the samples after it follow the closed form from the
+/// landed voltage.
+#[test]
+fn a_released_node_discharges_through_its_off_resistance() {
+    if !pinned_ngspice() {
+        return;
+    }
+    const R_OUT: f64 = 1.0e8;
+    const C_F: f64 = 1.0e-16;
+    let toml = document(
+        &format!(
+            "{}{}",
+            driver_toml("pull", R_OUT, R_OUT, "mid_rail"),
+            receiver_toml("cmp", 0.9, 0.9)
+        ),
+        &format!(
+            "{}{}",
+            binding_toml("dut.d", "l2e", "pull", "n"),
+            binding_toml("dut.q", "e2l", "cmp", "n")
+        ),
+    );
+    let ports = [
+        port("dut.d", PortDirection::Output, 1),
+        port("dut.q", PortDirection::Input, 1),
+    ];
+    let nodes = ["n"];
+    let stop_fs = 71 * NS;
+    let mut engine = from_manifest(
+        "ngspice",
+        "A released node\nC1 n 0 0.1f",
+        &toml,
+        &ports,
+        &nodes,
+        options(stop_fs),
+    )
+    .unwrap_or_else(|error| panic!("the child could not start: {error}"));
+    let tau = |r: f64| r * C_F * 1.0e15;
+    let (tau_off, tau_on) = (tau(1.0e9), tau(R_OUT));
+    assert_eq!((tau_off, tau_on), (100.0 * NS as f64, 10.0 * NS as f64));
+    engine.try_initialize(&[Logic::One]).unwrap();
+    assert_eq!(engine.comparator_levels(), [Logic::One]);
+    assert_eq!(
+        voltage(&mut engine, 0),
+        1.0,
+        "the capacitor is charged at tick zero"
+    );
+
+    // 1 ns: released; the node decays towards 0 V through 1 GOhm.
+    advance_through(&mut engine, NS);
+    engine.try_apply_outputs(NS, &[Logic::Z]).unwrap();
+    let crossing_fs = NS as f64 + tau_off * (1.0_f64 / 0.9).ln();
+    let step = engine.try_advance(NS, 21 * NS).unwrap();
+    assert_eq!(step.crossings.len(), 1, "{step:?}");
+    assert_eq!(step.crossings[0].tick_fs, step.reached_fs);
+    assert_eq!(engine.comparator_levels(), [Logic::Zero]);
+    let landing_fs = step.reached_fs;
+    assert!(
+        (landing_fs as f64 - crossing_fs).abs() <= TIME_TOLERANCE_FS,
+        "landed at {landing_fs} fs, the closed form falls through 0.9 V at {crossing_fs:.3} fs"
+    );
+    assert!(
+        engine.statistics().replays >= 1,
+        "the crossing after the release is reached by a replay: {:?}",
+        engine.statistics()
+    );
+    assert_eq!(engine.statistics().replay_mismatches, 0);
+    let landed = voltage(&mut engine, 0);
+    assert!(
+        (landed - 0.9).abs() <= VOLTAGE_TOLERANCE_V,
+        "landed at {landed} V"
+    );
+    advance_through(&mut engine, 21 * NS);
+    let expected = relax(landed, 0.0, tau_off, (21 * NS - landing_fs) as f64);
+    let released = voltage(&mut engine, 0);
+    assert!(
+        (released - expected).abs() <= VOLTAGE_TOLERANCE_V,
+        "20 ns after the release the node is {released:e} V, the closed form's {expected:e} V"
+    );
+    assert!(
+        (released - (-0.2_f64).exp()).abs() < 1.0e-3,
+        "an off resistance of 1 GOhm into 0.1 fF gives exp(-0.2) = {:.6} V at 21 ns, where the \
+         driven 100 MOhm would give exp(-2): {released} V",
+        (-0.2_f64).exp()
+    );
+
+    // 21 ns: driven to 0 V; the node discharges with the driven 10 ns, and
+    // 50 ns later holds exp(-5) of its voltage.
+    engine.try_apply_outputs(21 * NS, &[Logic::Zero]).unwrap();
+    advance_through(&mut engine, stop_fs);
+    let expected = relax(released, 0.0, tau_on, 50.0 * NS as f64);
+    let driven = voltage(&mut engine, 0);
+    assert!(
+        (driven - expected).abs() <= VOLTAGE_TOLERANCE_V,
+        "50 ns after the drive to 0 V the node is {driven:e} V, the closed form's {expected:e} V"
+    );
+    eprintln!(
+        "released node: landed at {landing_fs} fs, the closed form at {crossing_fs:.3} fs; \
+         {released:.9} V at 21 ns against {:.9} V; {driven:.6} V at 71 ns against {expected:.6} V \
+         driven; {:?}",
+        (-0.2_f64).exp(),
+        engine.statistics()
+    );
+    engine.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+/// The three X policies through one boundary: a mid-rail `x` is the
+/// midpoint of the driven voltages and of the driven conductances, 0.5 V
+/// through 1.5 kOhm for 1 kOhm and 3 kOhm, which into 1 kOhm gives 0.2 V
+/// where `1` gives 0.25 V; a held `x` keeps the target that stands; and an
+/// `x` under the fault policy is a typed fault naming the binding, at the
+/// initialisation and at a later update, after which the engine goes on
+/// from the tick it stood at with nothing applied.
+#[test]
+fn the_x_policies_reach_the_drivers() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let toml = document(
+        &format!(
+            "{}{}{}",
+            driver_toml("mid", 1000.0, 3000.0, "mid_rail"),
+            driver_toml("hold", 1000.0, 3000.0, "hold_previous"),
+            driver_toml("fault", 1000.0, 3000.0, "fault")
+        ),
+        &format!(
+            "{}{}{}",
+            binding_toml("dut.mid", "l2e", "mid", "nm"),
+            binding_toml("dut.hold", "l2e", "hold", "nh"),
+            binding_toml("dut.fault", "l2e", "fault", "nf")
+        ),
+    );
+    let ports = [
+        port("dut.mid", PortDirection::Output, 1),
+        port("dut.hold", PortDirection::Output, 1),
+        port("dut.fault", PortDirection::Output, 1),
+    ];
+    let nodes = ["nm", "nh", "nf"];
+    let netlist = "Three drivers into 1 kOhm and 1 pF\n\
+                   R1 nm 0 1k\nC1 nm 0 1p\n\
+                   R2 nh 0 1k\nC2 nh 0 1p\n\
+                   R3 nf 0 1k\nC3 nf 0 1p";
+    let stop_fs = 80 * NS;
+    let mut engine = from_manifest("ngspice", netlist, &toml, &ports, &nodes, options(stop_fs))
+        .unwrap_or_else(|error| panic!("the child could not start: {error}"));
+    // The node voltage of a stamp into 1 kOhm, ten nanoseconds on, which
+    // is within `exp(-13)` of settling at every time constant here.
+    let loaded = |logic: Logic| {
+        let (volts, r) = match logic {
+            Logic::X => (0.5, 1.5e3),
+            Logic::One => (1.0, 3.0e3),
+            Logic::Zero | Logic::Z => (0.0, 1.0e3),
+        };
+        volts * 1.0e3 / (r + 1.0e3)
+    };
+    // Apply `outputs` at the tick the engine stands at, ten nanoseconds
+    // after the last change, and read the three nodes ten nanoseconds on.
+    let settled =
+        |engine: &mut NgspiceEngine, outputs: [Logic; 3], expected: [f64; 3], what: &str| {
+            let at_fs = engine.now_fs() + 10 * NS;
+            assert!(advance_through(engine, at_fs).is_empty(), "{what}");
+            engine
+                .try_apply_outputs(at_fs, &outputs)
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+            assert!(
+                advance_through(engine, at_fs + 10 * NS).is_empty(),
+                "{what}"
+            );
+            let volts = last_sample(engine).volts;
+            for (index, node) in nodes.iter().enumerate() {
+                let measured = volts[index];
+                assert!(
+                    (measured - expected[index]).abs() <= VOLTAGE_TOLERANCE_V,
+                    "{what}: v({node}) is {measured:e} V after 10 ns, the closed form's {:e} V",
+                    expected[index]
+                );
+            }
+            at_fs + 10 * NS
+        };
+    // Tick zero: every driver at 0 V.
+    engine.try_initialize(&[Logic::Zero; 3]).unwrap();
+    assert_eq!(last_sample(&mut engine).volts, [0.0; 3]);
+
+    // `x` on the mid-rail and the holding driver; the fault driver stays at
+    // 0. The holding driver holds the 0 V it had.
+    settled(
+        &mut engine,
+        [Logic::X, Logic::X, Logic::Zero],
+        [loaded(Logic::X), 0.0, 0.0],
+        "a mid-rail x and a held zero",
+    );
+    // All three at 1 V.
+    settled(
+        &mut engine,
+        [Logic::One; 3],
+        [loaded(Logic::One); 3],
+        "all one",
+    );
+    // `x` again; the holding driver holds the 1 V.
+    settled(
+        &mut engine,
+        [Logic::X, Logic::X, Logic::Zero],
+        [loaded(Logic::X), loaded(Logic::One), 0.0],
+        "a mid-rail x and a held one",
+    );
+
+    // An `x` under the fault policy names the binding, and nothing is
+    // applied: the engine stands where it did, and the other two drivers
+    // are unchanged when the vector without it is applied.
+    let at_fs = engine.now_fs();
+    let error = engine
+        .try_apply_outputs(at_fs, &[Logic::X, Logic::Zero, Logic::X])
+        .unwrap_err();
+    assert_eq!(
+        error,
+        Error::UnknownLogic {
+            binding: 2,
+            port: "dut.fault".to_owned()
+        }
+    );
+    assert_eq!(engine.now_fs(), at_fs);
+    assert!(advance_through(&mut engine, at_fs + 10 * NS).is_empty());
+    let volts = last_sample(&mut engine).volts;
+    for (index, expected) in [loaded(Logic::X), loaded(Logic::One), 0.0]
+        .into_iter()
+        .enumerate()
+    {
+        let measured = volts[index];
+        assert!(
+            (measured - expected).abs() <= VOLTAGE_TOLERANCE_V,
+            "after the fault: v({}) is {measured:e} V, the closed form's {expected:e} V",
+            nodes[index]
+        );
+    }
+    let at_fs = engine.now_fs();
+    engine
+        .try_apply_outputs(at_fs, &[Logic::X, Logic::Zero, Logic::Zero])
+        .unwrap();
+    assert!(advance_through(&mut engine, at_fs + 10 * NS).is_empty());
+    let volts = last_sample(&mut engine).volts;
+    for (index, expected) in [loaded(Logic::X), 0.0, 0.0].into_iter().enumerate() {
+        let measured = volts[index];
+        assert!(
+            (measured - expected).abs() <= VOLTAGE_TOLERANCE_V,
+            "after the fault, the vector without it: v({}) is {measured:e} V, the closed form's \
+             {expected:e} V",
+            nodes[index]
+        );
+    }
+    engine.shutdown(Duration::from_secs(5)).unwrap();
+
+    // The fault at the initialisation, before anything is solved.
+    let mut engine = from_manifest("ngspice", netlist, &toml, &ports, &nodes, options(stop_fs))
+        .unwrap_or_else(|error| panic!("the child could not start: {error}"));
+    let error = engine
+        .try_initialize(&[Logic::Zero, Logic::Zero, Logic::X])
+        .unwrap_err();
+    assert_eq!(
+        error,
+        Error::UnknownLogic {
+            binding: 2,
+            port: "dut.fault".to_owned()
+        }
+    );
+    engine.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+/// Only uses of generated identifiers in the same scope and namespace
+/// collide, including spellings that differ only in case.
+#[test]
+fn generated_identifiers_are_reserved() {
+    let toml = document(
+        &format!(
+            "{}{}",
+            driver_toml("push", 1000.0, 1000.0, "mid_rail"),
+            receiver_toml("cmp", 0.5, 0.5)
+        ),
+        &format!(
+            "{}{}",
+            binding_toml("dut.d", "l2e", "push", "nc"),
+            binding_toml("dut.q", "e2l", "cmp", "nc")
+        ),
+    );
+    let ports = [
+        port("dut.d", PortDirection::Output, 1),
+        port("dut.q", PortDirection::Input, 1),
+    ];
+    let nodes = ["nc"];
+    // A program that does not exist: the refusal comes before the spawn.
+    for (netlist, identifier, line) in [
+        ("Clash\nVcb0 x 0 1\nC1 nc 0 1p", "Vcb0", "Vcb0 x 0 1"),
+        ("Clash\nR1 CBN0 0 1k\nC1 nc 0 1p", "cbn0", "R1 CBN0 0 1k"),
+        (
+            "Clash\nR1 'cbn0' 0 1k\nC1 nc 0 1p",
+            "cbn0",
+            "R1 'cbn0' 0 1k",
+        ),
+        (
+            "Clash\nR1 cb\\n0 0 1k\nC1 nc 0 1p",
+            "cbn0",
+            "R1 cb\\n0 0 1k",
+        ),
+        ("Clash\nrCb0 a b 1\nC1 nc 0 1p", "Rcb0", "rCb0 a b 1"),
+        (
+            "Clash\nB1 0 y V=v(cbn0)\nC1 nc 0 1p",
+            "cbn0",
+            "B1 0 y V=v(cbn0)",
+        ),
+        (
+            "Clash\n.global cbn0,other\nC1 nc 0 1p",
+            "cbn0",
+            ".global cbn0,other",
+        ),
+        ("Clash\nR1 nc\n+ cbn0 1k", "cbn0", "R1 nc cbn0 1k"),
+        (
+            "Clash\nRload nc 0 @rcb0[resistance]\nC1 nc 0 1p",
+            "Rcb0",
+            "Rload nc 0 @rcb0[resistance]",
+        ),
+        (
+            "Clash\nF1 nc 0 VCB0 2\nC1 nc 0 1p",
+            "Vcb0",
+            "F1 nc 0 VCB0 2",
+        ),
+        (
+            "Clash\n.subckt load input\nR1 input 0 1k\n.ends\nXload CBN0 load",
+            "cbn0",
+            "Xload CBN0 load",
+        ),
+    ] {
+        let error = from_manifest(
+            "cosim-bridge-no-such-program",
+            netlist,
+            &toml,
+            &ports,
+            &nodes,
+            options(NS),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{netlist:?} was not refused"));
+        assert_eq!(
+            error,
+            Error::ReservedIdentifier {
+                identifier: identifier.to_owned(),
+                line: line.to_owned()
+            },
+            "{netlist:?}"
+        );
+    }
+    // A node of the boundary named like an internal one is refused too.
+    let reference = toml.replace(
+        "analog_node = \"nc\"\nsupply_domain = \"core\"\n\n",
+        "analog_node = \"CBN0\"\nsupply_domain = \"core\"\n\n",
+    );
+    let error = from_manifest(
+        "cosim-bridge-no-such-program",
+        "Clash\nC1 nc 0 1p",
+        &reference,
+        &ports,
+        &["nc", "CBN0"],
+        options(NS),
+    )
+    .err()
+    .unwrap_or_else(|| panic!("a node named CBN0 was not refused"));
+    assert_eq!(
+        error,
+        Error::ReservedIdentifier {
+            identifier: "cbn0".to_owned(),
+            line: "analog node CBN0".to_owned()
+        }
+    );
+    if !pinned_ngspice() {
+        return;
+    }
+    for (netlist, nodes) in [
+        ("Vcb0 in the title is no element\nRload nc 0 1k", &["nc"][..]),
+        ("* Vcb0 Rcb0 cbn0 in a comment\nRload nc 0 1k", &["nc"][..]),
+        (
+            "Separate namespaces\nV1 vcb0 0 1\nRload nc 0 1k $ internal Vcb0 cbn0\n.param rcb0=1",
+            &["nc", "vcb0"][..],
+        ),
+        (
+            "Other names\nV1 vcb01 0 1\nV2 x1.cbn0 0 1\nRload nc 0 1k ; cbn0",
+            &["nc"][..],
+        ),
+        (
+            "Other scope\n.subckt load input\nVcb0 cbn0 0 0\nRcb0 input cbn0 1k\n.ends\nXload nc load",
+            &["nc"][..],
+        ),
+        (
+            "Parameter name\n.param cbn0=1\nV1 vcb0 0 1\nB1 p 0 V=v(vcb0)+{cbn0}\nRload nc 0 1k // cbn0",
+            &["nc", "p"][..],
+        ),
+        (
+            "Model and subcircuit names\n.model cbn0 D\nD1 0 nc cbn0\n.subckt cbn0 input scale=1\nR1 input 0 {scale*1k}\n.ends\nXload nc cbn0 scale = 1",
+            &["nc"][..],
+        ),
+    ] {
+        let mut engine = from_manifest("ngspice", netlist, &toml, &ports, nodes, options(NS))
+            .unwrap_or_else(|error| panic!("{netlist:?}: {error}"));
+        engine.try_initialize(&[Logic::One]).unwrap();
+        assert!((voltage(&mut engine, 0) - 0.5).abs() < 1e-9, "{netlist:?}");
+        engine.shutdown(Duration::from_secs(5)).unwrap();
+    }
+}
+
+#[test]
+fn external_decks_are_refused_before_spawn() {
+    let toml = document(
+        &driver_toml("push", 1000.0, 1000.0, "mid_rail"),
+        &binding_toml("dut.d", "l2e", "push", "n"),
+    );
+    for line in [
+        ".include \"divider.cir\"",
+        ".INC divider.cir",
+        ".incl divider.cir",
+        "'.include' divider.cir",
+        ".lib \"models.lib\" tt",
+    ] {
+        let error = from_manifest(
+            "cosim-bridge-no-such-program",
+            &format!("External deck\nRload n 0 1k\n{line}"),
+            &toml,
+            &[port("dut.d", PortDirection::Output, 1)],
+            &["n"],
+            options(NS),
+        )
+        .expect_err("an external deck must be refused before spawn");
+        assert_eq!(
+            error,
+            Error::UnsupportedDeckLine {
+                line: line.to_owned()
+            }
+        );
+    }
+}
+
+/// Every setting the manifest path does not implement is refused with the
+/// binding's index and port and the setting's name, before the child
+/// starts; with several, the first binding in document order is named.
+#[test]
+fn unsupported_settings_are_refused_before_the_child_starts() {
+    let profiles = format!(
+        "{}{}",
+        driver_toml("push", 1000.0, 1000.0, "mid_rail"),
+        receiver_toml("cmp", 0.5, 0.5)
+    );
+    let bindings = format!(
+        "{}{}",
+        binding_toml("dut.d", "l2e", "push", "nc"),
+        binding_toml("dut.q", "e2l", "cmp", "nc")
+    );
+    let toml = document(&profiles, &bindings);
+    let ports = [
+        port("dut.d", PortDirection::Output, 1),
+        port("dut.q", PortDirection::Input, 1),
+    ];
+    let refused = |toml: &str, nodes: &[&str]| {
+        from_manifest(
+            "cosim-bridge-no-such-program",
+            "Title\nC1 nc 0 1p",
+            toml,
+            &ports,
+            nodes,
+            options(NS),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{toml} was not refused"))
+    };
+    for (from, to, binding, port_name, setting) in [
+        (
+            "t_rise = 0\n",
+            "t_rise = 1\n",
+            0,
+            "dut.d",
+            "a rise ramp (`t_rise`)",
+        ),
+        (
+            "t_fall = 0\n",
+            "t_fall = 1\n",
+            0,
+            "dut.d",
+            "a fall ramp (`t_fall`)",
+        ),
+        (
+            "c_load = 0.0\n",
+            "c_load = 1e-12\n",
+            0,
+            "dut.d",
+            "a load capacitance (`c_load`)",
+        ),
+        (
+            "v_il = 0.5\n",
+            "v_il = { supply_relative = 0.4 }\n",
+            1,
+            "dut.q",
+            "a supply-relative `v_il`",
+        ),
+        (
+            "v_ih = 0.5\n",
+            "v_ih = { supply_relative = 0.6 }\n",
+            1,
+            "dut.q",
+            "a supply-relative `v_ih`",
+        ),
+        (
+            "t_glitch = 0\n",
+            "t_glitch = 1\n",
+            1,
+            "dut.q",
+            "a glitch filter (`t_glitch`)",
+        ),
+        (
+            "t_glitch = 0\n",
+            "t_glitch = 0\nt_x_grace = 1\n",
+            1,
+            "dut.q",
+            "an X grace window (`t_x_grace`)",
+        ),
+        (
+            "t_glitch = 0\n",
+            "t_glitch = 0\ndelay = 1\n",
+            1,
+            "dut.q",
+            "a delay (`delay`)",
+        ),
+        (
+            "profile = \"cmp\"\nanalog_node = \"nc\"\n",
+            "profile = \"cmp\"\nanalog_node = \"nc\"\nreference_node = \"ref\"\n",
+            1,
+            "dut.q",
+            "a reference node",
+        ),
+    ] {
+        let edited = toml.replace(from, to);
+        assert_ne!(edited, toml, "{from:?} is not in the document");
+        let nodes: Vec<&str> = if setting == "a reference node" {
+            vec!["nc", "ref"]
+        } else {
+            vec!["nc"]
+        };
+        let error = refused(&edited, &nodes);
+        assert_eq!(
+            error,
+            Error::UnsupportedBinding {
+                binding,
+                port: port_name.to_owned(),
+                setting
+            },
+            "{edited}"
+        );
+    }
+    // The first unsupported binding in document order is the one named.
+    let both = toml
+        .replace("t_rise = 0\n", "t_rise = 1\n")
+        .replace("t_glitch = 0\n", "t_glitch = 1\n");
+    assert_eq!(
+        refused(&both, &["nc"]),
+        Error::UnsupportedBinding {
+            binding: 0,
+            port: "dut.d".to_owned(),
+            setting: "a rise ramp (`t_rise`)"
+        }
+    );
+    // A `bidir` binding is refused whole.
+    let bidir = document(
+        "[profiles.pin]\nkind = \"bidir\"\nmode = \"open_drain\"\n\n\
+         [profiles.pin.driver]\nv_low = 0.0\nv_high = 1.0\nr_out_low = 1000.0\nr_out_high = 1000.0\n\
+         r_off = 1.0e9\nc_load = 0.0\nt_rise = 0\nt_fall = 0\n\n\
+         [profiles.pin.receiver]\nv_il = 0.3\nv_ih = 0.7\nt_glitch = 0\n\n",
+        &binding_toml("dut.sda", "bidir", "pin", "sda"),
+    );
+    let ports = [port("dut.sda", PortDirection::Inout, 1)];
+    let error = from_manifest(
+        "cosim-bridge-no-such-program",
+        "Title\nC1 sda 0 1p",
+        &bidir,
+        &ports,
+        &["sda"],
+        options(NS),
+    )
+    .err()
+    .unwrap_or_else(|| panic!("a bidir binding was not refused"));
+    assert_eq!(
+        error,
+        Error::UnsupportedBinding {
+            binding: 0,
+            port: "dut.sda".to_owned(),
+            setting: "a `bidir` binding"
+        }
+    );
+}
+
+/// A receiver with equal thresholds reads low at equality: a node an ideal
+/// source holds at the threshold is low on the manifest path, where the
+/// `Drive` path's comparator reads it high, and a node that rises to the
+/// threshold and stays there never crosses, where the comparator's does.
+#[test]
+fn an_equal_threshold_receiver_reads_low_at_equality() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let toml = document(
+        &format!(
+            "{}{}{}",
+            receiver_toml("cmp", 0.5, 0.5),
+            receiver_toml("band", 0.5, 0.7),
+            receiver_toml("ramp", 0.5, 0.5)
+        ),
+        &format!(
+            "{}{}{}",
+            binding_toml("dut.a", "e2l", "cmp", "a"),
+            binding_toml("dut.b", "e2l", "band", "b"),
+            binding_toml("dut.p", "e2l", "ramp", "p")
+        ),
+    );
+    let ports = [
+        port("dut.a", PortDirection::Input, 1),
+        port("dut.b", PortDirection::Input, 1),
+        port("dut.p", PortDirection::Input, 1),
+    ];
+    let nodes = ["a", "b", "p"];
+    let netlist = "At the threshold\nVa a 0 0.5\nVb b 0 0.6\n\
+                   Vp p 0 PWL(0 0 1n 0 2n 0.5 5n 0.5)\nVdrive d 0 0\nR1 d 0 1k";
+    let mut engine = from_manifest("ngspice", netlist, &toml, &ports, &nodes, options(5 * NS))
+        .unwrap_or_else(|error| panic!("the child could not start: {error}"));
+    engine.try_initialize(&[]).unwrap();
+    let volts = last_sample(&mut engine).volts;
+    assert_eq!(
+        volts[0], 0.5,
+        "the ideal source holds node a at the threshold"
+    );
+    assert!((volts[1] - 0.6).abs() < 1e-12, "{volts:?}");
+    assert_eq!(volts[2], 0.0);
+    assert_eq!(
+        engine.comparator_levels(),
+        [Logic::Zero, Logic::X, Logic::Zero]
+    );
+    // The ramp reaches 0.5 V at 2 ns and stays: never above the threshold,
+    // it is no crossing, and the receiver stays low.
+    assert!(advance_through(&mut engine, 5 * NS).is_empty());
+    assert_eq!(
+        engine.comparator_levels(),
+        [Logic::Zero, Logic::X, Logic::Zero]
+    );
+    assert_eq!(voltage(&mut engine, 2), 0.5);
+    engine.shutdown(Duration::from_secs(5)).unwrap();
+
+    // The `Drive` path's comparator gives equality to the high side: node
+    // `a` reads high at the operating point, and a comparator that re-arms
+    // its fall on the very threshold it stands on is the chatter the module
+    // docs name, so the ramp is watched alone for its crossing.
+    let spawn = |comparators: Vec<Comparator>| {
+        let mut engine = NgspiceEngine::spawn(
+            "ngspice",
+            netlist,
+            drive(0.0),
+            comparators,
+            &["a".to_owned(), "b".to_owned(), "p".to_owned()],
+            options(5 * NS),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        engine.try_initialize(&[Logic::Zero]).unwrap();
+        engine
+    };
+    let engine = spawn(vec![comparator("a", 0.5, 0.5)]);
+    assert_eq!(engine.comparator_levels(), [Logic::One]);
+    engine.shutdown(Duration::from_secs(5)).unwrap();
+    let mut engine = spawn(vec![comparator("p", 0.5, 0.5)]);
+    assert_eq!(engine.comparator_levels(), [Logic::Zero]);
+    let step = engine.try_advance(0, 5 * NS).unwrap();
+    assert_eq!(step.crossings.len(), 1);
+    assert!(
+        (step.reached_fs as f64 - 2.0 * NS as f64).abs() <= TIME_TOLERANCE_FS,
+        "the comparator's crossing lands at {} fs",
+        step.reached_fs
+    );
+    assert_eq!(engine.comparator_levels(), [Logic::One]);
+    engine.shutdown(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn a_strict_rise_lands_after_equality_for_either_horizon() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let toml = document(
+        &receiver_toml("cmp", 0.5, 0.5),
+        &binding_toml("dut.q", "e2l", "cmp", "p"),
+    );
+    for first_horizon in [1000, 1001, 2000] {
+        let mut engine = from_manifest(
+            "ngspice",
+            "Ascending ramp\nVp p 0 PWL(0 0 2p 1)",
+            &toml,
+            &[port("dut.q", PortDirection::Input, 1)],
+            &["p"],
+            Options {
+                max_step_fs: 5,
+                ..options(2000)
+            },
+        )
+        .unwrap();
+        engine.try_initialize(&[]).unwrap();
+        let mut step = engine.try_advance(0, first_horizon).unwrap();
+        if first_horizon == 1000 {
+            assert_eq!(step.reached_fs, 1000);
+            assert!(step.crossings.is_empty());
+            assert_eq!(voltage(&mut engine, 0), 0.5);
+            assert_eq!(engine.comparator_levels(), [Logic::Zero]);
+            step = engine.try_advance(1000, 2000).unwrap();
+        }
+        assert_eq!(step.reached_fs, 1001, "first horizon {first_horizon}");
+        assert_eq!(step.crossings.len(), 1);
+        assert_eq!(step.crossings[0].comparator, 0);
+        assert!(voltage(&mut engine, 0) > 0.5);
+        assert_eq!(engine.comparator_levels(), [Logic::One]);
+    }
+}
+
+#[test]
+fn a_strict_rise_is_checked_against_the_replayed_solution() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let toml = document(
+        &receiver_toml("cmp", 0.5, 0.5),
+        &binding_toml("dut.q", "e2l", "cmp", "p"),
+    );
+    // v(p) = (t / 1 ps)^2. A secant interpolation on this convex ramp
+    // underestimates the crossing time. The first tick above 0.5 V is 708 fs.
+    let mut engine = from_manifest(
+        "ngspice",
+        "Quadratic ramp\nBp p 0 V=(time*1e12)^2",
+        &toml,
+        &[port("dut.q", PortDirection::Input, 1)],
+        &["p"],
+        Options {
+            max_step_fs: 100,
+            ..options(2000)
+        },
+    )
+    .unwrap();
+    engine.try_initialize(&[]).unwrap();
+    let step = engine.try_advance(0, 2000).unwrap();
+    assert_eq!(step.reached_fs, 708);
+    assert_eq!(step.crossings.len(), 1);
+    assert!(voltage(&mut engine, 0) > 0.5);
+    assert_eq!(engine.comparator_levels(), [Logic::One]);
+    assert!(engine.statistics().replays > 1);
 }

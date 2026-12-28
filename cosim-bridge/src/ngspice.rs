@@ -85,7 +85,7 @@ use crate::scheduler::{commit_tick, AnalogEngine, AnalogResult, AnalogStep, Cros
 use crate::trace::{AnalogProbe, Quantity};
 use std::collections::VecDeque;
 use std::fmt;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -97,6 +97,8 @@ const DIAGNOSIS_LINES: usize = 12;
 /// Lines of the child's standard error kept: a diagnosis and the output
 /// before it.
 const OUTPUT_TAIL_LINES: usize = 36;
+/// Bytes of an unterminated line a timeout carries.
+const PARTIAL_BYTES: usize = 512;
 /// What the child's output says when its solver could not go on.
 const SOLVER_FAILURES: [&str; 6] = [
     "converg",
@@ -194,6 +196,9 @@ pub enum Error {
         command: String,
         /// The wait that elapsed.
         timeout: Duration,
+        /// What the child emitted during the exchange: the last lines of
+        /// each stream and any unterminated line of its standard output.
+        context: String,
     },
     /// The child left without answering. The context holds its exit status
     /// when it has one and what it emitted during the exchange it left in,
@@ -257,9 +262,14 @@ impl fmt::Display for Error {
                 f,
                 "the horizon {until_fs} fs lies past the child's analysis end at {stop_fs} fs"
             ),
-            Self::Timeout { command, timeout } => {
-                write!(f, "the child did not answer `{command}` within {timeout:?}")
-            }
+            Self::Timeout {
+                command,
+                timeout,
+                context,
+            } => write!(
+                f,
+                "the child did not answer `{command}` within {timeout:?}; {context}"
+            ),
             Self::Exited { context } => write!(f, "the child left: {context}"),
             Self::Protocol { message } => {
                 write!(f, "the child answered out of protocol: {message}")
@@ -396,6 +406,8 @@ pub struct NgspiceEngine {
     child: Child,
     stdin: ChildStdin,
     lines: Receiver<String>,
+    /// The bytes of standard output after the last newline.
+    partial: Arc<Mutex<Vec<u8>>>,
     error_tail: Arc<Mutex<VecDeque<String>>>,
     error_lines: Arc<Mutex<u64>>,
     options: Options,
@@ -511,18 +523,34 @@ impl NgspiceEngine {
                 message: error.to_string(),
             })?;
         let stdin = child.stdin.take().expect("stdin is piped");
-        let lines = spawn_reader(child.stdout.take().expect("stdout is piped"), None, None);
+        let partial = Arc::new(Mutex::new(Vec::new()));
+        let (sender, lines) = std::sync::mpsc::channel();
+        spawn_reader(
+            child.stdout.take().expect("stdout is piped"),
+            partial.clone(),
+            move |line| sender.send(line).is_ok(),
+        );
         let error_tail = Arc::new(Mutex::new(VecDeque::new()));
         let error_lines = Arc::new(Mutex::new(0));
+        let (tail, count) = (error_tail.clone(), error_lines.clone());
         spawn_reader(
             child.stderr.take().expect("stderr is piped"),
-            Some(error_tail.clone()),
-            Some(error_lines.clone()),
+            Arc::default(),
+            move |line| {
+                let mut tail = tail.lock().expect("error tail");
+                if tail.len() == OUTPUT_TAIL_LINES {
+                    tail.pop_front();
+                }
+                tail.push_back(line);
+                *count.lock().expect("error count") += 1;
+                true
+            },
         );
         let mut engine = Self {
             child,
             stdin,
             lines,
+            partial,
             error_tail,
             error_lines,
             min_interval_fs: min_interval_fs(options.max_step_fs),
@@ -642,12 +670,15 @@ impl NgspiceEngine {
         let mut lines = Vec::new();
         loop {
             match self.lines.recv_timeout(self.options.timeout) {
-                Ok(line) if line == sentinel => return Ok(lines),
-                Ok(line) => lines.push(line),
+                Ok(line) => match strip_prompts(&line) {
+                    answer if answer == sentinel => return Ok(lines),
+                    answer => lines.push(answer.to_owned()),
+                },
                 Err(RecvTimeoutError::Timeout) => {
                     return Err(Error::Timeout {
                         command,
                         timeout: self.options.timeout,
+                        context: self.unanswered(&lines, since),
                     })
                 }
                 Err(RecvTimeoutError::Disconnected) => {
@@ -656,6 +687,21 @@ impl NgspiceEngine {
                 }
             }
         }
+    }
+
+    /// What the child did emit in an exchange it never finished, bounded
+    /// to [`DIAGNOSIS_LINES`] of each stream.
+    fn unanswered(&self, lines: &[String], since: u64) -> String {
+        let stdout = lines[lines.len().saturating_sub(DIAGNOSIS_LINES)..].join("\n");
+        let partial = self.partial.lock().expect("partial line");
+        let partial = &partial[partial.len().saturating_sub(PARTIAL_BYTES)..];
+        let stderr = self.output_since(since);
+        let stderr = stderr.lines().collect::<Vec<_>>();
+        let stderr = stderr[stderr.len().saturating_sub(DIAGNOSIS_LINES)..].join("\n");
+        format!(
+            "stdout:\n{stdout}\nunterminated stdout: {:?}\nstderr:\n{stderr}",
+            String::from_utf8_lossy(partial)
+        )
     }
 
     /// The child's exit status when it has one, and the output it emitted
@@ -950,31 +996,47 @@ impl NgspiceEngine {
     }
 }
 
+/// Read `stream` to its end on a thread of its own, handing each line to
+/// `deliver` until it declines. The bytes of a line still waiting for its
+/// newline are held in `partial`, where a timeout can report them.
 fn spawn_reader<R: io::Read + Send + 'static>(
-    stream: R,
-    tail: Option<Arc<Mutex<VecDeque<String>>>>,
-    counter: Option<Arc<Mutex<u64>>>,
-) -> Receiver<String> {
-    let (sender, lines) = std::sync::mpsc::channel();
+    mut stream: R,
+    partial: Arc<Mutex<Vec<u8>>>,
+    mut deliver: impl FnMut(String) -> bool + Send + 'static,
+) {
     std::thread::spawn(move || {
-        for line in BufReader::new(stream).lines().map_while(Result::ok) {
-            if let Some(tail) = &tail {
-                let mut tail = tail.lock().expect("error tail");
-                if tail.len() == OUTPUT_TAIL_LINES {
-                    tail.pop_front();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let read = match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let mut pending = partial.lock().expect("partial line");
+            for &byte in &chunk[..read] {
+                if byte != b'\n' {
+                    pending.push(byte);
+                } else if !deliver(String::from_utf8_lossy(&std::mem::take(&mut *pending)).into()) {
+                    return;
                 }
-                tail.push_back(line);
-                *counter
-                    .as_ref()
-                    .expect("error count")
-                    .lock()
-                    .expect("error count") += 1;
-            } else if sender.send(line).is_err() {
-                break;
             }
         }
     });
-    lines
+}
+
+/// The line without the prompts (`ngspice 12 -> `) the child put before it.
+fn strip_prompts(mut line: &str) -> &str {
+    while let Some((number, rest)) = line
+        .strip_prefix("ngspice ")
+        .and_then(|rest| rest.split_once(" -> "))
+    {
+        if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            break;
+        }
+        line = rest;
+    }
+    line
 }
 
 /// Whether the line is one the engine owns: an analysis or a control block.
@@ -1203,5 +1265,19 @@ impl AnalogEngine for NgspiceEngine {
 
     fn restore(&mut self, _: ()) {
         unreachable!("the conservative engine never offers a checkpoint");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_prompts;
+
+    #[test]
+    fn prompts_are_stripped_from_an_answer_and_not_from_its_echo() {
+        assert_eq!(strip_prompts("@@3"), "@@3");
+        assert_eq!(strip_prompts("ngspice 84 -> @@3"), "@@3");
+        assert_eq!(strip_prompts("ngspice 1 -> ngspice 2 -> @@3"), "@@3");
+        assert_eq!(strip_prompts("ngspice 84 -> echo @@3"), "echo @@3");
+        assert_eq!(strip_prompts("ngspice-47 done"), "ngspice-47 done");
     }
 }

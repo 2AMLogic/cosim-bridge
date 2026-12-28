@@ -77,7 +77,7 @@ const RESISTANCE_OHM: f64 = 1.0e3;
 const MAX_STEP_FS: u64 = 5_000;
 const VOLTAGE_TOLERANCE_V: f64 = 1.0e-5;
 const TIME_TOLERANCE_FS: f64 = 1_000.0;
-const TIMEOUT: Duration = Duration::from_secs(120);
+const TIMEOUT: Duration = Duration::from_secs(30);
 const REQUIRE_NGSPICE: &str = "COSIM_BRIDGE_REQUIRE_NGSPICE";
 const PINNED_ORACLE: &str = "ngspice-47";
 
@@ -795,4 +795,38 @@ fn min_interval_follows_the_maximum_step() {
     assert_eq!(cosim_bridge::ngspice::min_interval_fs(10_000), 2);
     assert_eq!(cosim_bridge::ngspice::min_interval_fs(5_000), 1);
     assert_eq!(cosim_bridge::ngspice::min_interval_fs(1), 1);
+}
+
+/// A child that stops answering is reported with what it did emit, the line
+/// it never ended included.
+#[cfg(unix)]
+#[test]
+fn a_timeout_carries_what_the_child_emitted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mute-ngspice.sh");
+    fs::write(
+        &script,
+        "#!/bin/sh\necho banner\necho trouble >&2\nprintf 'ngspice 1 -> '\nexec sleep 30\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let error = NgspiceEngine::spawn(
+        script.to_str().unwrap(),
+        &deck(0.0, 1.0e-12),
+        drive(0.5),
+        vec![],
+        &[],
+        Options {
+            timeout: Duration::from_secs(2),
+            ..options(5_000_000)
+        },
+    )
+    .unwrap_err();
+    let Error::Timeout { context, .. } = &error else {
+        panic!("{error}");
+    };
+    for emitted in ["banner", "trouble", "ngspice 1 -> "] {
+        assert!(context.contains(emitted), "{error}");
+    }
 }

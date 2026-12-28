@@ -117,13 +117,12 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    cannot be pushed straight to `$DEFAULT`, and the only way out by hand is to
    cherry-pick it onto a fresh branch off `origin/$DEFAULT`, open a PR, and
    reset local `$DEFAULT` afterwards (repo#530). That is why step 4 selected
-   the checkout *before* the update ran: on the `tooling` shape the updater,
-   the footprint snapshot and the commit all happen in the worktree — for
-   Loom, in the `--output` staging worktree its resync wrote into, whose
-   commit the block below fast-forwards onto the tooling branch — so neither
-   local `$DEFAULT` nor the feature branch the run started on is ever written
-   to, and for Loom nor is the primary checkout. Exactly one of the three
-   blocks below fires, keyed on `$LAND_SHAPE`:
+   the checkout *before* the update ran: on the `tooling` shape every commit
+   is made in a detached checkout based on the preview. Loom supplies that
+   checkout through `--output`. For direct installers the block copies the
+   staged tree into a disposable worktree before committing. Git locks the
+   landing index, HEAD and branch before publishing the update.
+   Choose the block for `$LAND_SHAPE`.
 
    ```bash
    MSG="chore(tooling): update <tool> <old>→<new>"
@@ -194,7 +193,7 @@ if [ "$LAND_SHAPE" = "tooling" ]; then
   # `-c status.showUntrackedFiles=normal` keeps that refusal honest: the
   # remove's own clean check honours the operator's `no` setting, and would
   # delete an untracked file it no longer lists (repo#1616).
-  if [ ! -s /tmp/update-tools-changed.txt ]; then
+  if [ -z "${LANDED_COMMIT:-}" ] && [ ! -s /tmp/update-tools-changed.txt ]; then
     if [ "$APPLY" != "$LAND" ]; then
       git -C "$LAND" -c status.showUntrackedFiles=normal worktree remove "$APPLY" \
         || { echo "ERROR: nothing to commit, but the staging worktree at $APPLY is not clean and was kept — inspect it (git -C $APPLY status --untracked-files=all) before removing it." >&2; exit 1; }
@@ -202,85 +201,127 @@ if [ "$LAND_SHAPE" = "tooling" ]; then
     fi
     echo "already current — the updater changed nothing in $APPLY; nothing to commit."
   else
-    # $APPLY, not $LAND: Loom's update was written into its --output staging
-    # worktree; every other tool's into $LAND itself ($APPLY = $LAND there).
-    # A refused commit STOPS the run (repo#1614): the update is intact in
-    # $APPLY's index, and nothing below may remove that checkout.
-    git -C "$APPLY" commit -m "$MSG" \
-      || { echo "ERROR: the commit was refused. The update is staged, intact, in $APPLY — fix the cause, then re-run this block; the paths are still staged there. Nothing was removed." >&2; exit 1; }
-    if [ "$APPLY" != "$LAND" ]; then
-      # Keep the update in its staging checkout until Git confirms the ref write.
+    if [ -z "${LANDED_COMMIT:-}" ]; then
+      # Copy a direct install into a detached checkout so commit hooks can
+      # run without writing through the landing checkout's HEAD.
+      if [ "$APPLY" = "$LAND" ]; then
+        DIRECT_TREE=$(git -C "$LAND" write-tree) || exit 1
+        STAGING_ROOT=$(mktemp -d /tmp/update-tools-direct-XXXXXXXX) || exit 1
+        APPLY="$STAGING_ROOT/worktree"
+        git -C "$LAND" worktree add --detach --no-checkout "$APPLY" "$LAND_BASE" || exit 1
+        git -C "$APPLY" restore --source="$DIRECT_TREE" --staged --worktree -- :/ || exit 1
+      fi
+      [ "$(git -C "$APPLY" rev-parse --verify HEAD)" = "$LAND_BASE" ] &&
+        [ "$(git -C "$APPLY" rev-parse --abbrev-ref HEAD)" = HEAD ] ||
+        { echo "ERROR: inspect the staging checkout at $APPLY. Expected detached HEAD at $LAND_BASE." >&2; exit 1; }
+      git -C "$APPLY" commit -m "$MSG" \
+        || { echo "ERROR: commit refused in $APPLY. Inspect the staged update there before retrying." >&2; exit 1; }
       LANDED_COMMIT=$(git -C "$APPLY" rev-parse --verify 'HEAD^{commit}') || exit 1
-      if ! python3 - "$LAND" "$BRANCH" "$LAND_BASE" "$LANDED_COMMIT" "$MSG" <<'PY'
+    fi
+
+    # Retry enters here with the retained commit. Verify the same checkout
+    # before publishing its commit or removing the worktree.
+    [ "$APPLY" != "$LAND" ] &&
+      [ "$(git -C "$APPLY" rev-parse --abbrev-ref HEAD)" = HEAD ] &&
+      [ "$(git -C "$APPLY" rev-parse --verify HEAD)" = "$LANDED_COMMIT" ] ||
+      { echo "ERROR: check the retained checkout and commit before retrying." >&2; exit 1; }
+    if ! python3 - "$LAND" "$BRANCH" "$LAND_BASE" "$LANDED_COMMIT" "$MSG" "${DIRECT_TREE:-}" <<'PY'
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-land, branch, base, update, message = sys.argv[1:]
+land, branch, base, update, message, direct_tree = sys.argv[1:]
 git = ["git", "-C", land]
-parents = subprocess.check_output(git + ["show", "-s", "--format=%P", update], text=True).strip()
-if not base or parents != base:
+
+def output(*args):
+    return subprocess.check_output(git + list(args), text=True).rstrip("\n")
+
+if not base or output("show", "-s", "--format=%P", update) != base:
     sys.exit("The staged commit must have the reviewed base as its only parent.")
 
-# prepare locks HEAD and its referent at the expected old commit. Closing
-# stdin before commit aborts the transaction, including on a branch mismatch.
-with subprocess.Popen(git + ["update-ref", "-m", message, "--stdin"],
-                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as refs:
-    def command(request, expected):
-        refs.stdin.write(request + "\n")
-        refs.stdin.flush()
-        if refs.stdout.readline().strip() != expected:
-            sys.exit("Git refused the ref transaction.")
+# A checkout writes its index and files before attempting to lock HEAD.
+# Reserve the real index first and let Git work on a private copy under
+# that lock. Only the owner of the lock can publish or discard the copy.
+index = Path(output("rev-parse", "--path-format=absolute", "--git-path", "index"))
+lock = index.with_name(index.name + ".lock")
+pending = lock.open("xb")
+try:
+    with pending, index.open("rb") as original:
+        shutil.copyfileobj(original, pending)
+    env = dict(os.environ, GIT_INDEX_FILE=str(lock))
 
-    command("start", "start: ok")
-    command(f"update HEAD {update} {base}\nprepare", "prepare: ok")
-    current = subprocess.run(git + ["symbolic-ref", "-q", "HEAD"], stdout=subprocess.PIPE, text=True)
-    if current.returncode or current.stdout.strip() != f"refs/heads/{branch}":
-        sys.exit(f"The landing checkout is no longer on {branch}.")
+    # Closing stdin before commit aborts the prepared HEAD update.
+    with subprocess.Popen(git + ["update-ref", "-m", message, "--stdin"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as refs:
+        def command(request, expected):
+            refs.stdin.write(request + "\n")
+            refs.stdin.flush()
+            if refs.stdout.readline().strip() != expected:
+                sys.exit("Git refused the ref transaction.")
 
-    # Use merge's dirty/ignored-file checks. Squash updates the index and
-    # files while leaving the branch write to the prepared transaction.
-    path = subprocess.check_output(git + ["rev-parse", "--git-path", "SQUASH_MSG"], text=True).rstrip("\n")
-    draft = Path(land) / path
-    if draft.exists() or draft.is_symlink():
-        sys.exit("Finish the existing squash before landing.")
-    merge = subprocess.run(
-        git + ["merge", "--squash", "--ff-only", "--no-autostash", "--no-overwrite-ignore", update],
-        stdin=subprocess.DEVNULL,
-    )
-    if merge.returncode:
-        sys.exit(merge.returncode)
-    draft.unlink()
-    command("commit", "commit: ok")
+        command("start", "start: ok")
+        command(f"update HEAD {update} {base}\nprepare", "prepare: ok")
+        if output("symbolic-ref", "-q", "HEAD") != f"refs/heads/{branch}":
+            sys.exit(f"The landing checkout is no longer on {branch}.")
+
+        # Direct installs already have the exact update staged.
+        # Two-tree checkout protects tracked edits but can overwrite
+        # ignored files. Check every new destination before writing.
+        tree = output("rev-parse", update + "^{tree}")
+        staged = subprocess.check_output(git + ["write-tree"], env=env, text=True).strip()
+        if direct_tree and (staged != direct_tree or tree != direct_tree):
+            sys.exit("The direct update index changed. Inspect both checkouts.")
+        if staged != tree:
+            added = subprocess.check_output(git + [
+                "diff", "--no-renames", "--diff-filter=A", "--name-only", "-z", base, update
+            ])
+            for name in os.fsdecode(added).split("\0"):
+                if name and os.path.lexists(os.path.join(land, name)):
+                    sys.exit(f"Move the existing path aside first: {name}")
+            subprocess.run(git + ["read-tree", "-m", "-u", base, update],
+                           env=env, check=True, stdin=subprocess.DEVNULL)
+        command("commit", "commit: ok")
+        os.replace(lock, index)
+except BaseException:
+    lock.unlink(missing_ok=True)
+    raise
 PY
-      then
-        echo "ERROR: '$BRANCH' refused the fast-forward. The update commit is in $APPLY (git -C \"$APPLY\" show --stat HEAD)." >&2
-        echo "After restoring '$BRANCH' at $LAND_BASE and resolving any overlap, use this guarded block to retry the merge (keep --no-autostash --no-overwrite-ignore)." >&2
-        exit 1
-      fi
-      # A PLAIN remove: the worktree is clean once its commit is on the branch.
-      # Never --force here — that is what discarded a refused commit.
-      # -c status.showUntrackedFiles=normal: the remove's clean check must
-      # see a hook's untracked leftover that an operator's `no` setting hides.
-      git -C "$LAND" -c status.showUntrackedFiles=normal worktree remove "$APPLY" \
-        || { echo "ERROR: the update landed on '$BRANCH', but the staging worktree at $APPLY could not be removed — it holds uncommitted changes. Look at what it holds (git -C $APPLY status --untracked-files=all) before removing it by hand: a plain worktree remove succeeds once it is clean, and --force would discard whatever is there." >&2; exit 1; }
-      rmdir "$(dirname "$APPLY")" 2>/dev/null || true
+    then
+      echo "ERROR: inspect $LAND and the retained update at $APPLY. Restore '$BRANCH' at $LAND_BASE and resolve any overlap before retrying." >&2
+      echo "Retained checkout: $APPLY" >&2
+      echo "Retained commit: $LANDED_COMMIT" >&2
+      echo "Direct tree: ${DIRECT_TREE:-}" >&2
+      exit 1
     fi
+    # A PLAIN remove: the worktree is clean once its commit is on the branch.
+    # Never --force here — that is what discarded a refused commit.
+    # -c status.showUntrackedFiles=normal: the remove's clean check must
+    # see a hook's untracked leftover that an operator's `no` setting hides.
+    git -C "$LAND" -c status.showUntrackedFiles=normal worktree remove "$APPLY" \
+      || { echo "ERROR: the update landed on '$BRANCH', but the staging worktree at $APPLY could not be removed — it holds uncommitted changes. Look at what it holds (git -C $APPLY status --untracked-files=all) before removing it by hand: a plain worktree remove succeeds once it is clean, and --force would discard whatever is there." >&2; exit 1; }
+    rmdir "$(dirname "$APPLY")" 2>/dev/null || true
     echo "Landed on '$BRANCH' in $LAND instead of '$CUR' ($PROTECTION_SOURCE)."
   fi
 fi
 ```
 
-   The fast-forward requires the tooling branch and commit selected before
-   preview. It also refuses an overlapping uncommitted edit — or an
-   untracked file, an *ignored* one included — on a path the update also
-   changes (repo#1614, repo#1616). On refusal, inspect the retained commit
-   with `git -C "$APPLY" show --stat HEAD`. Use `git -C "$APPLY" status --untracked-files=all`
-   and `git -C "$LAND" status --untracked-files=all` to see local edits. If the branch or base
-   changed, preview again before landing on the new destination. For an
-   overlapping edit, commit or stash it, or move the ignored file aside,
-   then retry the fast-forward block with the original branch, base and staged
-   commit. Remove the staging worktree only after the update has landed.
+   **Retry a retained commit.** Inspect the update with
+   `git -C "$APPLY" show --stat HEAD`. Check each checkout with
+   `git -C "$APPLY" status --untracked-files=all` and
+   `git -C "$LAND" status --untracked-files=all`. Move overlapping edits aside
+   and return to the original branch at the reviewed base. A different branch
+   or base requires a fresh preview. Keep the original `$LAND`, `$BRANCH`,
+   `$LAND_BASE`, `$MSG` and tooling settings. Copy the values printed on refusal
+   below, then rerun **only** the tooling block above. It skips commit creation
+   and repeats the parent, branch, index and file checks.
+
+   ```bash
+   APPLY="<retained checkout>"
+   LANDED_COMMIT="<full retained commit ID>"
+   DIRECT_TREE="<direct tree ID or empty string for Loom>"
+   ```
 
    Fast-forward-merging into local `$DEFAULT` here would be worse than useless
    — the commit would exist only where the operator cannot push it, and
@@ -307,7 +348,7 @@ fi
    repeal of the rule. Rule 5's prohibition on pushing `$DEFAULT` itself is
    unchanged: nothing in this path ever pushes `$DEFAULT`, protected or not.
 
-4. **Report** the resulting commit (for a staged Loom landing, use the saved
+4. **Report** the resulting commit (for a tooling landing, use the saved
    `$LANDED_COMMIT`; otherwise use `git -C "$LAND" log --oneline -1`), the
    flagged-set outcome from item 2, which `$LAND_SHAPE` was taken and why
    (`default` / `feature` / `tooling` — on `tooling`, quote

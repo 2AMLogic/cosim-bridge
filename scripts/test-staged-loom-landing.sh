@@ -47,60 +47,116 @@ run_case() (
 
   export LAND_SHAPE=tooling BRANCH=tooling/update-loom LAND="$case_dir/landing"
   export CUR=feature/topic MSG="stage a Loom update" PROTECTION_SOURCE=fixture
-  git -C "$repo" worktree add -qb "$BRANCH" "$LAND" "$base"
-  # Run the published staging setup; keep all its scratch files in the fixture.
-  setup=${setup//<tool-root>/.loom}
+  if [[ $scenario == locked ]]; then
+    git -C "$repo" switch -q main
+    echo different > "$repo/different-file"
+    git -C "$repo" add different-file
+    git -C "$repo" commit -qm different
+    git -C "$repo" switch -q feature/topic
+  fi
+  main_tip=$(git -C "$repo" rev-parse main)
+  # Run the published preview setup with scratch files inside the fixture.
+  if [[ $scenario == direct-* ]]; then
+    setup=${setup//<tool-root>/.claude\/skills\/repo}
+    BRANCH=tooling/update-repo-skills
+    MSG="update Repo Skills"
+  else
+    setup=${setup//<tool-root>/.loom}
+  fi
   setup=${setup//\/tmp\/update-tools-loom-/$case_dir\/stage-}
+  git -C "$repo" worktree add -qb "$BRANCH" "$LAND" "$base"
+  APPLY="$LAND"
   # shellcheck source=/dev/null
   source /dev/stdin <<< "$setup"
   export APPLY LAND_BASE
   [[ "$LAND_BASE" == "$base" ]]
-  [[ "${RESYNC[*]:1}" == "--output $APPLY --base $base" ]]
-  git -C "$repo" worktree add --detach -q "$APPLY" "$LAND_BASE"
+  if [[ $scenario == direct-* ]]; then
+    [[ "$APPLY" == "$LAND" ]]
+  else
+    [[ "${RESYNC[*]:1}" == "--output $APPLY --base $base" ]]
+    git -C "$repo" worktree add --detach -q "$APPLY" "$LAND_BASE"
+  fi
   echo updated > "$APPLY/payload"
   echo installed > "$APPLY/ignored-file"
   git -C "$APPLY" add -f payload ignored-file
   printf '%s\n' payload ignored-file > "$case_dir/changed"
 
   case "$scenario" in
-    switch) git -C "$LAND" switch -q main ;;  # identical OID, different branch
+    switch|direct-switch) git -C "$LAND" switch -q main ;;  # identical OID, different branch
     detach) git -C "$LAND" switch --detach -q "$base" ;;
+    direct-index)
+      mkdir "$case_dir/hooks"
+      git -C "$repo" config core.hooksPath "$case_dir/hooks"
+      cat > "$case_dir/hooks/post-commit" <<'HOOK'
+#!/bin/sh
+unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE
+echo local > "$LAND/notes"
+git -C "$LAND" add notes
+HOOK
+      chmod +x "$case_dir/hooks/post-commit" ;;
+    direct-rewind) git -C "$LAND" update-ref HEAD HEAD^ "$base" ;;
     rewind) git -C "$LAND" reset -q --keep HEAD^ ;;  # still fast-forwardable
     overlap)
       git -C "$LAND" config merge.autoStash true
       echo local > "$LAND/payload" ;;
+    busy)
+      index_lock=$(git -C "$LAND" rev-parse --path-format=absolute --git-path index).lock
+      echo occupied > "$index_lock" ;;
     ignored) echo local > "$LAND/ignored-file" ;;
     locked)
-      # Try changing HEAD after merge has updated the files, before the ref
-      # transaction commits. A check performed only before merge misses this.
-      export LOCK_RESULT="$case_dir/switch-result"
-      git -C "$repo" config core.hooksPath "$case_dir/hooks"
-      mkdir "$case_dir/hooks"
-      cat > "$case_dir/hooks/post-merge" <<'HOOK'
+      # Inject an ordinary checkout between the file update and ref commit.
+      # Run it as an independent process using the real worktree index.
+      export LOCK_RESULT="$case_dir/switch-result" REAL_GIT
+      REAL_GIT=$(command -v git)
+      mkdir "$case_dir/bin"
+      cat > "$case_dir/bin/git" <<'WRAPPER'
 #!/bin/sh
-if git symbolic-ref HEAD refs/heads/main; then
-  echo switched > "$LOCK_RESULT"
-else
-  echo refused > "$LOCK_RESULT"
+if [ "$3" = read-tree ]; then
+  "$REAL_GIT" "$@" || exit 1
+  unset GIT_INDEX_FILE
+  if "$REAL_GIT" -C "$LAND" switch main; then
+    echo switched > "$LOCK_RESULT"
+  else
+    echo refused > "$LOCK_RESULT"
+  fi
+  exit 0
 fi
-HOOK
-      chmod +x "$case_dir/hooks/post-merge"
+exec "$REAL_GIT" "$@"
+WRAPPER
+      chmod +x "$case_dir/bin/git"
+      export PATH="$case_dir/bin:$PATH"
       ;;
     success) echo local > "$LAND/notes" ;;
+    staged)
+      echo local > "$LAND/notes"
+      git -C "$LAND" add notes
+      echo extra >> "$LAND/notes" ;;
   esac
+  before_notes=$(cat "$LAND/notes")
+  before=$(git -C "$LAND" status --porcelain)
   expected=$(git -C "$repo" rev-parse "$BRANCH")
   recipe=${landing//\/tmp\/update-tools-changed.txt/$case_dir\/changed}
+  recipe=${recipe//\/tmp\/update-tools-direct-/$case_dir\/direct-}
   status=0
   bash -c "$recipe" > "$case_dir/transcript" 2>&1 || status=$?
-  [[ "$(git -C "$repo" rev-parse main)" == "$base" ]]
+  [[ "$(git -C "$repo" rev-parse main)" == "$main_tip" ]]
   [[ "$(git -C "$repo" rev-parse feature/topic)" == "$base" ]]
-  if [[ "$scenario" == success || "$scenario" == locked ]]; then
-    [[ $status == 0 && ! -e "$APPLY" ]]
+  if [[ $scenario == success || $scenario == staged || $scenario == direct-success || $scenario == locked ]]; then
+    [[ $status == 0 ]] || { cat "$case_dir/transcript"; exit 1; }
+    [[ -d "$LAND" ]]
+    if git -C "$repo" worktree list --porcelain | grep -q '^detached$'; then exit 1; fi
     [[ "$(git -C "$repo" rev-parse "$BRANCH^")" == "$base" ]]
     [[ "$(cat "$LAND/payload")" == updated ]]
     [[ "$(git -C "$LAND" symbolic-ref --short HEAD)" == "$BRANCH" ]]
     if [[ "$scenario" == locked ]]; then
       [[ "$(cat "$LOCK_RESULT")" == refused ]]
+      [[ ! -e "$LAND/different-file" ]]
+      [[ -z "$(git -C "$LAND" status --porcelain)" ]]
+    elif [[ $scenario == staged ]]; then
+      [[ "$(git -C "$LAND" show :notes)" == local ]]
+      [[ "$(cat "$LAND/notes")" == "$before_notes" ]]
+      [[ "$(git -C "$LAND" status --porcelain)" == "$before" ]]
+    elif [[ $scenario == direct-success ]]; then
       [[ -z "$(git -C "$LAND" status --porcelain)" ]]
     else
       [[ "$(cat "$LAND/notes")" == local ]]
@@ -110,18 +166,45 @@ HOOK
     [[ $status != 0 && -d "$APPLY" ]]
     ! grep -q "Landed on" "$case_dir/transcript" || exit 1
     [[ "$(git -C "$repo" rev-parse "$BRANCH")" == "$expected" ]]
+    if [[ $scenario == direct-* ]]; then
+      [[ "$(git -C "$LAND" show :payload)" == updated ]]
+      APPLY=$(sed -n 's/^Retained checkout: //p' "$case_dir/transcript")
+      DIRECT_TREE=$(sed -n 's/^Direct tree: //p' "$case_dir/transcript")
+      [[ -n "$DIRECT_TREE" ]]
+    fi
+    LANDED_COMMIT=$(sed -n 's/^Retained commit: //p' "$case_dir/transcript")
+    [[ "$(git -C "$APPLY" rev-parse HEAD)" == "$LANDED_COMMIT" ]]
     [[ "$(git -C "$APPLY" rev-parse HEAD^)" == "$base" ]]
     [[ "$(git -C "$APPLY" show HEAD:payload)" == updated ]]
     [[ "$(git -C "$APPLY" show HEAD:ignored-file)" == installed ]]
     case "$scenario" in
+      busy) [[ "$(cat "$index_lock")" == occupied ]] ;;
       ignored) [[ "$(cat "$LAND/ignored-file")" == local ]] ;;
-      overlap) [[ "$(cat "$LAND/payload")" == local ]] ;;
+      overlap|direct-switch)
+        export LANDED_COMMIT DIRECT_TREE
+        # A retry must repeat the original guard while the refusal persists.
+        if bash -c "$recipe" >> "$case_dir/transcript" 2>&1; then exit 1; fi
+        [[ "$(git -C "$APPLY" rev-parse HEAD)" == "$LANDED_COMMIT" ]]
+        [[ "$(git -C "$repo" rev-parse "$BRANCH")" == "$expected" ]]
+        if [[ $scenario == overlap ]]; then
+          [[ "$(cat "$LAND/payload")" == local ]]
+          git -C "$LAND" restore payload
+        else
+          git -C "$LAND" switch -q "$BRANCH"
+        fi
+        bash -c "$recipe"
+        [[ "$(git -C "$repo" rev-parse "$BRANCH")" == "$LANDED_COMMIT" ]]
+        [[ ! -d "$APPLY" && "$(cat "$LAND/payload")" == updated ]]
+        [[ -z "$(git -C "$LAND" status --porcelain)" ]] ;;
+      direct-index) [[ "$(git -C "$LAND" show :notes)" == local ]] ;;
+      direct-*) [[ "$(cat "$LAND/payload")" == updated ]] ;;
       *) [[ "$(cat "$LAND/payload")" == initial ]] ;;
     esac
   fi
   echo "PASS $scenario"
 )
 
-for scenario in switch detach rewind overlap ignored locked success; do
+for scenario in direct-switch direct-rewind direct-index direct-success \
+                switch detach rewind overlap ignored busy locked staged success; do
   run_case "$scenario"
 done

@@ -274,6 +274,16 @@ share:
 # $APPLY is the checkout the updater writes into, which step 5's snapshots,
 # staging and commit follow: $LAND for every tool but the one rebound here.
 RESYNC=("$LAND/<tool-root>/scripts/resync-installed.sh")
+if [ "$LAND_SHAPE" = "tooling" ]; then
+  # Pin every tooling update before preview, including direct installers.
+  unset LANDED_COMMIT DIRECT_TREE
+  LAND_BASE="$(git -C "$LAND" rev-parse --verify "refs/heads/$BRANCH^{commit}")" || exit 1
+  [ "$(git -C "$LAND" symbolic-ref -q HEAD)" = "refs/heads/$BRANCH" ] || exit 1
+  if [ "<tool-root>" != .loom ]; then
+    git -C "$LAND" diff --cached --quiet "$LAND_BASE" -- ||
+      { echo "Inspect the existing staged changes in $LAND before a direct install." >&2; exit 1; }
+  fi
+fi
 if [ "$LAND_SHAPE" = "tooling" ] && [ "<tool-root>" = .loom ]; then
   # Loom on the tooling shape (repo#1611). $LAND is a linked worktree here —
   # both arms of the selection block create one — and Loom's resync resolves
@@ -292,7 +302,6 @@ if [ "$LAND_SHAPE" = "tooling" ] && [ "<tool-root>" = .loom ]; then
   # run's pending staging worktree. mktemp -d reserves a unique directory
   # and leaves <dir> itself absent for --output; step 5 removes the parent
   # together with the worktree.
-  LAND_BASE="$(git -C "$LAND" rev-parse --verify "refs/heads/$BRANCH^{commit}")" || exit 1
   STAGING_ROOT="$(mktemp -d /tmp/update-tools-loom-XXXXXXXX)" \
     || { echo "ERROR: could not reserve a Loom staging directory under /tmp — stopping before any update." >&2; exit 1; }
   APPLY="$STAGING_ROOT/worktree"

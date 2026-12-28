@@ -79,11 +79,11 @@
 //!   as any operating point does, never with `uic`, which the engine's
 //!   analysis line does not carry.
 //! - One child serves one engine. A run is deterministic because the
-//!   command sequence is; [`Statistics::replay_mismatches`] counts the
-//!   replays that did not reproduce the committed values, and is zero on
-//!   the pinned release. It is a counter, not a guard: on a mismatch the
-//!   engine goes on from the replayed state and returns no error, so a
-//!   caller that needs the guarantee checks the count.
+//!   command sequence is. A replay that does not reproduce the committed
+//!   values of the watched and compared nodes bit for bit, as with a random
+//!   source in the netlist, fails with [`Error::ReplayMismatch`] before any
+//!   feedback is delivered: the coordinator has already published the
+//!   committed values.
 //! - A comparator with `low == high` can re-arm on the threshold it has just
 //!   landed on, where the solution is within the solver's error of it. A
 //!   stop that then fires at the start point advances nothing, and the
@@ -202,6 +202,25 @@ pub enum Error {
         /// The analysis end.
         stop_fs: u64,
     },
+    /// The digital outputs spell a code the drive cannot take: more than
+    /// 53 significant bits, which a voltage cannot hold exactly, or a
+    /// voltage that is not finite.
+    UnsupportedCode {
+        /// Bits from the most significant `1` down.
+        bits: usize,
+    },
+    /// A replay did not reproduce the committed solution, so the child is
+    /// not deterministic on this netlist.
+    ReplayMismatch {
+        /// The committed tick.
+        at_fs: u64,
+        /// The first node that differs.
+        node: String,
+        /// The voltage committed, as printed.
+        committed: String,
+        /// The voltage the replay gave.
+        replayed: String,
+    },
     /// The child did not take a source change: the netlist has no such
     /// voltage source, or the source does not read the value back.
     DriveRejected {
@@ -282,6 +301,20 @@ impl fmt::Display for Error {
                 f,
                 "the horizon {until_fs} fs lies past the child's analysis end at {stop_fs} fs"
             ),
+            Self::UnsupportedCode { bits } => write!(
+                f,
+                "the drive cannot take an output code of {bits} significant bits"
+            ),
+            Self::ReplayMismatch {
+                at_fs,
+                node,
+                committed,
+                replayed,
+            } => write!(
+                f,
+                "a replay to {at_fs} fs gave v({node}) = {replayed} V where {committed} V \
+                 was committed"
+            ),
             Self::DriveRejected {
                 source: name,
                 context,
@@ -327,8 +360,7 @@ pub fn min_interval_fs(max_step_fs: u64) -> u64 {
 /// after a threshold stop lies between ticks.
 #[derive(Clone, Debug)]
 struct Point {
-    /// The child's time in femtoseconds, on a tick when within
-    /// [`tick_tolerance_fs`] of one.
+    /// The child's time in femtoseconds, as printed.
     time_fs: f64,
     /// One voltage per column.
     volts: Vec<f64>,
@@ -337,18 +369,25 @@ struct Point {
 impl Point {
     /// The first tick at or after the point.
     fn tick_fs(&self) -> u64 {
-        self.time_fs.ceil() as u64
+        first_tick(self.time_fs)
     }
 
     fn is_at(&self, tick_fs: u64) -> bool {
-        self.time_fs == tick_fs as f64
+        (self.time_fs - tick_fs as f64).abs() <= readback_tolerance_fs(tick_fs as f64)
     }
 }
 
-/// How far a printed time may lie from a tick and still be on it: the
-/// rounding of the child's seconds, far below any interval it resolves.
-fn tick_tolerance_fs(time_fs: f64) -> f64 {
-    (time_fs * 1.0e-12).max(1.0e-3)
+/// How far a time may lie from a tick and still be on it: a few units in
+/// the last place, what the conversion of a requested stop to the child's
+/// seconds and back can cost. Anything further is a time of its own.
+fn readback_tolerance_fs(time_fs: f64) -> f64 {
+    4.0 * f64::EPSILON * time_fs
+}
+
+/// The first tick at or after `time_fs`, a time within
+/// [`readback_tolerance_fs`] after a tick being on it.
+fn first_tick(time_fs: f64) -> u64 {
+    commit_tick(time_fs - readback_tolerance_fs(time_fs)).unwrap_or(0)
 }
 
 /// A solution point of the child: its tick and the voltages of the
@@ -391,7 +430,7 @@ pub struct Statistics {
     /// already standing on the tick of.
     pub replays: u64,
     /// Replays that did not reproduce the values read at the committed
-    /// tick. Zero on a deterministic child.
+    /// tick, each of which ended in [`Error::ReplayMismatch`].
     pub replay_mismatches: u64,
 }
 
@@ -486,7 +525,8 @@ impl NgspiceEngine {
     /// any SPICE deck, and is not read as anything else. It holds no analysis and no control block, which
     /// the engine owns ([`Error::UnsupportedDeckLine`]). The drive names
     /// the voltage source that takes the outputs as one code; every
-    /// comparator and watched node names a node. The nodes are checked
+    /// comparator and watched node names a node. Those names are ASCII letters, digits,
+    /// `_`, `.` and `#` ([`Error::InvalidParameter`]). The nodes are checked
     /// against the circuit at the first initialisation, when the child has
     /// a point to print.
     pub fn spawn(
@@ -507,8 +547,7 @@ impl NgspiceEngine {
                 parameter: "volts_per_count and unknown_voltage",
             });
         }
-        let voltage_source = drive.source.starts_with(['v', 'V']);
-        if !voltage_source || drive.source.contains(char::is_whitespace) {
+        if !drive.source.starts_with(['v', 'V']) || !is_name(&drive.source) {
             return Err(Error::InvalidParameter {
                 parameter: "source",
             });
@@ -517,13 +556,13 @@ impl NgspiceEngine {
             let ordered = comparator.low.is_finite()
                 && comparator.high.is_finite()
                 && comparator.low <= comparator.high;
-            if !ordered || comparator.node.trim().is_empty() {
+            if !ordered || !is_name(&comparator.node) {
                 return Err(Error::InvalidParameter {
                     parameter: "comparator thresholds and nodes",
                 });
             }
         }
-        if watched.iter().any(|node| node.trim().is_empty()) {
+        if !watched.iter().all(|node| is_name(node)) {
             return Err(Error::InvalidParameter {
                 parameter: "watched nodes",
             });
@@ -704,7 +743,7 @@ impl NgspiceEngine {
         let started = Instant::now();
         let sent = format!("{batch}echo {sentinel}\n").into_bytes();
         if self.input.send(sent).is_err() {
-            return Err(self.exited("its input closed", since));
+            return Err(self.exited("its input closed", &[], since));
         }
         self.statistics.exchanges += 1;
         let mut lines = Vec::new();
@@ -729,7 +768,7 @@ impl NgspiceEngine {
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     std::thread::sleep(Duration::from_millis(20));
-                    return Err(self.exited("it stopped answering", since));
+                    return Err(self.exited("it stopped answering", &lines, since));
                 }
             }
         }
@@ -751,9 +790,10 @@ impl NgspiceEngine {
     }
 
     /// The child's exit status when it has one, and the output it emitted
-    /// since `since`, the exchange it left in: nothing, when it was taken
+    /// in the exchange it left in, `lines` of standard output and what it
+    /// wrote to standard error since `since`: nothing, when it was taken
     /// away without a word.
-    fn exited(&mut self, what: &str, since: u64) -> Error {
+    fn exited(&mut self, what: &str, lines: &[String], since: u64) -> Error {
         let status = self
             .child
             .try_wait()
@@ -761,9 +801,21 @@ impl NgspiceEngine {
             .flatten()
             .map(|status| format!("exit status {status}"))
             .unwrap_or_else(|| "no exit status yet".to_owned());
-        let context = match nonempty(self.output_since(since)) {
-            Some(output) => format!("{what}: {status}; it emitted:\n{output}"),
-            None => format!("{what}: {status}, and it emitted no diagnostic"),
+        // Prompts alone say nothing.
+        let partial =
+            String::from_utf8_lossy(&self.partial.lock().expect("partial line")).into_owned();
+        let silent = lines
+            .iter()
+            .map(String::as_str)
+            .chain([strip_prompts(&partial)])
+            .all(|line| line.trim().is_empty())
+            && self.output_since(since).trim().is_empty();
+        let context = match silent {
+            false => format!(
+                "{what}: {status}; it emitted:\n{}",
+                self.unanswered(lines, since)
+            ),
+            true => format!("{what}: {status}, and it emitted no diagnostic"),
         };
         Error::Exited { context }
     }
@@ -874,19 +926,30 @@ impl NgspiceEngine {
 
     /// The voltage the drive takes for `outputs`: `volts_per_count` times
     /// the code they spell, most significant bit first, or
-    /// `unknown_voltage` while any of them is `x` or `z`.
-    fn stamp(&self, outputs: &[Logic]) -> f64 {
+    /// `unknown_voltage` while any of them is `x` or `z`. A code the voltage
+    /// cannot hold exactly is refused ([`Error::UnsupportedCode`]).
+    fn stamp(&self, outputs: &[Logic]) -> Result<f64, Error> {
         if outputs
             .iter()
             .any(|level| matches!(level, Logic::X | Logic::Z))
         {
-            return self.drive.unknown_voltage;
+            return Ok(self.drive.unknown_voltage);
         }
-        let code = outputs.iter().fold(0u128, |code, level| match level {
-            Logic::One => 2 * code + 1,
-            _ => 2 * code,
+        let bits = outputs
+            .iter()
+            .position(|&level| level == Logic::One)
+            .map_or(0, |first| outputs.len() - first);
+        if bits > f64::MANTISSA_DIGITS as usize {
+            return Err(Error::UnsupportedCode { bits });
+        }
+        let code = outputs.iter().fold(0u64, |code, &level| {
+            2 * code + u64::from(level == Logic::One)
         });
-        self.drive.volts_per_count * code as f64
+        let volts = self.drive.volts_per_count * code as f64;
+        match volts.is_finite() {
+            true => Ok(volts),
+            false => Err(Error::UnsupportedCode { bits }),
+        }
     }
 
     /// Bring the child back to the solution it had at `now_fs`, the last
@@ -920,10 +983,21 @@ impl NgspiceEngine {
         let point = self.read_point(PointIndex::Last)?;
         match point {
             Some(point) if point.is_at(self.now_fs) => {
-                if point.volts != self.volts {
-                    self.statistics.replay_mismatches += 1;
-                }
-                Ok(())
+                let differs = point
+                    .volts
+                    .iter()
+                    .zip(&self.volts)
+                    .position(|(replayed, committed)| replayed.to_bits() != committed.to_bits());
+                let Some(column) = differs else {
+                    return Ok(());
+                };
+                self.statistics.replay_mismatches += 1;
+                Err(Error::ReplayMismatch {
+                    at_fs: self.now_fs,
+                    node: self.columns[column].clone(),
+                    committed: format!("{:e}", self.volts[column]),
+                    replayed: format!("{:e}", point.volts[column]),
+                })
             }
             Some(point) => Err(Error::Protocol {
                 message: format!(
@@ -990,8 +1064,7 @@ impl NgspiceEngine {
             // itself: a comparator at its threshold at the start is not a
             // new crossing. A crossing within the rounding of a tick is on
             // it.
-            let tick_fs = commit_tick(time_fs - tick_tolerance_fs(time_fs).min(time_fs.max(0.0)))
-                .unwrap_or(from_fs.saturating_add(1));
+            let tick_fs = first_tick(time_fs);
             ticks.push(tick_fs.max(from_fs.saturating_add(1)).min(now.tick_fs()));
         }
         let tick_fs = ticks.iter().copied().min().expect("a reached comparator");
@@ -1056,7 +1129,7 @@ impl NgspiceEngine {
         let Some(now) = self.read_point(PointIndex::Last)? else {
             return Err(self.solver_stopped());
         };
-        if now.time_fs > until_fs as f64 {
+        if now.tick_fs() > until_fs {
             return Err(Error::Protocol {
                 message: format!(
                     "asked to stop at {until_fs} fs, the child landed at {} fs",
@@ -1190,6 +1263,16 @@ fn is_owned_line(line: &str) -> bool {
     .contains(&first.as_str())
 }
 
+/// Whether a node or source name stays one argument of the child's commands:
+/// ASCII letters, digits, `_`, `.` and `#`, so that nothing in it separates,
+/// quotes, substitutes or computes.
+fn is_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.#".contains(&byte))
+}
+
 fn seconds(tick_fs: u64) -> f64 {
     tick_fs as f64 / FS_PER_SECOND
 }
@@ -1234,14 +1317,11 @@ fn parse_point(lines: &[String], columns: &[String]) -> Result<Option<Point>, Er
     let Some(time_s) = value("time")? else {
         return Ok(None);
     };
-    let mut time_fs = time_s * FS_PER_SECOND;
+    let time_fs = time_s * FS_PER_SECOND;
     if !time_fs.is_finite() || time_s < 0.0 || time_fs >= u64::MAX as f64 {
         return Err(Error::Protocol {
             message: format!("the child's time reads `{time_s}` s"),
         });
-    }
-    if (time_fs - time_fs.round()).abs() <= tick_tolerance_fs(time_fs) {
-        time_fs = time_fs.round();
     }
     let mut volts = Vec::with_capacity(columns.len());
     for column in columns {
@@ -1287,7 +1367,7 @@ impl AnalogProbe for NgspiceEngine {
 impl NgspiceEngine {
     /// [`AnalogEngine::initialize`] with its failure typed.
     pub fn try_initialize(&mut self, outputs: &[Logic]) -> Result<(), Error> {
-        let volts = self.stamp(outputs);
+        let volts = self.stamp(outputs)?;
         let batch = format!(
             "{}destroy all\ndelete all\nstop after 1\nrun\n",
             self.alter(volts)
@@ -1364,7 +1444,7 @@ impl NgspiceEngine {
                 at_fs,
             });
         }
-        let volts = self.stamp(outputs);
+        let volts = self.stamp(outputs)?;
         if self.drive.stamped == Some(volts) {
             return Ok(());
         }

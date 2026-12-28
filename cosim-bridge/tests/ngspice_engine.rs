@@ -47,6 +47,9 @@
 //! An ordinary run without `ngspice` on the path skips. With
 //! `COSIM_BRIDGE_REQUIRE_NGSPICE` set, it fails instead, as CI does.
 
+// Only the probe is used here, not the batch helpers the other oracle
+// targets share it with.
+#[allow(dead_code)]
 #[path = "common/oracle.rs"]
 mod oracle;
 
@@ -1073,8 +1076,34 @@ fn the_relaxation_oscillator_runs_live_in_ngspice() {
     Coordinator::new(CoordinatorOptions::default())
         .run_to(&mut inverter, &mut analog, STOP_FS)
         .unwrap_or_else(|error| panic!("the live run failed: {error}"));
-    let (engine, _) = analog.finish().unwrap();
+    let (engine, trace) = analog.finish().unwrap();
     assert_eq!(engine.statistics().replay_mismatches, 0);
+
+    // The first charge, from rest at tick zero. The buffer's output is
+    // unknown until 2 ns, so the drive holds 0.5 V, then ramps 1 V/ns to 1 V
+    // over 0.5 ns, and the capacitor follows each with tau = 1 us. At the
+    // first rising threshold, v = 0.6 V, the drive is 1 V, so a ramp starting
+    // `e` late reads low by at most `(1 - v) e / tau`, to which the voltage
+    // tolerance of the solver is added.
+    let tau_fs: f64 = 1.0e9;
+    let (step_fs, ramp_fs) = (2.0e6, 0.5e6);
+    let slope = 1.0e-6;
+    let at_step_v = 0.5 * (1.0 - (-step_fs / tau_fs).exp());
+    let ramp_end_v = 0.5
+        + slope * (ramp_fs - tau_fs)
+        + (at_step_v - 0.5 + slope * tau_fs) * (-ramp_fs / tau_fs).exp();
+    let (tick_fs, volts) = trace
+        .points()
+        .map(|(tick_fs, values)| (tick_fs, values[0]))
+        .find(|&(_, volts)| volts >= 0.6 - VOLTAGE_TOLERANCE_V)
+        .expect("the capacitor charges to the rising threshold");
+    let since_fs = tick_fs as f64 - step_fs - ramp_fs;
+    let expected_v = 1.0 - (1.0 - ramp_end_v) * (-since_fs / tau_fs).exp();
+    let tolerance_v = VOLTAGE_TOLERANCE_V + 0.4 * (STEP_FS as f64 + 1_000.0) / tau_fs;
+    assert!(
+        (volts - expected_v).abs() <= tolerance_v,
+        "at {tick_fs} fs v(n1) is {volts} V, the closed form's {expected_v} V"
+    );
 
     let at_ramp_start: f64 = 1.0 - 0.4 * (-2.0e-3_f64).exp();
     let at_ramp_end = 1000.0 + (at_ramp_start - 1001.0) * (-1.0e-3_f64).exp();
@@ -1094,4 +1123,153 @@ fn the_relaxation_oscillator_runs_live_in_ngspice() {
         eprintln!("live oscillator: period excess {excess_fs:.1} fs, bound {bound_fs:.1} fs");
         assert!(excess_fs.abs() <= bound_fs, "excess {excess_fs} fs");
     }
+}
+
+fn ramp(comparators: Vec<Comparator>, max_step_fs: u64, stop_fs: u64) -> NgspiceEngine {
+    let mut engine = NgspiceEngine::spawn(
+        "ngspice",
+        &format!("Ramp\nVtest out 0 PWL(0 0 {stop_fs}f 1)\nVdrive d 0 0\nR1 d 0 1k"),
+        drive(0.0),
+        comparators,
+        &["out".to_owned()],
+        Options {
+            max_step_fs,
+            ..options(stop_fs)
+        },
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    engine.try_initialize(&[Logic::Zero]).unwrap();
+    engine
+}
+
+/// A crossing half a thousandth of a femtosecond after a tick belongs to the
+/// next one, however close.
+#[test]
+fn a_crossing_just_after_a_tick_lands_on_the_next() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let mut engine = ramp(
+        vec![
+            comparator("out", 0.0, 0.1000005),
+            comparator("out", 0.0, 0.10015),
+        ],
+        1,
+        1_000,
+    );
+    let step = engine.try_advance(0, 900).unwrap();
+    assert_eq!(step.reached_fs, 101);
+    let crossed: Vec<usize> = step.crossings.iter().map(|c| c.comparator).collect();
+    assert_eq!(crossed, [0, 1]);
+}
+
+/// The same late in a long run: 0.25 fs after tick 2e12 is tick 2e12 + 1.
+#[test]
+fn a_late_crossing_is_not_delivered_early() {
+    if !pinned_ngspice() {
+        return;
+    }
+    // 2_000_000_000_000.25 fs on a ramp of 1 V over 4 ms.
+    let threshold_v = 2_000_000_000_000.25 / 4.0e12;
+    let mut engine = ramp(
+        vec![comparator("out", 0.0, threshold_v)],
+        1_000_000_000,
+        4_000_000_000_000,
+    );
+    let step = engine.try_advance(0, 3_000_000_000_000).unwrap();
+    assert_eq!(step.reached_fs, 2_000_000_000_001);
+}
+
+/// A netlist whose replay differs from the run it replays ends in a typed
+/// error, not in feedback from a history the coordinator never saw.
+#[test]
+fn a_replay_that_changes_the_committed_solution_is_an_error() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let mut engine = NgspiceEngine::spawn(
+        "ngspice",
+        "Noise\nVtest out 0 PWL(0 0 1000f 1)\nVnoise n 0 TRRANDOM(1 33f 0 1 0)\n\
+         Rn n 0 1k\nVdrive d 0 0\nR1 d 0 1k",
+        drive(0.0),
+        vec![comparator("out", 0.0, 0.1022)],
+        &["out".to_owned(), "n".to_owned()],
+        Options {
+            max_step_fs: 11,
+            ..options(1_000)
+        },
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    engine.try_initialize(&[Logic::Zero]).unwrap();
+    engine.try_advance(0, 75).unwrap();
+    let error = engine.try_advance(75, 900).unwrap_err();
+    assert!(
+        matches!(&error, Error::ReplayMismatch { at_fs: 75, node, .. } if node == "n"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_code_too_wide_for_a_voltage_is_refused() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let mut engine = ramp(vec![], 1, 1_000);
+    for bits in [54, 129] {
+        let mut outputs = vec![Logic::Zero; bits];
+        outputs[0] = Logic::One;
+        let error = engine.try_apply_outputs(0, &outputs).unwrap_err();
+        assert_eq!(error, Error::UnsupportedCode { bits });
+    }
+    // Leading zeros do not count.
+    let mut outputs = vec![Logic::Zero; 129];
+    outputs[128] = Logic::One;
+    engine.try_apply_outputs(0, &outputs).unwrap();
+}
+
+#[test]
+fn a_name_that_is_not_one_argument_is_refused() {
+    for name in ["", "a b", "a;quit", "a\nquit", "a)", "$x", "a-b"] {
+        for (comparators, watched) in [
+            (vec![comparator(name, 0.0, 1.0)], vec![]),
+            (vec![], vec![name.to_owned()]),
+        ] {
+            let error = NgspiceEngine::spawn(
+                "cosim-bridge-no-such-program",
+                "Title",
+                drive(0.0),
+                comparators,
+                &watched,
+                options(1_000),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidParameter { .. }),
+                "{name:?}: {error}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_exit_carries_what_the_child_printed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = Path::new(env!("CARGO_TARGET_TMPDIR")).join("leaving-ngspice.sh");
+    fs::write(&script, "#!/bin/sh\nread line\necho last words\nexit 23\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let error = NgspiceEngine::spawn(
+        script.to_str().unwrap(),
+        "Title",
+        drive(0.0),
+        vec![],
+        &[],
+        options(1_000),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, Error::Exited { context } if context.contains("last words")),
+        "{error}"
+    );
 }

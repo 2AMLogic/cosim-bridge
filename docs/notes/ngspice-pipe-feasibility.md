@@ -170,8 +170,9 @@ numerical matter bounded by the step settings.
 - **Comparator chatter.** A comparator with no hysteresis (`low == high`)
   can re-arm on the threshold it has just landed on. A stop that then fires
   at the start point ends the run with `AnalogStoppedOutside`.
-- **A replay mismatch is counted, not fatal.** The engine goes on from the
-  replayed state; `Statistics::replay_mismatches` is for the caller to check.
+- **A replay mismatch is fatal.** A replay that does not reproduce the
+  committed node voltages bit for bit (a random source in the netlist does
+  this) fails with `ReplayMismatch` before any feedback is delivered.
 - **Cost of a crossing.** A crossing costs a replay of the whole committed
   history unless the child already stands on its tick, so a run with many crossings costs
   quadratically in its length. The live tests take under a second each on

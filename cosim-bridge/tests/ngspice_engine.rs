@@ -685,9 +685,14 @@ fn failures_are_typed_and_the_child_is_reaped() {
     .unwrap_or_else(|error| panic!("{error}"));
     let pid = engine.pid();
     let error = engine.try_initialize(&[Logic::Zero]).unwrap_err();
+    // The child capitalises these differently from one message to the next,
+    // and the bounded diagnosis may hold only one of them.
     assert!(
         matches!(&error, Error::Convergence { diagnosis }
-            if diagnosis.contains("Timestep too small") || diagnosis.contains("singular")),
+        if {
+            let diagnosis = diagnosis.to_ascii_lowercase();
+            diagnosis.contains("timestep too small") || diagnosis.contains("singular")
+        }),
         "{error}"
     );
     eprintln!("convergence failure: {error}");
@@ -732,7 +737,9 @@ fn failures_are_typed_and_the_child_is_reaped() {
     engine.shutdown(Duration::from_secs(5)).unwrap();
 
     // A premature exit: the child is killed under the engine, which then
-    // finds no answer and no diagnostic.
+    // finds no answer. Its standard error is a pipe of its own, so lines
+    // from the exchange before may still be arriving: the kill status is
+    // what the error is sure to carry.
     let mut engine = NgspiceEngine::spawn(
         "ngspice",
         &deck(0.0, 1.0e-12),
@@ -751,7 +758,7 @@ fn failures_are_typed_and_the_child_is_reaped() {
     assert!(killed.success());
     let error = engine.try_advance(0, 1_003_000).unwrap_err();
     assert!(
-        matches!(&error, Error::Exited { context } if context.contains("no diagnostic")),
+        matches!(&error, Error::Exited { context } if context.contains("SIGKILL")),
         "{error}"
     );
     eprintln!("premature exit: {error}");

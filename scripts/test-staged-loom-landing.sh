@@ -33,6 +33,8 @@ before_apply=$(block "$guide-landing.md" 'update-tools-footprint-')
 stage=$(block "$guide-landing.md" 'Stage ONLY those paths')
 review=$(block "$guide-landing.md" 'diff --stat')
 landing=$(block "$guide-landing.md" "Landed on '\$BRANCH'")
+selection=$(block "$guide-update.md" '# Destination for the finished update.')
+skip=$(block "$guide-update.md" '# Skip/abort cleanup.')
 
 preview=$(block "$guide-update.md" '/tmp/update-tools-dryrun.txt')
 run_preview() {
@@ -145,6 +147,102 @@ check_released_install() {
   echo "PASS released-install"
 }
 
+# A publication that fails partway through must leave the checkout at its base,
+# and the retained commit must publish on retry. "stuck" also fails the
+# rollback, as a killed process would, so that the retry has to finish it.
+check_partial_write() {
+  local LAND APPLY BRANCH LAND_SHAPE CUR MSG PROTECTION_SOURCE LAND_BASE FOOTPRINT LANDED_COMMIT REAL_GIT
+  local mode case_dir repo stuck
+  mode=$1
+  case_dir="$fixture/partial-$mode"
+  repo="$case_dir/landing"
+  mkdir -p "$repo/locked"
+  git -C "$repo" init -qb tooling/partial
+  git -C "$repo" config user.name Fixture
+  git -C "$repo" config user.email fixture@example.invalid
+  echo old > "$repo/a-first"
+  echo old > "$repo/a-removed"
+  echo old > "$repo/locked/file"
+  git -C "$repo" add .
+  git -C "$repo" commit -qm initial
+  export LAND="$repo" APPLY="$case_dir/staging/worktree" BRANCH=tooling/partial
+  export LAND_SHAPE=tooling CUR=main MSG=update PROTECTION_SOURCE=fixture
+  LAND_BASE=$(git -C "$repo" rev-parse HEAD)
+  export LAND_BASE FOOTPRINT="$case_dir"
+  git -C "$repo" worktree add -q --detach "$APPLY" "$LAND_BASE"
+  echo new > "$APPLY/a-first"
+  echo new > "$APPLY/a-added"
+  echo new > "$APPLY/locked/file"
+  rm "$APPLY/a-removed"
+  # shellcheck source=/dev/null
+  source /dev/stdin <<< "$stage"
+  mkdir "$case_dir/bin"
+  REAL_GIT=$(command -v git)
+  export REAL_GIT
+  # Write every file but one, then fail, as a permission error would.
+  cat > "$case_dir/bin/git" <<'WRAPPER'
+#!/bin/sh
+if [ "$3 $4" = "read-tree -m" ]; then
+  "$REAL_GIT" "$@" || exit 1
+  "$REAL_GIT" -C "$LAND" show "$LAND_BASE:locked/file" > "$LAND/locked/file"
+  exit 128
+fi
+if [ "$STUCK" = 1 ] && [ "$3" = checkout-index ]; then exit 1; fi
+exec "$REAL_GIT" "$@"
+WRAPPER
+  chmod +x "$case_dir/bin/git"
+  stuck=0
+  [[ $mode == stuck ]] && stuck=1
+  if PATH="$case_dir/bin:$PATH" STUCK=$stuck bash -c "$landing" > "$case_dir/transcript" 2>&1; then exit 1; fi
+  [[ "$(git -C "$repo" rev-parse HEAD)" == "$LAND_BASE" ]]
+  if [[ $mode == clean ]]; then
+    [[ -z "$(git -C "$repo" status --porcelain)" ]]
+  else
+    grep -q 'Rollback is incomplete' "$case_dir/transcript"
+    [[ -n "$(git -C "$repo" status --porcelain)" ]]
+  fi
+  LANDED_COMMIT=$(sed -n 's/^Retained commit: //p' "$case_dir/transcript")
+  export LANDED_COMMIT
+  bash -c "$landing" > "$case_dir/retry" 2>&1 || { cat "$case_dir/retry"; exit 1; }
+  [[ "$(git -C "$repo" rev-parse HEAD)" == "$LANDED_COMMIT" ]]
+  [[ -z "$(git -C "$repo" status --porcelain)" ]]
+  [[ ! -e "$(git -C "$repo" rev-parse --git-path update-tools-writing)" ]]
+  echo "PASS partial-write-$mode"
+}
+
+# Skipping a tool must not stop the next run from creating the same branch.
+check_skip_then_retry() {
+  local LAND APPLY BRANCH LAND_SHAPE CUR DEFAULT FORCE_BRANCH PROTECTION_SOURCE LAND_BASE
+  local STAGING_ROOT RESYNC RESYNC_CWD
+  local case_dir repo choose detector setup="$setup"
+  case_dir="$fixture/skip"
+  repo="$case_dir/primary"
+  mkdir -p "$repo"
+  git -C "$repo" init -qb main
+  git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m initial
+  git -C "$repo" remote add origin "$repo"
+  git -C "$repo" fetch -q origin
+  git -C "$repo" remote set-head origin main
+  choose=${selection//<this-repo>/$repo}
+  setup=${setup//<tool-root>/.claude\/skills\/repo}
+  export CUR=main DEFAULT=main FORCE_BRANCH=1
+  # The guide's own detector; --branch short-circuits it before any forge call.
+  detector=$(block "$guide-update.md" 'default_branch_requires_pr() {')
+  # shellcheck source=/dev/null
+  source /dev/stdin <<< "${detector//<this-repo>/$repo}"
+  for _ in first second; do
+    # shellcheck source=/dev/null
+    source /dev/stdin <<< "$choose"
+    # shellcheck source=/dev/null
+    source /dev/stdin <<< "$setup"
+    # shellcheck source=/dev/null
+    source /dev/stdin <<< "$skip"
+    [[ ! -e "$LAND" && ! -e "$APPLY" ]]
+    if git -C "$repo" show-ref -q "refs/heads/tooling/update-<tool>-<new>"; then exit 1; fi
+  done
+  echo "PASS skip-then-retry"
+}
+
 run_case() (
   scenario=$1
   case_dir="$fixture/$scenario"
@@ -178,6 +276,9 @@ HOOK
 
   export LAND_SHAPE=tooling BRANCH=tooling/update-loom LAND="$case_dir/landing"
   export CUR=feature/topic MSG="stage a Loom update" PROTECTION_SOURCE=fixture
+  if [[ $scenario == feature-* ]]; then
+    export LAND_SHAPE=feature BRANCH=feature/topic
+  fi
   if [[ $scenario == locked ]]; then
     git -C "$repo" switch -q main
     echo different > "$repo/different-file"
@@ -192,23 +293,27 @@ HOOK
   fi
   main_tip=$(git -C "$repo" rev-parse main)
   # Use the published checkout paths so relative hooks run as in production.
-  if [[ $scenario == direct-* ]]; then
+  if [[ $scenario == direct-* || $scenario == feature-* ]]; then
     setup=${setup//<tool-root>/.claude\/skills\/repo}
-    BRANCH=tooling/update-repo-skills
+    [[ $scenario == feature-* ]] || BRANCH=tooling/update-repo-skills
     MSG="update Repo Skills"
   else
     setup=${setup//<tool-root>/.loom}
   fi
-  git -C "$repo" worktree add -qb "$BRANCH" "$LAND" "$base"
+  if [[ $scenario == feature-* ]]; then
+    export LAND="$repo"   # the primary checkout, where the operator is working
+  else
+    git -C "$repo" worktree add -qb "$BRANCH" "$LAND" "$base"
+  fi
   # shellcheck source=/dev/null
   source /dev/stdin <<< "$setup"
   export APPLY LAND_BASE
   [[ "$LAND_BASE" == "$base" ]]
-  if [[ $scenario == direct-* ]]; then
+  if [[ $scenario == direct-* || $scenario == feature-* ]]; then
     [[ "$APPLY" != "$LAND" && "$RESYNC_CWD" == "$APPLY" ]]
     [[ "${RESYNC[0]}" == "$APPLY/.claude/skills/repo/scripts/resync-installed.sh" ]]
     [[ "$(git -C "$APPLY" rev-parse HEAD)" == "$base" ]]
-    [[ "$(dirname "$STAGING_ROOT")" == "$case_dir" ]]
+    [[ "$(dirname "$STAGING_ROOT")" == "$(dirname "$LAND")" ]]
   else
     [[ "${RESYNC[*]:1}" == "--output $APPLY --base $base" ]]
     git -C "$repo" worktree add --detach -q "$APPLY" "$LAND_BASE"
@@ -257,6 +362,7 @@ HOOK
   source /dev/stdin <<< "$review" > "$case_dir/diffstat"
 
   case "$scenario" in
+    feature-switch) git -C "$LAND" switch -q main ;;  # identical OID
     switch|direct-switch) git -C "$LAND" switch -q main ;;  # identical OID, different branch
     detach) git -C "$LAND" switch --detach -q "$base" ;;
     direct-restaged)
@@ -324,7 +430,24 @@ WRAPPER
   status=0
   bash -c "$landing" > "$case_dir/transcript" 2>&1 || status=$?
   [[ "$(git -C "$repo" rev-parse main)" == "$main_tip" ]]
+  if [[ $scenario == feature-success ]]; then
+    [[ $status == 0 ]] || { cat "$case_dir/transcript"; exit 1; }
+    [[ "$(git -C "$repo" rev-parse feature/topic^)" == "$base" ]]
+    [[ "$(git -C "$repo" show main:payload)" == initial ]]
+    [[ "$(git -C "$repo" show feature/topic:payload)" == updated && ! -d "$APPLY" ]]
+    [[ -z "$(git -C "$LAND" status --porcelain)" ]]
+    echo "PASS $scenario"
+    return
+  fi
   [[ "$(git -C "$repo" rev-parse feature/topic)" == "$base" ]]
+  if [[ $scenario == feature-switch ]]; then
+    [[ $status != 0 && -d "$APPLY" ]]
+    [[ "$(git -C "$LAND" symbolic-ref --short HEAD)" == main ]]
+    [[ "$(git -C "$repo" show main:payload)" == initial && "$(cat "$LAND/payload")" == initial ]]
+    [[ -z "$(git -C "$LAND" status --porcelain)" ]]
+    echo "PASS $scenario"
+    return
+  fi
   case "$scenario" in
   success|staged|direct-success|direct-hook|direct-index|direct-late-edit|direct-early-stage|direct-repatch|locked|dir-clean)
     [[ $status == 0 ]] || { cat "$case_dir/transcript"; exit 1; }
@@ -421,10 +544,14 @@ WRAPPER
 
 for scenario in direct-hook direct-late-edit direct-overlap direct-switch direct-rewind direct-index direct-success \
                 switch detach rewind overlap ignored busy locked staged success \
+                feature-switch feature-success \
                 direct-early-stage direct-restaged direct-repatch deleted parent-ignored dir-clean dir-untracked dir-ignored dir-staged merge; do
   run_case "$scenario"
 done
 
+check_partial_write clean
+check_partial_write stuck
+check_skip_then_retry
 check_preview_records
 if (( $# > 0 )); then
   check_released_preview "$1"

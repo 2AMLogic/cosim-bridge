@@ -3,45 +3,36 @@
 Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 4, before applying the update, then finish the remaining landing procedure in step 5. The default landing behavior and explicit confirmation for pushing the `tooling/…` branch stay inline in the command.
 
 1. **Isolate the installer's footprint.** Reserve a private directory for this
-   update's path lists. For an in-place update, record pre-existing edits after
-   confirmation and before applying. Use the same `$FOOTPRINT` for the rest
+   update's path lists before applying. Use the same `$FOOTPRINT` for the rest
    of this tool's run.
 
    ```bash
    FOOTPRINT=$(mktemp -d /tmp/update-tools-footprint-XXXXXXXX) || exit 1
-   if [ "$APPLY" = "$LAND" ]; then
-     landing_root=$(git -C "$LAND" rev-parse --show-toplevel) || exit 1
-     ( cd "$FOOTPRINT" && git -C "$landing_root" status --porcelain=v1 --no-renames -z --untracked-files=all > before ) || exit 1
-   fi
    ```
 
-   After applying, collect the paths in `$APPLY`. An in-place update uses the
-   paths that became dirty during the install. A private tooling checkout
-   uses its entire status. NUL-delimited records preserve literal filenames,
-   including both sides of a rename. Include individual untracked files even
-   when the user's status settings hide them.
+   After applying, collect the paths in `$APPLY`. It is a private checkout, so
+   the footprint is its entire status; edits in `$LAND` are never collected.
+   NUL-delimited records preserve literal filenames, including both sides of a
+   rename. Include individual untracked files even when the user's status
+   settings hide them.
 
 ```bash
 # Stage ONLY those paths with working-tree changes. An installer can
 # already have staged a removal, in which case git add has no file to add.
-python3 - "$APPLY" "$LAND" "$FOOTPRINT" <<'PY' || exit 1
+python3 - "$APPLY" "$FOOTPRINT" <<'PY' || exit 1
 import subprocess
 import sys
 from pathlib import Path
 
-apply, land, footprint = sys.argv[1:]
-scratch = Path(footprint)
+apply, footprint = sys.argv[1:]
 git = ["git", "-C", apply, "--literal-pathspecs"]
 
-def entries(status):
-    return {record[3:]: record[:2] for record in status.split(b"\0") if record}
-
-post = entries(subprocess.check_output(git + [
+status = subprocess.check_output(git + [
     "status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all"
-]))
-before = entries((scratch / "before").read_bytes()) if apply == land else {}
-changed = sorted(post.keys() - before.keys())
-(scratch / "paths").write_bytes(b"".join(path + b"\0" for path in changed))
+])
+post = {record[3:]: record[:2] for record in status.split(b"\0") if record}
+changed = sorted(post)
+(Path(footprint) / "paths").write_bytes(b"".join(path + b"\0" for path in changed))
 to_stage = b"".join(path + b"\0" for path in changed if post[path][1:] != b" ")
 if to_stage:
     subprocess.run(git + ["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
@@ -50,7 +41,7 @@ PY
 ```
 
    An empty `$FOOTPRINT/paths` means the installer changed nothing. Report
-   "already current" and skip the commit. The tooling block below also removes
+   "already current" and skip the commit. The landing block below also removes
    an idle staging checkout after Git verifies that it is clean.
 
 2. **Cross-check the flagged set before committing.** Staging is the last point
@@ -84,7 +75,7 @@ fi
    flagged") so the absence is a reported result rather than an unasked
    question.
 
-   On the tooling shape the staged set is the staging checkout's whole
+   The staged set is the staging checkout's whole
    status, so this is also where a path that is *not* the update's would show
    — one a checkout hook left behind when the staging worktree was created
    (the resync warns when it sees such paths, and its own printed `git add`
@@ -92,22 +83,15 @@ fi
    restore --staged -- <path>`); never let it ride along in the update commit,
    and never widen the staging to `git add -A`.
 
-3. **Commit + land on the checkout step 4 selected — without ever committing
-   straight to the default branch.**
+3. **Commit + land on the checkout step 4 selected.**
 
-   A confirmed bump is safe to fast-forward-merge into *local* `$DEFAULT` on an
-   unprotected repo (the `default` shape, unchanged below). But when
-   `<this-repo>`'s default branch carries a PR-required ruleset or legacy
-   branch protection, that local merge is a dead end: the resulting commit
-   cannot be pushed straight to `$DEFAULT`, and the only way out by hand is to
-   cherry-pick it onto a fresh branch off `origin/$DEFAULT`, open a PR, and
-   reset local `$DEFAULT` afterwards (repo#530). That is why step 4 selected
-   the checkout *before* the update ran: on the `tooling` shape every commit
-   is made in a detached checkout based on the preview. Loom supplies that
-   checkout through `--output`. For direct installers step 4 creates the private
-   checkout before preview. Git locks the
-   landing index, HEAD and branch before publishing the update.
-   Choose the block for `$LAND_SHAPE`.
+   Every shape commits in a private detached checkout based on the previewed
+   commit, so no commit is ever made on whichever branch happens to be checked
+   out later. Loom supplies that checkout through `--output`; for direct
+   installers step 4 creates it before preview. Publication moves `$BRANCH`
+   only if `$LAND` is still on it at `$LAND_BASE`, with the landing index and
+   HEAD locked. A protected `$DEFAULT` takes the `tooling` shape, because a
+   local commit there cannot be pushed (repo#530).
 
    ```bash
    MSG="chore(tooling): update <tool> <old>→<new>"
@@ -136,44 +120,12 @@ fi
    because the regex has no sha form. (Companion issue proposing a
    content-based guard: rjwalters/loom#12618.)
 
-   **Shape `default` — unprotected, and on the default branch — the original
-   flow, unchanged:**
-
-   ```bash
-   if [ "$LAND_SHAPE" = "default" ]; then
-     # On the default branch, and it takes a plain push: commit on a
-     # short-lived branch, then fast-forward merge it in — lands on the
-     # default branch without a straight-to-main commit.
-     tmp="tooling/update-<tool>-<new>"
-     git -C "$LAND" checkout -b "$tmp"
-     git -C "$LAND" commit -m "$MSG"
-     git -C "$LAND" checkout "$DEFAULT"
-     git -C "$LAND" merge --ff-only "$tmp"
-     git -C "$LAND" branch -d "$tmp"
-   fi
-   ```
-
-   **Shape `feature` — on a feature branch, and no `--branch` was passed:**
-
-   ```bash
-   if [ "$LAND_SHAPE" = "feature" ]; then
-     # Commit here and report where it landed — do NOT switch branches
-     # mid-session and disturb the user's working state.
-     git -C "$LAND" commit -m "$MSG"
-     echo "Landed the update on '$CUR' (not '$DEFAULT') — you are on a feature branch."
-   fi
-   ```
-
-   An explicit `--branch` never reaches this block: step 4 routed it to the
-   `tooling` shape whatever the current branch is (repo#1404).
-
-**Shape `tooling` — the default branch is protected, or `--branch` forced
-it from either branch:**
+**All committing shapes (`default`, `feature`, `tooling`):**
 
 ```bash
-if [ "$LAND_SHAPE" = "tooling" ]; then
+if [ "$LAND_SHAPE" != "uncommitted" ]; then
   # An empty changed list = the updater was a no-op (repo#1614): land nothing,
-  # and on the tooling path drop the idle staging worktree — a PLAIN remove,
+  # and drop the idle staging worktree — a PLAIN remove,
   # which refuses one that still holds changes instead of discarding them.
   # `-c status.showUntrackedFiles=normal` keeps that refusal honest: the
   # remove's own clean check honours the operator's `no` setting, and would
@@ -187,6 +139,13 @@ if [ "$LAND_SHAPE" = "tooling" ]; then
       git -C "$LAND" -c status.showUntrackedFiles=normal worktree remove "$APPLY" \
         || { echo "ERROR: nothing to commit, but the staging worktree at $APPLY is not clean and was kept — inspect it (git -C $APPLY status --untracked-files=all) before removing it." >&2; exit 1; }
       rmdir "$(dirname "$APPLY")" 2>/dev/null || true
+    fi
+    # Drop a tooling branch this run created, so a later update can use the name.
+    if [ -n "${CREATED_BRANCH:-}" ] && [ "$(git -C "$LAND" symbolic-ref -q HEAD)" = "refs/heads/$CREATED_BRANCH" ] &&
+      [ "$(git -C "$LAND" rev-parse --verify HEAD)" = "$LAND_BASE" ]; then
+      common=$(git -C "$LAND" rev-parse --path-format=absolute --git-common-dir) || exit 1
+      git --git-dir="$common" -c status.showUntrackedFiles=normal worktree remove "$LAND" || exit 1
+      git --git-dir="$common" branch -q -D "$CREATED_BRANCH" || exit 1
     fi
     echo "already current — the updater changed nothing in $APPLY; nothing to commit."
   else
@@ -228,6 +187,58 @@ if not base or output("show", "-s", "--format=%P", update) != base:
 index = Path(output("rev-parse", "--path-format=absolute", "--git-path", "index"))
 lock = index.with_name(index.name + ".lock")
 pending = lock.open("xb")
+
+# Present only while this update's files may be partly written. It survives a
+# killed process or a failed rollback, so the retry can finish the rollback.
+marker = Path(output("rev-parse", "--path-format=absolute", "--git-path", "update-tools-writing"))
+published = False
+
+def tree(commit):
+    records = subprocess.check_output(git + ["ls-tree", "-r", "-z", "--full-tree", commit])
+    entries = {}
+    for record in records.split(b"\0")[:-1]:
+        meta, name = record.split(b"\t", 1)
+        mode, _, oid = meta.decode().split()
+        entries[os.fsdecode(name)] = (mode, oid)
+    return entries
+
+def current(name):
+    path = Path(land) / name
+    if path.is_symlink():
+        data = os.fsencode(os.readlink(path))
+        oid = subprocess.check_output(git + ["hash-object", "--stdin"], input=data)
+        return ("120000", oid.decode().strip())
+    if path.is_file():
+        mode = "100755" if path.stat().st_mode & 0o100 else "100644"
+        return (mode, output("hash-object", "--", name))
+    return "directory" if path.is_dir() else None
+
+def roll_back():
+    # Undo only what this update wrote: a path that now holds the update's
+    # version, or is missing. Anything else is left for the overlap check.
+    old, new = tree(base), tree(update)
+    for name in new.keys() - old.keys():
+        if current(name) == new[name]:
+            path = Path(land) / name
+            path.unlink()
+            for parent in path.relative_to(land).parents:
+                entry = Path(land) / parent
+                if parent == Path(".") or any(entry.iterdir()):
+                    break
+                entry.rmdir()
+    restore = [name for name in old
+               if old[name] != new.get(name) and current(name) in (new.get(name), None)]
+    if restore:
+        scratch = str(lock) + ".rollback"
+        private = dict(os.environ, GIT_INDEX_FILE=scratch)
+        try:
+            subprocess.run(git + ["read-tree", base], env=private, check=True)
+            subprocess.run(git + ["checkout-index", "-f", "-z", "--stdin"], env=private,
+                           input=b"".join(os.fsencode(n) + b"\0" for n in restore), check=True)
+        finally:
+            Path(scratch).unlink(missing_ok=True)
+    marker.unlink(missing_ok=True)
+
 try:
     with pending, index.open("rb") as original:
         shutil.copyfileobj(original, pending)
@@ -250,6 +261,10 @@ try:
         for state in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"):
             if (git_dir / state).exists():
                 sys.exit(f"Finish the Git operation in {land} ({state}) before landing.")
+        if marker.exists():
+            if marker.read_text() != f"{base} {update}":
+                sys.exit(f"An earlier update was interrupted. Inspect {land} and {marker}.")
+            roll_back()
 
         # Check local status on both sides of every file transition.
         # Git status sees deleted files and the contents of directories,
@@ -274,12 +289,21 @@ try:
             ], env=env)
             if dirty:
                 sys.exit("Local changes overlap the update: " + os.fsdecode(dirty).rstrip())
+        marker.write_text(f"{base} {update}")
         subprocess.run(git + ["read-tree", "-m", "-u", base, update],
                        env=env, check=True, stdin=subprocess.DEVNULL)
         command("commit", "commit: ok")
+        published = True
+        marker.unlink()
         os.replace(lock, index)
 except BaseException:
-    lock.unlink(missing_ok=True)
+    try:
+        if not published and marker.exists() and marker.read_text() == f"{base} {update}":
+            roll_back()
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"Rollback is incomplete ({error}). Fix the cause and retry.", file=sys.stderr)
+    finally:
+        lock.unlink(missing_ok=True)
     raise
 PY
     then
@@ -295,7 +319,11 @@ PY
     git -C "$LAND" -c status.showUntrackedFiles=normal worktree remove "$APPLY" \
       || { echo "ERROR: the update landed on '$BRANCH', but the staging worktree at $APPLY could not be removed — it holds uncommitted changes. Look at what it holds (git -C $APPLY status --untracked-files=all) before removing it by hand: a plain worktree remove succeeds once it is clean, and --force would discard whatever is there." >&2; exit 1; }
     rmdir "$(dirname "$APPLY")" 2>/dev/null || true
-    echo "Landed on '$BRANCH' in $LAND instead of '$CUR' ($PROTECTION_SOURCE)."
+    if [ "$LAND_SHAPE" = tooling ]; then
+      echo "Landed on '$BRANCH' in $LAND instead of '$CUR' ($PROTECTION_SOURCE)."
+    else
+      echo "Landed on '$BRANCH' in $LAND."
+    fi
   fi
 fi
 ```
@@ -306,9 +334,11 @@ fi
    `git -C "$LAND" status --untracked-files=all`. Move overlapping edits aside
    and return to the original branch at the reviewed base. A different branch
    or base requires a fresh preview. Keep the original `$LAND`, `$BRANCH`,
-   `$LAND_BASE`, `$MSG` and tooling settings. Copy the values printed on refusal
-   below, then rerun **only** the tooling block above. It skips commit creation
-   and repeats the parent, branch, index and file checks.
+   `$LAND_BASE`, `$MSG` and landing settings. Copy the values printed on refusal
+   below, then rerun **only** the landing block above. It skips commit creation
+   and repeats the parent, branch, index and file checks. A publication that fails
+while writing files restores the files it wrote, so fix the cause (permissions,
+disk space) and retry; do not sort those writes by hand.
 
    ```bash
    APPLY="<retained checkout>"
@@ -341,11 +371,11 @@ fi
    unchanged: nothing in this path ever pushes `$DEFAULT`, protected or not.
 
 4. Once the run finishes, remove its scratch files with
-   `rm -f -- "$FOOTPRINT/before" "$FOOTPRINT/paths" && rmdir -- "$FOOTPRINT"`.
+   `rm -f -- "$FOOTPRINT/paths" && rmdir -- "$FOOTPRINT"`.
    Keep them for a pending retry.
 
-   **Report** the resulting commit (for a tooling landing, use the saved
-   `$LANDED_COMMIT`; otherwise use `git -C "$LAND" log --oneline -1`), the
+   **Report** the resulting commit (the saved
+   `$LANDED_COMMIT`), the
    flagged-set outcome from item 2, which `$LAND_SHAPE` was taken and why
    (`default` / `feature` / `tooling` — on `tooling`, quote
    `$PROTECTION_SOURCE` as the detector set it, e.g. "ruleset rule(s):

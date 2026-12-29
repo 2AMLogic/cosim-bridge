@@ -142,6 +142,7 @@ it selects nothing:
 ```bash
 # Destination for the finished update.
 LAND="<this-repo>"
+CREATED_BRANCH=""                # set only when this run creates the branch
 if [ "${NO_COMMIT:-0}" = "1" ]; then
   LAND_SHAPE="uncommitted"        # --no-commit / --stage-only: nothing is landed
 elif [ "${FORCE_BRANCH:-0}" = "1" ]; then
@@ -195,6 +196,7 @@ if [ "$LAND_SHAPE" = "tooling" ]; then
     WT="$WT_ROOT/tooling-update-<tool>-<new>"
     git -C <this-repo> worktree add -b "$WANT_BRANCH" "$WT" "origin/$DEFAULT" \
       || { echo "ERROR: could not create the tooling worktree $WT — stopping before any update." >&2; exit 1; }
+    CREATED_BRANCH="$WANT_BRANCH"
   fi
   # Either arm: $WT must be an existing checkout that is its own repo root.
   # `git -C` on any other existing directory under <this-repo> walks UP into
@@ -224,8 +226,10 @@ if [ "$LAND_SHAPE" = "tooling" ]; then
     exit 1
   fi
   LAND="$WT"
+elif [ "$LAND_SHAPE" != "uncommitted" ]; then
+  BRANCH="$CUR"                   # the branch preview and publication are bound to
 fi
-# The tooling setup below selects a private installer checkout.
+# The setup below selects a private installer checkout.
 APPLY="$LAND"
 ```
 
@@ -234,21 +238,22 @@ The four shapes, and what each means for the rest of the run:
 - **`uncommitted`** — `--no-commit` / `--stage-only`. Nothing is landed, so
   there is nothing to select: the update is applied in `<this-repo>` and step 5
   is skipped, exactly as before.
-- **`feature`** — on a feature branch, and no `--branch`. The update is applied
-  and committed right there, on the current branch.
+- **`feature`** — on a feature branch, and no `--branch`. The update lands on
+  the branch that was current at preview.
 - **`tooling`** — the default branch is protected, or `--branch` was passed from
-  any checkout. The update is committed privately and published to a `tooling/…` branch in
+  any checkout. The update is published to a `tooling/…` branch in
   a fresh worktree off `origin/$DEFAULT`; `$CUR` and local `$DEFAULT` are never
   touched. On the managed arm `$WT` is whatever `worktreePath` the helper
   **reports**, and a failed or unusable answer — a path that is not its own
   checkout root, or a checkout on anything but the tooling branch (the helper
   reuses an existing `issue-N` worktree as is) — stops the run *before* any
-  update is applied. `$LAND` is a linked worktree on this shape by
-  construction, which is why Loom's resync stages through `--output` here
-  (see its row below).
+  update is applied.
 - **`default`** — on the default branch, unprotected, and no `--branch`. The
-  update is applied and committed in `<this-repo>` and landed on `$DEFAULT` by
-  fast-forward.
+  update lands on `$DEFAULT` by fast-forward.
+
+The three committing shapes apply and commit in a private detached checkout,
+then publish to `$BRANCH` only if `$LAND` is still on that branch at the
+previewed commit.
 
 If the block stopped with an `ERROR:` line, report it and do not run the
 update: nothing has been applied or committed yet.
@@ -263,8 +268,8 @@ LAND=$(git -C "$LAND" rev-parse --show-toplevel) || exit 1
 APPLY="$LAND"
 RESYNC=("$LAND/<tool-root>/scripts/resync-installed.sh")
 unset LANDED_COMMIT
-if [ "$LAND_SHAPE" = "tooling" ]; then
-  # Pin every tooling update before preview, including direct installers.
+if [ "$LAND_SHAPE" != "uncommitted" ]; then
+  # Pin the branch and commit before preview, including direct installers.
   LAND_BASE="$(git -C "$LAND" rev-parse --verify "refs/heads/$BRANCH^{commit}")" || exit 1
   [ "$(git -C "$LAND" symbolic-ref -q HEAD)" = "refs/heads/$BRANCH" ] || exit 1
   # Keep tracked relative hooks on the landing filesystem. Stop before
@@ -276,11 +281,11 @@ if [ "$LAND_SHAPE" = "tooling" ]; then
   rm -- "$probe" || exit 1
   APPLY="$STAGING_ROOT/worktree"
 fi
-if [ "$LAND_SHAPE" = "tooling" ] && [ "<tool-root>" = .loom ]; then
+if [ "$LAND_SHAPE" != "uncommitted" ] && [ "<tool-root>" = .loom ]; then
   # Loom creates the detached checkout itself and requires an absent path.
   # Every preview and the confirmed apply must use the same starting commit.
   RESYNC+=("--output" "$APPLY" "--base" "$LAND_BASE")
-elif [ "$LAND_SHAPE" = tooling ]; then
+elif [ "$LAND_SHAPE" != uncommitted ]; then
   git -C "$LAND" worktree add --detach "$APPLY" "$LAND_BASE" || exit 1
   status=$(git -C "$APPLY" status --porcelain=v1 --untracked-files=all) || exit 1
   [ -z "$status" ] || { echo "Inspect checkout hook changes in $APPLY before updating." >&2; exit 1; }
@@ -309,14 +314,32 @@ git -C <source> pull --ff-only
 
 Report the preview (where supported), check for repo-local modifications
 using the procedure below, and obtain the operator's choice. For the default
-commit flow, run item 1 of the landing guide before applying. On skip or
-abort, remove a clean direct staging checkout with a plain
-`git -C "$LAND" -c status.showUntrackedFiles=normal worktree remove "$APPLY"`
-only when `$APPLY` differs from `$LAND` and this run created the checkout.
-Remove the empty staging parent with `rmdir`. Keep dirty checkouts for review.
+commit flow, run item 1 of the landing guide before applying.
+
+On skip or abort, run this cleanup. It removes the private staging checkout and
+the tooling branch and worktree this run created, so the same update can be
+attempted again. It keeps dirty checkouts, a moved branch, and any branch or
+worktree it did not create.
 
 ```bash
-if [ "$LAND_SHAPE" = tooling ] && [ "<tool-root>" = .loom ]; then
+# Skip/abort cleanup.
+if [ "$APPLY" != "$LAND" ]; then
+  if [ -d "$APPLY" ]; then
+    git -C "$LAND" -c status.showUntrackedFiles=normal worktree remove "$APPLY" || exit 1
+  fi
+  rmdir "$(dirname "$APPLY")" || exit 1
+fi
+if [ -n "${CREATED_BRANCH:-}" ] && [ "$(git -C "$LAND" symbolic-ref -q HEAD)" = "refs/heads/$CREATED_BRANCH" ] &&
+  [ "$(git -C "$LAND" rev-parse --verify HEAD)" = "$LAND_BASE" ]; then
+  common=$(git -C "$LAND" rev-parse --path-format=absolute --git-common-dir) || exit 1
+  git --git-dir="$common" -c status.showUntrackedFiles=normal worktree remove "$LAND" || exit 1
+  git --git-dir="$common" branch -q -D "$CREATED_BRANCH" || exit 1
+  CREATED_BRANCH=""
+fi
+```
+
+```bash
+if [ "$LAND_SHAPE" != uncommitted ] && [ "<tool-root>" = .loom ]; then
   # Loom's staged apply (repo#1614): its exit status decides whether step 5
   # may stage anything. 0 applied — 75 too: the sync succeeded and only a
   # non-essential check did not run, which the script names. 3 means the

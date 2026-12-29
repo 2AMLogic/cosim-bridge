@@ -234,8 +234,8 @@ For each non-dev tool selected for update — whether it was reported `STALE`
 in this order:
 
 1. **Select the landing checkout before anything is previewed, applied or
-   staged.** Select `$LAND` in the update guide. On the tooling shape, `$APPLY` is a private
-   checkout based on the selected branch. Other shapes use `$APPLY=$LAND`.
+   staged.** Select `$LAND` in the update guide. On every committing shape, `$APPLY` is a
+   private checkout based on the selected branch. `--no-commit` uses `$APPLY=$LAND`.
    Stop on setup failure.
 2. **Update the source clone first, then run the per-tool setup and preview
    from `$RESYNC_CWD`.**
@@ -262,15 +262,15 @@ in this order:
    default commit flow, read item 1 of
    `.claude/skills/repo/references/update-tools-landing.md` (or
    `.agents/skills/repo/references/update-tools-landing.md`) now and run its
-   pre-update block. Only in-place updates snapshot existing edits.
+   pre-update block.
 5. **Apply the confirmed update.** Only now run the tool's own updater or
    installer targeting `$APPLY`. Never hand-copy files. If the operator chose
    **apply and re-patch**, re-apply the local modification in `$APPLY` immediately.
 
 After updating, re-read each metadata file in `$APPLY` to confirm the new version and show
 a summary of what changed (`git -C "$APPLY" status --short`). Unless `--no-commit` was
-passed, complete step 5 for this tool before starting the next one so its
-pre-update snapshot is still available.
+passed, complete step 5 for this tool before starting the next one. On skip or
+abort, run the update guide's cleanup block.
 
 **Read before running this step:** `.claude/skills/repo/references/update-tools-update.md` (or `.agents/skills/repo/references/update-tools-update.md`) — the landing-checkout selection blocks, the per-tool update commands, the `layout_version` rule, the repo-local modification check and Loom's destructive fallback.
 
@@ -289,13 +289,11 @@ operator confirmation. Pass `--no-commit` (alias
 `--stage-only`) to skip this step and leave the working-tree changes
 uncommitted for manual review instead (the old behavior).
 
-Commit each tool's bump in `$APPLY`. On the tooling shape, publish that
-commit to `$LAND` through the landing guide's guarded transaction.
+Commit each tool's bump in `$APPLY`, then publish that commit to `$LAND`
+through the landing guide's guarded transaction.
 
 1. **Isolate the installer's footprint.** Stage the installer's changes in
-   `$APPLY` using the landing guide. Use the private checkout's full status
-   on the tooling shape. For in-place installs, compare against the step 4
-   snapshot to exclude pre-existing edits.
+   `$APPLY` using the landing guide. Use the private checkout's full status.
 2. **Cross-check the flagged set before committing.** **Any file from step 4's
    `LOCAL MODIFICATIONS` set whose net delta is negative must be called out by
    name in the landing summary** — never let it land silently. If the operator
@@ -304,8 +302,8 @@ commit to `$LAND` through the landing guide's guarded transaction.
    patch will not re-apply cleanly, stop and report rather than committing the
    loss.
 3. **Commit + land on the checkout step 4 selected — without ever committing
-   straight to the default branch.** Exactly one of three blocks fires, keyed
-   on `$LAND_SHAPE`: `default`, `feature` or `tooling`. **Loom's commit subject
+   straight to the default branch.** One block commits and publishes for all of
+   `default`, `feature` and `tooling`, bound to the previewed branch and commit. **Loom's commit subject
    is not negotiable**: `chore(loom): resync installed Loom to v<new>`; every
    other tool uses `chore(tooling): update <tool> <old>→<new>`.
 
@@ -328,7 +326,7 @@ commit to `$LAND` through the landing guide's guarded transaction.
    repeal of the rule. Rule 5's prohibition on pushing `$DEFAULT` itself is
    unchanged: nothing in this path ever pushes `$DEFAULT`, protected or not.
 
-4. **Report** the resulting commit (`git -C "$LAND" log --oneline -1`), the
+4. **Report** the resulting commit (`$LANDED_COMMIT`), the
    flagged-set outcome from item 2, which `$LAND_SHAPE` was taken and why
    (`default` / `feature` / `tooling`), and — for the two shapes that
    stop at a local commit (`default`, `feature`) — a reminder that it has
@@ -336,7 +334,7 @@ commit to `$LAND` through the landing guide's guarded transaction.
    shape's PR, once opened, is already shared; report its URL instead of a
    push reminder.
 
-**Read before running this step:** `.claude/skills/repo/references/update-tools-landing.md` (or `.agents/skills/repo/references/update-tools-landing.md`) — the footprint snapshot, the net-line cross-check and the three landing-shape commit blocks.
+**Read before running this step:** `.claude/skills/repo/references/update-tools-landing.md` (or `.agents/skills/repo/references/update-tools-landing.md`) — the footprint snapshot, the net-line cross-check and the guarded landing block.
 
 ## Safety Rules
 

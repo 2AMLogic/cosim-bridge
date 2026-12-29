@@ -666,3 +666,314 @@ fn absent_and_unusable_rails_are_typed_failures() {
     // v_dd reaches 0.1 V at 1.9 ns.
     assert!((19 * NS / 10..=19 * NS / 10 + 2 * MAX_STEP_FS).contains(&at_fs));
 }
+
+// Supply current (`rail_current`). Currents are read as node voltages: an
+// `H` source turns the current of a 0 V ammeter into volts.
+
+const VDD: f64 = 1.8;
+const OHMS_PER_AMP: f64 = 1000.0;
+/// Current out of the supply, into ground and out of the pin.
+const CURRENT_TOLERANCE_A: f64 = 1.0e-9;
+
+fn drawing(binding: String) -> String {
+    binding.replace("kind = \"l2e\"\n", "kind = \"l2e\"\nrail_current = true\n")
+}
+
+/// A supply and a ground return, each through an ammeter, and an ammeter
+/// between the pin `pa` and whatever hangs on `load`.
+fn metered(load: &str) -> String {
+    format!(
+        "Metered\nVs src 0 {VDD}\nVmd src avdd 0\nVms avss 0 0\nVmo pa load 0\n\
+         Hd idd 0 Vmd {OHMS_PER_AMP}\nHs iss 0 Vms {OHMS_PER_AMP}\n\
+         Ho io 0 Vmo {OHMS_PER_AMP}\nVbvdd bvdd 0 1\n{load}"
+    )
+}
+
+/// Drive each event, committing a sample at least every `grid_fs`.
+fn run(engine: &mut NgspiceEngine, events: &[(u64, Logic)], grid_fs: u64) -> Vec<Sample> {
+    let mut events = events.iter().peekable();
+    while engine.now_fs() < STOP_FS {
+        let next_event = events.peek().map_or(STOP_FS, |event| event.0);
+        let grid = (engine.now_fs() / grid_fs + 1) * grid_fs;
+        engine
+            .try_advance(engine.now_fs(), next_event.min(grid))
+            .expect("advance");
+        if let Some(&(at_fs, logic)) = events.next_if(|event| event.0 == engine.now_fs()) {
+            engine.try_apply_outputs(at_fs, &[logic]).expect("drive");
+        }
+    }
+    assert!(events.next().is_none());
+    assert_eq!(engine.statistics().replay_mismatches, 0);
+    samples(engine)
+}
+
+fn driven(netlist: &str, bindings: &str, nodes: &[&str]) -> NgspiceEngine {
+    let manifest = manifest(bindings, ("avdd", "avss"));
+    let mut engine = engine(netlist, &manifest, &[("a", PortDirection::Output)], nodes).unwrap();
+    engine
+        .try_initialize(&[Logic::Zero])
+        .expect("initialisation");
+    engine
+}
+
+/// Every state and both ramps, with a load that the pin both sources into and
+/// sinks from. All of the current out of the pin comes from the supply, all of
+/// the current into it goes to ground, and the three sum to zero.
+#[test]
+fn the_output_current_is_split_between_the_rails_by_its_direction() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let netlist = metered("Cl load 0 1p\nRl load mid 5k\nVmid mid 0 0.9");
+    let events = [
+        (NS, Logic::One),
+        (5 * NS / 2, Logic::X),
+        (7 * NS / 2, Logic::Z),
+        (9 * NS / 2, Logic::One),
+        (19 * NS / 4, Logic::Zero),
+        (6 * NS, Logic::One),
+        (7 * NS, Logic::Zero),
+    ];
+    for timing in [STEP, RAMPED] {
+        for policy in [XPolicy::MidRail, XPolicy::HoldPrevious] {
+            let timing = Timing { policy, ..timing };
+            // No internal capacitance, so that `io` is the pin's current.
+            let binding = drawing(l2e_binding("a", "pa", "a", timing))
+                .replace(&format!("c_load = {C_LOAD:e}"), "c_load = 0");
+            let nodes = ["pa", "idd", "iss", "io"];
+            let mut engine = driven(&netlist, &binding, &nodes);
+            let (mut sourced, mut sunk) = (0.0_f64, 0.0_f64);
+            for sample in run(&mut engine, &events, NS / 20) {
+                let [supply, ground, out] = [1, 2, 3].map(|i| sample.volts[i] / OHMS_PER_AMP);
+                let at_fs = sample.tick_fs;
+                for (name, found, expected) in [
+                    ("sum", supply - ground - out, 0.0),
+                    ("supply", supply, out.max(0.0)),
+                    ("ground", ground, (-out).max(0.0)),
+                ] {
+                    assert!(
+                        (found - expected).abs() <= CURRENT_TOLERANCE_A,
+                        "{policy:?} at {at_fs} fs: {name} is {found} A, not {expected} A"
+                    );
+                }
+                sourced = sourced.max(out);
+                sunk = sunk.max(-out);
+            }
+            assert!(sourced > 1.0e-4 && sunk > 1.0e-4, "{sourced} {sunk}");
+        }
+    }
+}
+
+/// An unloaded output draws nothing at rest, at mid-rail `x` included: no
+/// current passes from one rail to the other.
+#[test]
+fn an_unloaded_output_passes_nothing_between_the_rails() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let binding = drawing(l2e_binding("a", "pa", "a", STEP));
+    let mut engine = driven(&metered(""), &binding, &["pa", "idd", "iss"]);
+    let events = [(NS, Logic::X)];
+    let settled: Vec<_> = run(&mut engine, &events, NS / 4)
+        .into_iter()
+        .filter(|sample| sample.tick_fs == STOP_FS)
+        .collect();
+    assert_eq!(settled.len(), 1);
+    assert!((settled[0].volts[0] - 0.5 * VDD).abs() < 0.01);
+    for current in &settled[0].volts[1..3] {
+        assert!(current.abs() / OHMS_PER_AMP < 1.0e-6, "{current}");
+    }
+}
+
+/// A supply and a ground with resistance, both edges into the load: the same
+/// voltages as two switched resistors written by hand.
+#[test]
+fn a_resistive_supply_droops_as_switched_resistors_do() {
+    if !pinned_ngspice() {
+        return;
+    }
+    const RAILS: &str = "Vs src 0 1.8\nRs src avdd 200\nCd avdd 0 2p\nRg avss 0 100\nCg avss 0 1p";
+    let (rise, fall) = (NS, 9 * NS / 2);
+    let dir = oracle::unique_dir("supply-drivers", "droop");
+    let deck = format!(
+        "Switched resistors\n{RAILS}\n\
+         Vh h 0 PWL(0 0 1n 0 1.000001n 1 4.5n 1 4.500001n 0)\n\
+         Vl l 0 PWL(0 1 1n 1 1.000001n 0 4.5n 0 4.500001n 1)\n\
+         Sh avdd pa h 0 sw\nSl pa avss l 0 sw\n\
+         .model sw sw(ron={R_LOW} roff=1e12 vt=0.5)\nCa pa avss {C_LOAD:e}\n\
+         .tran 5p 8n 0 5p\n.control\nrun\nwrdata out.txt v(pa) v(avdd) v(avss)\n.endc\n.end\n"
+    );
+    std::fs::write(dir.join("switch.cir"), deck).unwrap();
+    let run_of = Command::new("ngspice")
+        .args(["-n", "-b", "switch.cir"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let text = std::fs::read_to_string(dir.join("out.txt"))
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&run_of.stderr)));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let rows: Vec<Vec<f64>> = text
+        .lines()
+        .map(|line| {
+            line.split_whitespace()
+                .map(|field| field.parse().unwrap())
+                .collect()
+        })
+        .collect();
+
+    let binding = drawing(l2e_binding("a", "pa", "a", STEP))
+        .replace(
+            &format!("{{ supply_relative = {ALPHA_LOW} }}"),
+            "{ supply_relative = 0 }",
+        )
+        .replace(
+            &format!("{{ supply_relative = {ALPHA_HIGH} }}"),
+            "{ supply_relative = 1 }",
+        );
+    let netlist = format!("Droop\n{RAILS}\nVbvdd bvdd 0 1");
+    let mut engine = driven(&netlist, &binding, &["pa", "avdd", "avss"]);
+    let samples = run(
+        &mut engine,
+        &[(rise, Logic::One), (fall, Logic::Zero)],
+        NS / 50,
+    );
+    let (mut droop, mut bounce) = (0.0_f64, 0.0_f64);
+    for sample in &samples {
+        let t_s = sample.tick_fs as f64 * 1.0e-15;
+        let after = rows
+            .partition_point(|row| row[0] < t_s)
+            .clamp(1, rows.len() - 1);
+        let (a, b) = (&rows[after - 1], &rows[after]);
+        let part = (t_s - a[0]) / (b[0] - a[0]);
+        for (column, found) in sample.volts.iter().enumerate() {
+            // `wrdata` repeats the time before each vector.
+            let (from, to) = (a[2 * column + 1], b[2 * column + 1]);
+            let expected = from + part * (to - from);
+            assert!(
+                (found - expected).abs() <= 2.0e-3,
+                "column {column} at {} fs: {found} V, not {expected} V",
+                sample.tick_fs
+            );
+        }
+        droop = droop.max(VDD - sample.volts[1]);
+        bounce = bounce.max(sample.volts[2]);
+    }
+    assert!(droop > 0.1 && bounce > 0.05, "{droop} V, {bounce} V");
+}
+
+/// One full cycle on still rails takes `C dV` from the supply, so `C dV^2` of
+/// energy at a full swing, with steps and with ramps far slower than the RC.
+#[test]
+fn a_cycle_takes_the_load_charge_from_the_supply() {
+    if !pinned_ngspice() {
+        return;
+    }
+    // `Fq` integrates the supply current: `v(q)` is the charge in pC.
+    let netlist = metered("Cl load 0 1p\nFq 0 q Vmd 1\nCq q 0 1p\nRq q 0 1e9");
+    let slow = Timing {
+        r_high: R_LOW,
+        ..RAMPED
+    };
+    for timing in [STEP, slow] {
+        // 100 ohm into 2 pF: the ramps are 2.5 to 5 time constants long.
+        let binding = drawing(l2e_binding("a", "pa", "a", timing))
+            .replace(&format!("= {R_LOW}\n"), "= 100\n");
+        let mut engine = driven(&netlist, &binding, &["pa", "q"]);
+        let samples = run(
+            &mut engine,
+            &[(NS / 2, Logic::One), (4 * NS, Logic::Zero)],
+            NS / 4,
+        );
+        let (first, last) = (&samples[0], &samples[samples.len() - 1]);
+        let charge = (last.volts[1] - first.volts[1]) * 1.0e-12;
+        let expected = 2.0 * C_LOAD * (ALPHA_HIGH - ALPHA_LOW) * VDD;
+        assert!(
+            (charge / expected - 1.0).abs() <= 0.005,
+            "t_rise {}: {charge} C, not {expected} C",
+            timing.t_rise
+        );
+    }
+}
+
+/// A released pin, held up from outside its domain, carries what `r_off`
+/// lets through and no more.
+#[test]
+fn a_released_bidirectional_pin_draws_nothing_beyond_its_off_resistance() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let driver = STEP.toml().replace(&format!("{C_LOAD:e}"), "0");
+    for (mode, released) in [("open_drain", Logic::One), ("tri_state", Logic::Z)] {
+        let bindings = format!(
+            "[profiles.io]\nkind = \"bidir\"\nmode = \"{mode}\"\n\
+             [profiles.io.driver]\nrail_current = true\n{driver}\
+             [profiles.io.receiver]\nv_il = 0.5\nv_ih = 1.0\nt_glitch = 0\n\n\
+             [[bindings]]\ndigital_port = \"a\"\ndirection = \"bidir\"\nprofile = \"io\"\n\
+             analog_node = \"pa\"\nsupply_domain = \"a\"\n"
+        );
+        let manifest = manifest(&bindings, ("avdd", "avss"));
+        let netlist = metered(&format!("Vup up 0 {VDD}\nRl load up 10k"));
+        let ports = [("a", PortDirection::Inout)];
+        let mut engine = engine(&netlist, &manifest, &ports, &["pa", "idd", "iss"]).unwrap();
+        engine.try_initialize(&[Logic::Zero]).unwrap();
+        let samples = run(&mut engine, &[(NS, released)], NS / 4);
+        // Driven low it sinks the pull-up's current.
+        assert!(samples[0].volts[2] / OHMS_PER_AMP > 1.0e-4, "{mode}");
+        for sample in samples.iter().filter(|sample| sample.tick_fs > NS) {
+            for current in &sample.volts[1..3] {
+                let amps = current.abs() / OHMS_PER_AMP;
+                assert!(amps <= VDD / 1.0e9, "{mode}: {amps} A");
+            }
+        }
+    }
+}
+
+/// An output that pulls its own resistive supply below ground fails the run;
+/// the same circuit senses good rails without the option.
+#[test]
+fn rails_collapsed_by_the_drivers_own_load_are_a_typed_failure() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let netlist = "Own load\nVs src 0 1.8\nRs src avdd 10k\nVavss avss 0 0\n\
+                   Vn neg 0 PWL(0 0 1n 0 1.2n -2)\nRl pa neg 1k\nVbvdd bvdd 0 1";
+    let plain = l2e_binding("a", "pa", "a", STEP);
+    let mut engine = driven(netlist, &plain, &["pa"]);
+    run(&mut engine, &[], NS / 4);
+
+    let mut engine = driven(netlist, &drawing(plain), &["pa"]);
+    engine
+        .try_advance(0, NS)
+        .expect("good rails while unloaded");
+    let error = engine
+        .try_advance(NS, 2 * NS)
+        .expect_err("a collapsed supply");
+    assert!(
+        matches!(error, Error::InvalidRails { binding: 0, .. }),
+        "{error}"
+    );
+}
+
+/// The supply source is a generated name, and the rails must still exist.
+#[test]
+fn a_drawing_driver_reserves_its_source_and_needs_its_rails() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let binding = drawing(l2e_binding("a", "pa", "a", STEP));
+    let ports = [("a", PortDirection::Output)];
+    let good = manifest(&binding, ("avdd", "avss"));
+    let clash = format!("{}\nBcb0d x 0 I=0", netlist());
+    assert!(matches!(
+        engine(&clash, &good, &ports, &["pa"]),
+        Err(Error::ReservedIdentifier { identifier, .. }) if identifier == "Bcb0d"
+    ));
+    for rails in [("nowhere", "avss"), ("avdd", "nowhere")] {
+        let manifest = manifest(&binding, rails);
+        let mut engine = engine(&netlist(), &manifest, &ports, &["pa"]).unwrap();
+        assert!(matches!(
+            engine.try_initialize(&[Logic::One]),
+            Err(Error::UnknownNode { node, .. }) if node == "nowhere"
+        ));
+    }
+}

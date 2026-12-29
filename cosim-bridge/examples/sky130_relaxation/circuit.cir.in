@@ -1,0 +1,14 @@
+SKY130 CMOS stage charging and discharging a capacitor
+* run.py replaces @LIBRARY@ and @CORNER@. Node `gate` is driven by the
+* manifest's `discharge` binding and the receiver reads `out`. The same text
+* is the circuit of the standalone ngspice run.
+.lib "@LIBRARY@" @CORNER@
+Vdd vdd 0 1.8
+Vss vss 0 0
+XMP drain gate vdd vdd sky130_fd_pr__pfet_01v8 w=2 l=0.15
+XMN drain gate vss vss sky130_fd_pr__nfet_01v8 w=1 l=0.15
+R1 drain out 10k
+C1 out 0 500f
+.ic v(out)=0
+.options reltol=1e-5
+.end

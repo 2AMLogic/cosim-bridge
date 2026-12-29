@@ -79,6 +79,10 @@
 //! - A comparator is evaluated at the child's time points alone. One on a
 //!   node the drive steps directly, through no capacitance, is seen at the
 //!   first point after the step and dated up to one step late.
+//! - A `circbyline` command of more than about a thousand words is dropped
+//!   with only a line on standard error. A library's `.model` card, its
+//!   continuations joined, can be far longer, so a long card is sent as `+`
+//!   continuation lines.
 //! - A source change is a step: the source takes its new value at the
 //!   committed tick, after the point the engine has read there. On the
 //!   `Drive` path a finite rise belongs in the netlist; the manifest path
@@ -1720,14 +1724,10 @@ impl NgspiceEngine {
                     line: line.to_owned(),
                 });
             }
-            batch.push_str("circbyline ");
-            batch.push_str(line);
-            batch.push('\n');
+            push_card(&mut batch, line);
         }
         for line in generated.lines() {
-            batch.push_str("circbyline ");
-            batch.push_str(line);
-            batch.push('\n');
+            push_card(&mut batch, line);
         }
         batch.push_str(&format!(
             "circbyline .tran {step:.17e} {stop:.17e} 0 {step:.17e}\ncircbyline .end\n"
@@ -2654,6 +2654,62 @@ fn strip_prompts(mut line: &str) -> &str {
         line = rest;
     }
     line
+}
+
+/// Most words of a card sent in one `circbyline` command. ngspice-47 was
+/// observed to drop a command of more than about a thousand, with only
+/// `circbyline: too many args` on its standard error.
+const MAX_CARD_WORDS: usize = 500;
+
+/// An upper bound on the words the child's command reader makes of `chunk`,
+/// which holds no unquoted blank: it also divides at `,`, `<`, `>` and `&`.
+fn command_words(chunk: &str) -> usize {
+    1 + chunk
+        .chars()
+        .map(|c| match c {
+            ',' => 1,
+            '<' | '>' | '&' => 2,
+            _ => 0,
+        })
+        .sum::<usize>()
+}
+
+/// Append `card` to `batch` as `circbyline` commands: one, or for a card of
+/// more than [`MAX_CARD_WORDS`] words the card and `+` continuations of it,
+/// divided at blanks outside quotes. A single blank-free or quoted stretch is
+/// never divided.
+fn push_card(batch: &mut String, card: &str) {
+    batch.push_str("circbyline ");
+    if card.split_whitespace().map(command_words).sum::<usize>() <= MAX_CARD_WORDS {
+        batch.push_str(card);
+        batch.push('\n');
+        return;
+    }
+    // A trailing comment would otherwise run onto continuation lines.
+    let card = include::strip_comment(card);
+    let mut quote = None;
+    let chunks = card.split(|c: char| {
+        match quote {
+            Some(open) if c == open => quote = None,
+            None if c == '"' || c == '\'' => quote = Some(c),
+            _ => {}
+        }
+        quote.is_none() && c.is_whitespace()
+    });
+    let mut words = 0;
+    for chunk in chunks.filter(|chunk| !chunk.is_empty()) {
+        let more = command_words(chunk);
+        if words > 0 {
+            if words + more > MAX_CARD_WORDS {
+                batch.push_str("\ncircbyline +");
+                words = 0;
+            }
+            batch.push(' ');
+        }
+        batch.push_str(chunk);
+        words += more;
+    }
+    batch.push('\n');
 }
 
 /// Whether the line is one the engine owns: an analysis or a control block.
@@ -3585,7 +3641,45 @@ impl AnalogEngine for NgspiceEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_corners, strip_prompts};
+    use super::{command_words, first_corners, push_card, strip_prompts, MAX_CARD_WORDS};
+
+    fn commands(card: &str) -> Vec<String> {
+        let mut batch = String::new();
+        push_card(&mut batch, card);
+        batch.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_short_card_is_sent_as_written() {
+        let card = "r1  a b 1k ; two  blanks";
+        assert_eq!(commands(card), [format!("circbyline {card}")]);
+    }
+
+    #[test]
+    fn a_long_card_is_divided_at_blanks_outside_quotes() {
+        for word in ["a=1", "x='1 + 2'", "{1 + 2}", "a,b", "a<b"] {
+            let card = [word; 2 * MAX_CARD_WORDS].join(" ");
+            let sent = commands(&format!("{card} $ not sent"));
+            assert!(sent.len() > 1, "{word}");
+            let mut joined = Vec::new();
+            for (index, line) in sent.iter().enumerate() {
+                let prefix = if index == 0 {
+                    "circbyline "
+                } else {
+                    "circbyline + "
+                };
+                let body = line.strip_prefix(prefix).unwrap();
+                let words: usize = body.split_whitespace().map(command_words).sum();
+                // A quoted stretch is one word to the child, not three.
+                if !word.contains('\'') {
+                    assert!(words <= MAX_CARD_WORDS, "{word}: {words}");
+                }
+                assert_eq!(body.matches('\'').count() % 2, 0, "{word}");
+                joined.push(body);
+            }
+            assert_eq!(joined.join(" "), card, "{word}");
+        }
+    }
 
     #[test]
     fn each_source_gives_its_first_corner_after_tick_zero() {

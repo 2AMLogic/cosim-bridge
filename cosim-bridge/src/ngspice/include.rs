@@ -55,7 +55,7 @@ pub(super) fn expand(netlist: &str, base_dir: Option<&Path>) -> Result<String, E
     Ok(expansion.deck)
 }
 
-fn strip_comment(line: &str) -> &str {
+pub(super) fn strip_comment(line: &str) -> &str {
     let line = line.split(['$', ';']).next().unwrap_or("");
     line.split("//").next().unwrap_or("").trim()
 }

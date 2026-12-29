@@ -388,6 +388,27 @@ fn a_local_reserved_name_in_an_included_subcircuit_loads() {
     engine.shutdown(Duration::from_secs(5)).unwrap();
 }
 
+/// A foundry library's `.model` card, its continuations joined, has more
+/// words than the child takes in one command.
+#[test]
+fn a_model_card_longer_than_one_command_loads() {
+    let parameters = "+ tc1=0 tc2=0\n".repeat(1_500);
+    let dir = files(&[(
+        "long.inc",
+        &format!(".model rm r rsh=1000\n{parameters}R1 nc 0 rm w=1u l=1u\n"),
+    )]);
+    if !pinned_ngspice() {
+        return;
+    }
+    let mut engine = driven("ngspice", ".include long.inc", Some(&dir))
+        .unwrap_or_else(|error| panic!("{error}"));
+    engine.try_initialize(&[Logic::One]).unwrap();
+    let mut volts = f64::NAN;
+    engine.drain_samples(|_, sample| volts = sample[0]);
+    assert!((volts - 0.5).abs() < 1e-9, "{volts}");
+    engine.shutdown(Duration::from_secs(5)).unwrap();
+}
+
 /// The design: `d` rises at 5 ns, then follows the inverse of `q` after
 /// 3 ns, a relaxation oscillator with the load.
 const DESIGN: &str = "`timescale 1ns/1ps

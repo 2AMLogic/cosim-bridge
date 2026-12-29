@@ -26,7 +26,7 @@ use cosim_bridge::scheduler::{
     AnalogEngine, AnalogResult, AnalogStep, Crossing, DigitalEngine, DigitalStatus,
 };
 use cosim_bridge::trace::{AnalogProbe, AnalogTrace, DigitalProbe, Quantity};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 const FS_PER_SECOND: f64 = 1.0e15;
 /// Maximum stop_time_fs accepted by the interactive WASM plant (100 us) so
@@ -42,23 +42,6 @@ pub const PRECISION_FS: NonZeroU64 = match NonZeroU64::new(1) {
     Some(precision) => precision,
     None => unreachable!(),
 };
-
-/// Optional environment overrides for the synthetic analog plant.
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
-pub struct PlantOverrides {
-    /// External pull-up resistance to `VDD` on open-drain nodes (ohms).
-    pub r_pull_ohm: Option<f64>,
-    /// Extra interconnect capacitance added to each node (farads).
-    pub c_bus_f: Option<f64>,
-    /// Damped ringing amplitude as a fraction of node `VDD` (Preset 2).
-    pub ring_amp_frac: Option<f64>,
-    /// Ringing oscillation frequency in GHz (Preset 2).
-    pub ring_freq_ghz: Option<f64>,
-    /// Ringing exponential decay time constant in picoseconds (Preset 2).
-    pub ring_tau_ps: Option<f64>,
-    /// Crosstalk spike peak amplitude as a fraction of node `VDD` (Preset 2).
-    pub spike_amp_frac: Option<f64>,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scenario {
@@ -1016,7 +999,6 @@ pub fn build_plant(
     manifest: &Manifest,
     scenario: Scenario,
     speculative: bool,
-    overrides: PlantOverrides,
     limits: Limits,
 ) -> Result<BuiltPlant, BuildError> {
     let unsupported = |message: String| BuildError::Unsupported(message);
@@ -1088,7 +1070,7 @@ pub fn build_plant(
             v_il: None,
             v_ih: None,
             r_pull_ohm: None,
-            c_ext_f: overrides.c_bus_f.unwrap_or(0.0),
+            c_ext_f: 0.0,
             has_driver: false,
             v_cap: 0.0,
             ringing: Vec::new(),
@@ -1118,11 +1100,9 @@ pub fn build_plant(
             }
             Profile::Bidir(p) => {
                 if p.mode == Mode::OpenDrain && node.r_pull_ohm.is_none() {
-                    node.r_pull_ohm = Some(overrides.r_pull_ohm.unwrap_or(520.0));
+                    node.r_pull_ohm = Some(520.0);
                     node.v_cap = supplies[signal.supply_domain].v_dd;
-                    if node.c_ext_f == 0.0 {
-                        node.c_ext_f = 100.0e-15;
-                    }
+                    node.c_ext_f = 100.0e-15;
                 }
                 pin_timings.push(OutPinTiming {
                     initial: Logic::Z,
@@ -1218,21 +1198,19 @@ pub fn build_plant(
 
                 let primary_node = pin_node_indices[0];
                 let v_dd = nodes[primary_node].v_dd;
-                let ring_amp = overrides.ring_amp_frac.unwrap_or(0.52) * v_dd;
-                let ring_freq_ghz = overrides.ring_freq_ghz.unwrap_or(2.0);
-                let omega = 2.0 * PI * ring_freq_ghz * 1.0e-6; // rad/fs (1 GHz = 1e-6 cycles/fs)
-                let ring_tau_fs = overrides.ring_tau_ps.unwrap_or(450.0) * 1000.0;
+                let ring_amp = 0.52 * v_dd;
+                let omega = 2.0 * PI * 2.0 * 1.0e-6; // 2.0 GHz in rad/fs (1 GHz = 1e-6 cycles/fs)
                 let ring_start = t_rise_edge.saturating_add(pin_timings[0].t_rise_fs / 2);
                 nodes[primary_node].ringing.push(RingingBurst {
                     start_fs: ring_start,
                     amp_v: ring_amp,
                     omega_rad_per_fs: omega,
-                    tau_fs: ring_tau_fs.max(1000.0),
+                    tau_fs: 450_000.0, // 450 ps
                 });
 
                 let spike_center = scale(3150, 6000);
                 let spike_half_w = scale(40, 6000).max(2_000);
-                let spike_amp = overrides.spike_amp_frac.unwrap_or(0.85) * v_dd;
+                let spike_amp = 0.85 * v_dd;
                 nodes[primary_node].spikes.push(SpikePulse {
                     center_fs: spike_center,
                     half_width_fs: spike_half_w,

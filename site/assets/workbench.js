@@ -617,8 +617,7 @@ function buildWorkerPayload() {
     manifest_text: state.manifestText,
     scenario: preset ? preset.scenario : "custom",
     speculative: state.speculative,
-    vcd_timescale: "1fs",
-    plant: {}
+    vcd_timescale: "1fs"
   };
 }
 

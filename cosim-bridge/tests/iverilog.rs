@@ -77,7 +77,7 @@
 //!
 //! The oracle is the `iverilog` and `vvp` on the path; the compiler's banner
 //! is printed with each case. CI installs the Ubuntu 24.04 package, Icarus
-//! Verilog 12.0, and runs these comparisons under [`REQUIRE_IVERILOG`].
+//! Verilog 12.0, and runs these comparisons under `COSIM_BRIDGE_REQUIRE_IVERILOG`.
 //! Observed on 2026-12-27 with `cargo test -p cosim-bridge --test iverilog --
 //! --nocapture`, on an 8-vCPU x86-64 host, with Icarus Verilog 13.0 (stable)
 //! and with that 12.0-2build2 package, unpacked from its Debian archive
@@ -93,7 +93,7 @@
 //! cannot be launched, fails its probe or does not answer it in time fails
 //! either way.
 
-// The required ngspice guard is not used here: Icarus has its own.
+// The required ngspice guard is not used here.
 #[allow(dead_code)]
 #[path = "common/oracle.rs"]
 mod oracle;
@@ -104,7 +104,7 @@ use cosim_bridge::scheduler::{
     commit_tick, AnalogEngine, AnalogResult, AnalogStep, Coordinator, Crossing, DigitalEngine,
     DigitalStatus, Options, RunSummary,
 };
-use oracle::{probe, run_stage, unique_dir};
+use oracle::{required_iverilog, run_stage, unique_dir};
 use std::fmt::Write as _;
 use std::fs;
 use std::time::Duration;
@@ -123,7 +123,6 @@ const V_DD: f64 = 1.0;
 /// femtoseconds, for its rounding up to be in no doubt.
 const TICK_MARGIN_FS: f64 = 1.0e-3;
 const TIMEOUT: Duration = Duration::from_secs(60);
-const REQUIRE_IVERILOG: &str = "COSIM_BRIDGE_REQUIRE_IVERILOG";
 /// The receiver model, compiled with the testbench of each case.
 const RECEIVER: &str = include_str!("iverilog/receiver.v");
 
@@ -611,15 +610,8 @@ fn run_oracle(name: &str, top: &str, stop_fs: u64) -> Result<Vec<(u64, Logic)>, 
 /// `iverilog` compiles the testbench and `vvp` runs it. Without them an
 /// ordinary run skips; under `COSIM_BRIDGE_REQUIRE_IVERILOG` it fails.
 fn oracle_on_path() -> bool {
-    let probed =
-        |program: &str| probe(program, &["-V"], TIMEOUT).unwrap_or_else(|error| panic!("{error}"));
-    let (compiler, runtime) = (probed("iverilog"), probed("vvp"));
-    let (Some(banner), Some(_)) = (compiler, runtime) else {
-        let message = "iverilog and vvp are not both installed";
-        if std::env::var_os(REQUIRE_IVERILOG).is_some_and(|value| !value.is_empty()) {
-            panic!("{message}: {REQUIRE_IVERILOG} is set, so the comparison cannot run");
-        }
-        eprintln!("skipped: {message}");
+    let cannot_run = Some("the comparison cannot run");
+    let Some(banner) = required_iverilog(TIMEOUT, cannot_run) else {
         return false;
     };
     let version = banner

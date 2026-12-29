@@ -84,7 +84,7 @@
 mod common;
 #[allow(
     dead_code,
-    reason = "the live closed loop uses the probe and the required guard alone"
+    reason = "the live closed loop uses the required guards and scratch directories alone"
 )]
 #[path = "common/oracle.rs"]
 mod oracle;
@@ -106,7 +106,7 @@ use cosim_bridge::trace::{
     write_bundle, AnalogProbe, BundleOptions, Quantity, RecordingAnalog, RecordingDigital,
     RAW_FILE, SUMMARY_FILE, VCD_FILE,
 };
-use oracle::{probe, required_ngspice, unique_dir};
+use oracle::{required_iverilog, required_ngspice, unique_dir};
 use std::fs;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -136,7 +136,6 @@ const VOLTAGE_TOLERANCE_V: f64 = 1.0e-5;
 const TIME_TOLERANCE_FS: f64 = 1_000.0;
 const TIMEOUT: Duration = Duration::from_secs(60);
 const PINNED_ORACLE: &str = "ngspice-47";
-const REQUIRE_IVERILOG: &str = "COSIM_BRIDGE_REQUIRE_IVERILOG";
 
 /// The controller's decisions, the module left open: [`controller`] says
 /// how it ends.
@@ -214,30 +213,13 @@ fn plant(vin: f64, tau_fs: f64, extra: &str) -> String {
     )
 }
 
-/// Whether Icarus Verilog can run here: an ordinary run without it skips,
-/// and under `COSIM_BRIDGE_REQUIRE_IVERILOG` it fails.
-fn iverilog_on_path() -> bool {
-    let probed =
-        |program: &str| probe(program, &["-V"], TIMEOUT).unwrap_or_else(|error| panic!("{error}"));
-    let (compiler, runtime) = (probed("iverilog"), probed("vvp"));
-    if compiler.is_some() && runtime.is_some() {
-        return true;
-    }
-    let message = "iverilog and vvp are not both installed";
-    if std::env::var_os(REQUIRE_IVERILOG).is_some_and(|value| !value.is_empty()) {
-        panic!("{message}: {REQUIRE_IVERILOG} is set");
-    }
-    eprintln!("skipped: {message}");
-    false
-}
-
 /// Whether both engines can run here. Each missing one has already failed
 /// its run under its `COSIM_BRIDGE_REQUIRE_*` switch; both are probed
 /// whatever the other said.
 fn engines_on_path() -> bool {
     let ngspice = required_ngspice(Some(PINNED_ORACLE), TIMEOUT, "the closed loop cannot run");
-    let icarus = iverilog_on_path();
-    ngspice.is_some() && icarus
+    let icarus = required_iverilog(TIMEOUT, None);
+    ngspice.is_some() && icarus.is_some()
 }
 
 fn ports() -> Vec<Port> {

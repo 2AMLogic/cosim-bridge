@@ -68,7 +68,7 @@ use cosim_bridge::trace::{
     write_bundle, AnalogProbe, Quantity, RecordingAnalog, RecordingDigital, RAW_FILE, SUMMARY_FILE,
     VCD_FILE,
 };
-use oracle::{probe, unique_dir};
+use oracle::{required_iverilog, unique_dir};
 use oscillator::RcOscillator;
 use std::fs;
 use std::num::NonZeroU64;
@@ -81,7 +81,6 @@ use std::time::{Duration, Instant};
 const NS: u64 = 1_000_000;
 const PS: u64 = 1_000;
 const TIMEOUT: Duration = Duration::from_secs(60);
-const REQUIRE_IVERILOG: &str = "COSIM_BRIDGE_REQUIRE_IVERILOG";
 
 /// The time constant of the switched RC, 10 ns, in femtoseconds.
 const TAU_FS: f64 = 10_000_000.0;
@@ -99,23 +98,6 @@ const C_LOAD: f64 = 1.0e-11;
 /// The grid of the switched RC: a precision and a polling interval of 10 ps.
 const POLL_FS: u64 = 10 * PS;
 const RC_STOP_FS: u64 = 50 * NS;
-
-/// Whether Icarus Verilog can run here: an ordinary run without it skips,
-/// and under `COSIM_BRIDGE_REQUIRE_IVERILOG` it fails.
-fn iverilog_on_path() -> bool {
-    let probed =
-        |program: &str| probe(program, &["-V"], TIMEOUT).unwrap_or_else(|error| panic!("{error}"));
-    let (compiler, runtime) = (probed("iverilog"), probed("vvp"));
-    if compiler.is_some() && runtime.is_some() {
-        return true;
-    }
-    let message = "iverilog and vvp are not both installed";
-    if std::env::var_os(REQUIRE_IVERILOG).is_some_and(|value| !value.is_empty()) {
-        panic!("{message}: {REQUIRE_IVERILOG} is set");
-    }
-    eprintln!("skipped: {message}");
-    false
-}
 
 fn port(name: &str, direction: PortDirection, width: u32) -> Port {
     Port {
@@ -486,7 +468,7 @@ endmodule
 /// the plant at theirs.
 #[test]
 fn the_switched_rc_through_a_verilog_design_shows_the_receiver_events_at_their_ticks() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let source = source("switched_rc", SWITCHED_RC);
@@ -596,7 +578,7 @@ fn oscillate(precision_fs: u64, stop_fs: u64) -> Oscillation {
 /// and grid error, at two precisions, for at least two steady periods.
 #[test]
 fn the_delayed_inverter_loop_through_verilog_oscillates_at_the_closed_form_period() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let (period_ns, kappa) = oscillator::closed_form();
@@ -642,7 +624,7 @@ endmodule
 /// coordinator last settled.
 #[test]
 fn a_batch_at_a_sampling_edge_is_seen_by_that_edge_and_stamped_at_the_same_tick() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let engine = compile(
@@ -720,7 +702,7 @@ endmodule
 /// side is not stamped there.
 #[test]
 fn a_pulse_between_two_poll_points_fails_before_any_exchange_is_published() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let mut digital = compile(
@@ -765,7 +747,7 @@ fn a_pulse_between_two_poll_points_fails_before_any_exchange_is_published() {
 /// Both startup batches schedule updates for the same physical tick.
 #[test]
 fn a_change_the_power_on_batch_schedules_is_shown_at_its_tick_after_tick_zero_settles_twice() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let text = "\
@@ -813,7 +795,7 @@ endmodule
 /// adapter's vectors are the binder's tables.
 #[test]
 fn vectors_of_the_widest_accepted_width_cross_the_boundary_unshifted() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let width = MAX_BOUND_BITS as u32;
@@ -851,7 +833,7 @@ fn vectors_of_the_widest_accepted_width_cross_the_boundary_unshifted() {
 
 #[test]
 fn four_states_and_the_binders_bit_order_cross_the_boundary() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let toml = r#"
@@ -987,7 +969,7 @@ supply_domain = "core"
 /// bundles, the three files of each.
 #[test]
 fn two_runs_of_the_verilog_oscillator_give_byte_identical_bundles() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let stop_fs = 2_500 * NS;
@@ -1051,7 +1033,7 @@ fn run_with(
 /// exchange from stale outputs.
 #[test]
 fn failures_are_typed_and_each_one_reaps_the_simulator() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
 
@@ -1246,7 +1228,7 @@ fn failures_are_typed_and_each_one_reaps_the_simulator() {
 /// Bindings the adapter cannot run are refused before anything is compiled.
 #[test]
 fn unsupported_bindings_are_refused_before_anything_is_compiled() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let source = source("shapes", SHAPES);
@@ -1364,7 +1346,7 @@ fn unsupported_bindings_are_refused_before_anything_is_compiled() {
 
 #[test]
 fn power_on_and_internal_sampling_edges_see_the_current_batch() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let mut digital = compile(
@@ -1406,7 +1388,7 @@ endmodule
 
 #[test]
 fn a_one_femtosecond_pulse_after_a_repeated_startup_settle_is_off_grid() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let mut digital = compile(
@@ -1447,7 +1429,7 @@ endmodule
 
 #[test]
 fn ascending_vectors_and_explicit_one_bit_selects_follow_hdl_indices() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let mut digital = compile(
@@ -1491,7 +1473,7 @@ endmodule
 
 #[test]
 fn compile_timeouts_are_typed_and_artifacts_are_isolated() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let parent = unique_dir("iverilog-engine", "shared-parent");
@@ -1528,7 +1510,7 @@ fn compile_timeouts_are_typed_and_artifacts_are_isolated() {
 
 #[test]
 fn a_rejected_input_batch_reaps_a_live_simulation() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let mut digital = one_bit_engine(
@@ -1554,7 +1536,7 @@ fn a_rejected_input_batch_reaps_a_live_simulation() {
 
 #[test]
 fn the_final_representable_tick_settles_without_advancing_time() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let mut digital = compile(
@@ -1593,7 +1575,7 @@ fn executable(name: &str, script: &str) -> PathBuf {
 
 #[test]
 fn each_ready_or_finished_exchange_requires_its_own_final_outputs() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     for response in [
@@ -1642,7 +1624,7 @@ read -r command
 
 #[test]
 fn a_noisy_finish_is_classified_after_stdout_is_drained() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let text = "
@@ -1671,7 +1653,7 @@ endmodule
 #[cfg(target_os = "linux")]
 #[test]
 fn pipe_backpressure_is_inside_the_settle_deadline() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let simulator = executable(
@@ -1729,7 +1711,7 @@ time.sleep(30)
 /// on the way to one must fail before the landing is committed.
 #[test]
 fn a_change_before_an_off_precision_landing_fails_before_it_is_committed() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let text = "
@@ -1768,7 +1750,7 @@ endmodule
 /// it does in an ordinary compilation, not the testbench's femtosecond.
 #[test]
 fn a_source_without_a_timescale_does_not_inherit_the_testbenchs() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     const SECOND: u64 = 1_000_000_000_000_000;
@@ -1808,7 +1790,7 @@ fn a_source_without_a_timescale_does_not_inherit_the_testbenchs() {
 
 #[test]
 fn a_finish_followed_by_more_output_than_is_retained_is_still_a_finish() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let mut digital = one_bit_engine(
@@ -1830,7 +1812,7 @@ endmodule
 
 #[test]
 fn delta_cycle_transitions_reach_the_trace_in_order() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     let engine = one_bit_engine(
@@ -1862,7 +1844,7 @@ endmodule
 
 #[test]
 fn a_select_of_a_multidimensional_port_is_refused() {
-    if !iverilog_on_path() {
+    if required_iverilog(TIMEOUT, None).is_none() {
         return;
     }
     for (direction, text) in [

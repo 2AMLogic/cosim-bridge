@@ -27,7 +27,7 @@ use cosim_bridge::trace::{
     write_bundle, AnalogProbe, BundleOptions, Quantity, RecordingAnalog, RecordingDigital,
     RAW_FILE, SUMMARY_FILE, VCD_FILE,
 };
-use oracle::{probe, required_ngspice, run_stage, unique_dir};
+use oracle::{required_iverilog, required_ngspice, run_stage, unique_dir};
 use std::fs;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -679,14 +679,7 @@ fn compare_with_batch(corner: &str, live: &Run) -> (f64, f64) {
 
 #[test]
 fn a_multi_file_plant_agrees_with_ngspice_at_two_corners() {
-    let probed =
-        |program: &str| probe(program, &["-V"], TIMEOUT).unwrap_or_else(|error| panic!("{error}"));
-    let icarus = probed("iverilog").is_some() && probed("vvp").is_some();
-    let require = std::env::var_os("COSIM_BRIDGE_REQUIRE_IVERILOG");
-    assert!(
-        icarus || require.is_none_or(|value| value.is_empty()),
-        "iverilog and vvp are not both installed"
-    );
+    let icarus = required_iverilog(TIMEOUT, None).is_some();
     if !pinned_ngspice() || !icarus {
         return;
     }

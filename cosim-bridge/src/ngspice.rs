@@ -344,6 +344,10 @@ const DIAGNOSIS_LINES: usize = 12;
 const OUTPUT_TAIL_LINES: usize = 36;
 /// Bytes of an unterminated line a timeout carries.
 const PARTIAL_BYTES: usize = 512;
+/// Longest wait, once a child that timed out has been killed, for the rest
+/// of what it wrote. Its pipes end at once unless a process it started
+/// still holds them.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// What the child's output says when its solver could not go on.
 const SOLVER_FAILURES: [&str; 6] = [
     "converg",
@@ -366,7 +370,8 @@ pub struct Options {
     /// proposed past it. At least one.
     pub stop_fs: u64,
     /// Longest one exchange may take, from the send of its commands to the
-    /// end of the child's answer.
+    /// end of the child's answer. A child that overruns it is killed, so
+    /// that everything it wrote can be read into the [`Error::Timeout`].
     pub timeout: Duration,
 }
 
@@ -1227,6 +1232,10 @@ pub struct NgspiceEngine {
     partial: Arc<Mutex<Vec<u8>>>,
     error_tail: Arc<Mutex<VecDeque<String>>>,
     error_lines: Arc<Mutex<u64>>,
+    /// Disconnects when the standard error thread ends.
+    error_end: Receiver<()>,
+    /// `error_lines` when the child last answered an exchange.
+    answered_errors: u64,
     options: Options,
     min_interval_fs: u64,
     drive: Coupling,
@@ -1611,10 +1620,17 @@ impl NgspiceEngine {
         let error_tail = Arc::new(Mutex::new(VecDeque::new()));
         let error_lines = Arc::new(Mutex::new(0));
         let (tail, count) = (error_tail.clone(), error_lines.clone());
+        // Disconnects when the reader thread ends and drops its end.
+        let (reading, error_end) = std::sync::mpsc::channel::<()>();
+        #[cfg(test)]
+        let lag = tests::STDERR.get().lag();
         spawn_reader(
             child.stderr.take().expect("stderr is piped"),
             Arc::default(),
             move |line| {
+                let _held = &reading;
+                #[cfg(test)]
+                std::thread::sleep(lag);
                 let mut tail = tail.lock().expect("error tail");
                 if tail.len() == OUTPUT_TAIL_LINES {
                     tail.pop_front();
@@ -1631,6 +1647,8 @@ impl NgspiceEngine {
             partial,
             error_tail,
             error_lines,
+            error_end,
+            answered_errors: 0,
             min_interval_fs: min_interval_fs(options.max_step_fs),
             options,
             drive,
@@ -1648,6 +1666,8 @@ impl NgspiceEngine {
             statistics: Statistics::default(),
             failure: None,
         };
+        #[cfg(test)]
+        tests::STDERR.get().before_load(&engine.error_lines);
         engine
             .load(netlist, generated)
             .inspect_err(|_| {
@@ -1781,7 +1801,10 @@ impl NgspiceEngine {
             .next()
             .unwrap_or("")
             .to_owned();
-        let since = *self.error_lines.lock().expect("error count");
+        // Standard error from the last answer on belongs to this exchange,
+        // so the first one includes what the child wrote while starting,
+        // however early its thread read it.
+        let since = self.answered_errors;
         // One deadline covers the send and the whole answer.
         let started = Instant::now();
         let sent = format!("{batch}echo {sentinel}\n").into_bytes();
@@ -1799,15 +1822,19 @@ impl NgspiceEngine {
             };
             match received {
                 Ok(line) => match strip_prompts(&line) {
-                    answer if answer == sentinel => return Ok(lines),
+                    answer if answer == sentinel => {
+                        self.answered_errors = *self.error_lines.lock().expect("error count");
+                        return Ok(lines);
+                    }
                     answer => lines.push(answer.to_owned()),
                 },
                 Err(RecvTimeoutError::Timeout) => {
+                    self.abandon(&mut lines);
                     return Err(Error::Timeout {
                         command,
                         timeout: self.options.timeout,
                         context: self.unanswered(&lines, since),
-                    })
+                    });
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     std::thread::sleep(Duration::from_millis(20));
@@ -1815,6 +1842,27 @@ impl NgspiceEngine {
                 }
             }
         }
+    }
+
+    /// Give up on a child that did not answer in time: kill and reap it,
+    /// then take in what it had written that its reader threads had yet to
+    /// deliver, adding the standard output to `lines`. Waiting for the end
+    /// of both pipes, and no longer than [`DRAIN_GRACE`], leaves nothing to
+    /// how those threads were scheduled.
+    fn abandon(&mut self, lines: &mut Vec<String>) {
+        // A child that cannot be killed cannot be waited for either.
+        if self.child.kill().is_ok() {
+            let _ = self.child.wait();
+        }
+        let started = Instant::now();
+        let remaining = || DRAIN_GRACE.saturating_sub(started.elapsed());
+        while !remaining().is_zero() {
+            match self.lines.recv_timeout(remaining()) {
+                Ok(line) => lines.push(strip_prompts(&line).to_owned()),
+                Err(_) => break,
+            }
+        }
+        let _ = self.error_end.recv_timeout(remaining());
     }
 
     /// What the child did emit in an exchange it never finished, bounded
@@ -3642,6 +3690,92 @@ impl AnalogEngine for NgspiceEngine {
 #[cfg(test)]
 mod tests {
     use super::{command_words, first_corners, push_card, strip_prompts, MAX_CARD_WORDS};
+    #[cfg(unix)]
+    use super::{Drive, Error, NgspiceEngine, Options};
+    use std::cell::Cell;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// Where the standard error thread of an engine started on this thread
+    /// is held, relative to the engine's own.
+    #[derive(Clone, Copy)]
+    pub(super) enum Stderr {
+        Unscheduled,
+        /// Its first line is counted before the first exchange begins.
+        #[cfg(unix)]
+        ReadFirst,
+        /// It delivers each line this long after reading it.
+        #[cfg(unix)]
+        Lagging(Duration),
+    }
+
+    thread_local! {
+        pub(super) static STDERR: Cell<Stderr> = const { Cell::new(Stderr::Unscheduled) };
+    }
+
+    impl Stderr {
+        pub(super) fn lag(self) -> Duration {
+            match self {
+                #[cfg(unix)]
+                Self::Lagging(lag) => lag,
+                _ => Duration::ZERO,
+            }
+        }
+
+        pub(super) fn before_load(self, lines: &Mutex<u64>) {
+            #[cfg(unix)]
+            if matches!(self, Self::ReadFirst) {
+                let started = Instant::now();
+                while *lines.lock().expect("error count") == 0 {
+                    assert!(started.elapsed() < Duration::from_secs(10), "no stderr");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+    }
+
+    /// The `Error::Timeout` context of a child that writes to both streams
+    /// and stops answering, under `schedule`.
+    #[cfg(unix)]
+    fn mute_timeout(schedule: Stderr) -> String {
+        STDERR.set(schedule);
+        let error = NgspiceEngine::spawn(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ngspice/mute-ngspice.sh"),
+            "Title",
+            Drive {
+                source: "Vdrive".to_owned(),
+                volts_per_count: 1.0,
+                unknown_voltage: 0.5,
+            },
+            vec![],
+            &[],
+            Options {
+                max_step_fs: 10,
+                stop_fs: 1_000,
+                timeout: Duration::from_secs(2),
+            },
+        )
+        .unwrap_err();
+        STDERR.set(Stderr::Unscheduled);
+        match error {
+            Error::Timeout { context, .. } => context,
+            other => panic!("{other}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timeout_carries_startup_stderr_read_before_the_exchange() {
+        let context = mute_timeout(Stderr::ReadFirst);
+        assert!(context.contains("trouble"), "{context}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timeout_carries_stderr_delivered_after_the_deadline() {
+        let context = mute_timeout(Stderr::Lagging(Duration::from_millis(2_500)));
+        assert!(context.contains("trouble"), "{context}");
+    }
 
     fn commands(card: &str) -> Vec<String> {
         let mut batch = String::new();

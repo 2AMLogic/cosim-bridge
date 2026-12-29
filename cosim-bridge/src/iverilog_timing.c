@@ -47,6 +47,7 @@ enum {
     VALUE_CHANGE = 1,
     AT_START_OF_TIME = 5,
     READ_WRITE_SYNC = 6,
+    NEXT_SIM_TIME = 8,
     START_OF_SIMULATION = 11,
     BINARY_STRING = 1,
     SIM_TIME = 2,
@@ -60,7 +61,7 @@ typedef struct {
 
 static Input *inputs;
 static size_t input_count;
-static Handle request, ready, target;
+static Handle request, ready, target, probe;
 
 static void put(Handle signal, char *bits) {
     SimValue value = {.format = BINARY_STRING, .value.string = bits};
@@ -111,6 +112,34 @@ static int schedule(Callback *callback) {
     return 0;
 }
 
+/* A forced inout net does not change when the design's drivers of it do, so
+ * the testbench samples the drivers once in every later time step, after the
+ * active and nonblocking queues have drained. */
+static void watch(void);
+
+static int sample(Callback *callback) {
+    static int level;
+    (void)callback;
+    level = !level;
+    put(probe, level ? "1" : "0");
+    watch();
+    return 0;
+}
+
+static int next_time(Callback *callback) {
+    (void)callback;
+    SimTime now = {.type = SIM_TIME};
+    Callback sync = {.reason = READ_WRITE_SYNC, .run = sample, .time = &now};
+    vpi_register_cb(&sync);
+    return 0;
+}
+
+static void watch(void) {
+    SimTime now = {.type = SIM_TIME};
+    Callback next = {.reason = NEXT_SIM_TIME, .run = next_time, .time = &now};
+    vpi_register_cb(&next);
+}
+
 static int setup(Callback *callback) {
     (void)callback;
     request = vpi_handle_by_name("cosim_top.cosim_request", NULL);
@@ -138,6 +167,12 @@ static int setup(Callback *callback) {
 
     Callback change = {.reason = VALUE_CHANGE, .run = schedule, .object = request};
     vpi_register_cb(&change);
+
+    Handle watched = vpi_handle_by_name("cosim_top.COSIM_INOUT_BITS", NULL);
+    if (strtoull(bits(watched), NULL, 2) != 0) {
+        probe = vpi_handle_by_name("cosim_top.cosim_probe", NULL);
+        watch();
+    }
     return 0;
 }
 

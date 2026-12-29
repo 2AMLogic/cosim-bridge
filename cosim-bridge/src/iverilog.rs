@@ -23,21 +23,58 @@
 //! packed-vector binding gives the adapter its bits in the order the
 //! manifest fixed, and the analog side reads them in that order. A scalar
 //! port is a binding without `bits`; a packed vector is a slice `msb:lsb` of
-//! a Verilog `wire` or `reg`. Any other shape is [`Error::Unsupported`]: an
-//! `inout` port, a bit beyond its port's width, a scalar binding of a wider
-//! port, a port missing from the list, a port bound as both input and
-//! output, a design with no bound output, or more than [`MAX_BOUND_BITS`]
+//! a Verilog `wire` or `reg`, or of an `inout` net (see below). Any other
+//! shape is [`Error::Unsupported`]: a bit beyond its port's width, a scalar
+//! binding of a wider port, a port missing from the list, a port bound as both
+//! input and output, an `inout` bit not bound exactly once in each table, a
+//! design with no bound output, or more than [`MAX_BOUND_BITS`]
 //! bits on one side, which one command line cannot carry. A port name is
 //! `instance.port`; every port must name the same instance, which the
 //! testbench instantiates, or none at all, in which case
 //! [`Options::instance`] names it.
+//!
+//! # `inout` ports
+//!
+//! A bound `inout` bit sits in both tables, as the binder puts it there for a
+//! `direction = "bidir"` pin: `<port>.drv` in the output vector and
+//! `<port>.obs` in the input vector.
+//!
+//! - **`.obs`** is forced onto the bit at the start of the landing's time slot,
+//!   so everything in the design that reads the net sees the analog level
+//!   (`0`, `1` or `x`), whether the design drives the bit or releases it. The
+//!   design's own drive does not reach its own receivers except through the
+//!   analog side, which answers no sooner than the next landing. The `force`
+//!   is made by a harness process woken at the start of the slot: a design
+//!   process that its own delay had already scheduled for that very tick may
+//!   still read the previous level, as in any same-tick Verilog race.
+//! - **`.drv`** is the design's own drive (`0`, `1`, `z` or `x`), read with the
+//!   IEEE Std 1364 `$countdrivers` system function, which looks past the
+//!   `force`. A forced net does not change when its drivers do, so the timing
+//!   module also samples the drivers once in every later time step; a change
+//!   between landings is [`Error::OffGrid`], as for an output.
+//!
+//! `$countdrivers` counts drivers without their strengths, so a pull would read
+//! as a strong level. The adapter therefore runs an `inout` port only when
+//! every bit of its net has at most one driver, of default (strong) strength,
+//! and refuses it with [`Error::Unsupported`] after compiling when Icarus marks
+//! the net as needing resolution. That refuses, on any bit of the port, bound
+//! or not: a second driver (a second `assign`, or another module's), `pullup`,
+//! `pulldown`, a strength specification, `tri0`, `tri1`, `supply0` or
+//! `supply1`, a `bufif`, `notif` or switch primitive, and `tran`. Drive an
+//! `inout` with one continuous assignment such as
+//! `assign sda = low ? 1'b0 : 1'bz;`, and leave the pull-up to the analog
+//! side. The check reads the compiled netlist and errs towards refusing: an
+//! `assign` that concatenates or replicates a pulled internal net into the
+//! port may be refused too. A design that itself `force`s or `release`s a bound `inout` net is
+//! not supported and is not detected.
 //!
 //! # The exchange
 //!
 //! - **Commands.** `A <tick> <bits>` supplies the full input batch in binder
 //!   order. The harness stages the batch and the timing callback applies it
 //!   at the start of the requested slot, before active design events. This
-//!   includes sampling edges scheduled by the design itself. The first
+//!   includes sampling edges scheduled by the design itself; for the one
+//!   qualification, on `inout` levels, see above. The first
 //!   batch for tick zero initializes the harness input registers before
 //!   the design's initial blocks run.
 //! - **Replies.** `C <tick> <bits>` reports output changes at the simulator's
@@ -82,7 +119,7 @@
 //! supported: a free-running clock whose edges fall between lattice ticks
 //! moves an output off the grid, and a delay shorter than the interval that
 //! reaches an output does the same. Internal signals may change anywhere;
-//! only outputs are checked.
+//! only outputs, and the design's drive of bound `inout` bits, are checked.
 //!
 //! An analog landing off the precision grid, or a stop there, exchanges
 //! nothing, but the coordinator still has the adapter
@@ -108,6 +145,7 @@ use crate::boundary::{Port, PortDirection, Signal};
 use crate::connect::Logic;
 use crate::scheduler::{DigitalEngine, DigitalFailure, DigitalFailureKind, DigitalStatus};
 use crate::trace::{DigitalProbe, DigitalSignal};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -417,15 +455,37 @@ struct BoundPort {
     width: u32,
 }
 
+/// Where one bit of a boundary vector lives in the testbench.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    /// A port of `Layout::inputs` or `Layout::outputs`, by the table's side.
+    Port(usize),
+    /// An entry of `Layout::inout_bits`.
+    Inout(usize),
+}
+
+/// One bound bit of an `inout` port: in both tables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InoutBit {
+    /// Index into `Layout::inouts`.
+    port: usize,
+    bit: Option<u32>,
+    /// Which tables have claimed it.
+    observed: bool,
+    driven: bool,
+}
+
 /// The testbench of one design, with its ports and bit tables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Layout {
     instance: String,
     inputs: Vec<BoundPort>,
     outputs: Vec<BoundPort>,
-    /// For each input-vector index: `(port, bit)`, in table order.
-    input_bits: Vec<(usize, Option<u32>)>,
-    output_bits: Vec<(usize, Option<u32>)>,
+    inouts: Vec<BoundPort>,
+    inout_bits: Vec<InoutBit>,
+    /// For each input-vector index: `(slot, bit)`, in table order.
+    input_bits: Vec<(Slot, Option<u32>)>,
+    output_bits: Vec<(Slot, Option<u32>)>,
     /// For each output-vector index: `port` or `port[bit]`, for errors.
     output_names: Vec<String>,
 }
@@ -457,6 +517,8 @@ impl Layout {
             instance: instance.to_owned(),
             inputs: Vec::new(),
             outputs: Vec::new(),
+            inouts: Vec::new(),
+            inout_bits: Vec::new(),
             input_bits: Vec::new(),
             output_bits: Vec::new(),
             output_names: Vec::new(),
@@ -474,6 +536,16 @@ impl Layout {
             .collect();
         if let Some(name) = shared.first() {
             return unsupported(format!("port `{name}` is bound as both input and output"));
+        }
+        if let Some(lone) = layout
+            .inout_bits
+            .iter()
+            .find(|bit| !(bit.observed && bit.driven))
+        {
+            return unsupported(format!(
+                "inout bit `{}` is bound in one table only",
+                label(&layout.inouts[lone.port].name, lone.bit)
+            ));
         }
         Ok(layout)
     }
@@ -500,13 +572,8 @@ impl Layout {
         } else {
             PortDirection::Output
         };
-        if port.direction == PortDirection::Inout {
-            return unsupported(format!(
-                "port `{}` is an inout, which this adapter does not run",
-                signal.port
-            ));
-        }
-        if port.direction != wanted {
+        let inout = port.direction == PortDirection::Inout;
+        if !inout && port.direction != wanted {
             return unsupported(format!(
                 "port `{}` is {} but sits in the {side} table",
                 signal.port, port.direction
@@ -525,10 +592,10 @@ impl Layout {
                 signal.port, port.width
             ));
         }
-        let table = if is_input {
-            &mut self.inputs
-        } else {
-            &mut self.outputs
+        let table = match (inout, is_input) {
+            (true, _) => &mut self.inouts,
+            (false, true) => &mut self.inputs,
+            (false, false) => &mut self.outputs,
         };
         let index = match table.iter().position(|bound| bound.name == name) {
             Some(index) => index,
@@ -540,11 +607,60 @@ impl Layout {
                 table.len() - 1
             }
         };
-        if is_input {
-            self.input_bits.push((index, signal.bit));
+        let slot = if inout {
+            // A one-bit port has one bit, however the binding spells it.
+            let wide = port.width > 1;
+            let found = self
+                .inout_bits
+                .iter()
+                .position(|bound| bound.port == index && (!wide || bound.bit == signal.bit));
+            let at = found.unwrap_or_else(|| {
+                self.inout_bits.push(InoutBit {
+                    port: index,
+                    bit: signal.bit,
+                    observed: false,
+                    driven: false,
+                });
+                self.inout_bits.len() - 1
+            });
+            let bound = &mut self.inout_bits[at];
+            let claimed = if is_input {
+                &mut bound.observed
+            } else {
+                &mut bound.driven
+            };
+            if std::mem::replace(claimed, true) {
+                return unsupported(format!(
+                    "inout bit `{}` is bound twice in the {side} table",
+                    label(&signal.port, signal.bit)
+                ));
+            }
+            Slot::Inout(at)
         } else {
-            self.output_bits.push((index, signal.bit));
+            Slot::Port(index)
+        };
+        if is_input {
+            self.input_bits.push((slot, signal.bit));
+        } else {
+            self.output_bits.push((slot, signal.bit));
             self.output_names.push(label(&signal.port, signal.bit));
+        }
+        Ok(())
+    }
+
+    /// Refuse an `inout` port whose drivers `$countdrivers` cannot report
+    /// faithfully, going by the compiled simulation.
+    fn check_inout_nets(&self, compiled: &str) -> Result<(), Error> {
+        let netlist = Netlist::new(compiled);
+        for (index, port) in self.inouts.iter().enumerate() {
+            if !netlist.plainly_driven(&format!("\"cosim_io{index}\",")) {
+                return Err(Error::Unsupported(format!(
+                    "inout port `{}.{}` has more than one driver on a bit, or a pull, weak or \
+                     other non-default strength (pullup, tri0, tran, bufif and the like), whose \
+                     drive cannot be told from a strong one",
+                    self.instance, port.name
+                )));
+            }
         }
         Ok(())
     }
@@ -595,8 +711,8 @@ impl Layout {
                 writeln!(text, "        right = $right({path});").unwrap();
             }
             writeln!(text, "        map{index} = 'x;").unwrap();
-            for (i, &(port_index, bit)) in self.input_bits.iter().enumerate() {
-                if port_index != index {
+            for (i, &(slot, bit)) in self.input_bits.iter().enumerate() {
+                if slot != Slot::Port(index) {
                     continue;
                 }
                 let select = match bit {
@@ -620,8 +736,28 @@ impl Layout {
             .unwrap();
             writeln!(text, "    reg [{msb}:0] cosim_stage{index};").unwrap();
         }
+        // The observed level of each inout bit is one more one-bit input of
+        // the timing module, after the input ports.
+        for (i, &(slot, _)) in self.input_bits.iter().enumerate() {
+            let Slot::Inout(k) = slot else { continue };
+            let n = self.inputs.len() + k;
+            writeln!(
+                text,
+                "    reg [0:0] cosim_in{n} = initial_inputs[{}];",
+                width - 1 - i
+            )
+            .unwrap();
+            writeln!(text, "    reg [0:0] cosim_stage{n};").unwrap();
+        }
         for (index, port) in self.outputs.iter().enumerate() {
             writeln!(text, "    wire [{}:0] cosim_out{index};", port.width - 1).unwrap();
+        }
+        for (index, port) in self.inouts.iter().enumerate() {
+            if port.width > 1 {
+                writeln!(text, "    wire [{}:0] cosim_io{index};", port.width - 1).unwrap();
+            } else {
+                writeln!(text, "    wire cosim_io{index};").unwrap();
+            }
         }
 
         let connections: Vec<String> = self
@@ -635,6 +771,12 @@ impl Layout {
                     .enumerate()
                     .map(|(index, port)| format!(".{}(cosim_out{index})", port.name)),
             )
+            .chain(
+                self.inouts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, port)| format!(".{}(cosim_io{index})", port.name)),
+            )
             .collect();
         writeln!(
             text,
@@ -644,10 +786,16 @@ impl Layout {
         )
         .unwrap();
 
+        self.inout_harness(&mut text);
+
         let output_selects: Vec<String> = self
             .output_bits
             .iter()
-            .map(|&(index, bit)| {
+            .map(|&(slot, bit)| {
+                let index = match slot {
+                    Slot::Port(index) => index,
+                    Slot::Inout(k) => return format!("cosim_drv{k}"),
+                };
                 let port = &self.outputs[index];
                 match bit {
                     Some(bit) if port.width > 1 => {
@@ -668,7 +816,13 @@ impl Layout {
         writeln!(
             text,
             "    localparam COSIM_INPUT_PORTS = {};",
-            self.inputs.len()
+            self.inputs.len() + self.inout_bits.len()
+        )
+        .unwrap();
+        writeln!(
+            text,
+            "    localparam COSIM_INOUT_BITS = {};",
+            self.inout_bits.len()
         )
         .unwrap();
         writeln!(text, "    localparam FD_IN = 32'h80000000;").unwrap();
@@ -686,9 +840,23 @@ impl Layout {
                  end\n     \
                  initial begin\n",
         );
+        let port_bits = |bits: &[(Slot, Option<u32>)]| -> Vec<(usize, Option<u32>)> {
+            bits.iter()
+                .filter_map(|&(slot, bit)| match slot {
+                    Slot::Port(index) => Some((index, bit)),
+                    Slot::Inout(_) => None,
+                })
+                .collect()
+        };
+        let inout_bits: Vec<(usize, Option<u32>)> = self
+            .inout_bits
+            .iter()
+            .map(|bound| (bound.port, bound.bit))
+            .collect();
         for (ports, bits) in [
-            (&self.inputs, &self.input_bits),
-            (&self.outputs, &self.output_bits),
+            (&self.inputs, port_bits(&self.input_bits)),
+            (&self.outputs, port_bits(&self.output_bits)),
+            (&self.inouts, inout_bits),
         ] {
             for (index, port) in ports.iter().enumerate() {
                 let path = format!("{}.{}", self.instance, port.name);
@@ -737,16 +905,189 @@ impl Layout {
         for index in 0..self.inputs.len() {
             writeln!(text, "            cosim_stage{index} = map{index}(vec);").unwrap();
         }
+        for (i, &(slot, _)) in self.input_bits.iter().enumerate() {
+            let Slot::Inout(k) = slot else { continue };
+            let n = self.inputs.len() + k;
+            writeln!(text, "            cosim_stage{n} = vec[{}];", width - 1 - i).unwrap();
+        }
         text.push_str(
             "            cosim_request = ~cosim_request;\n             \
-                         @(cosim_ready);\n             \
-                         $fdisplay(FD_PROTO, \"O %0d %b\", cosim_tick, cosim_outs);\n             \
+                         @(cosim_ready);\n",
+        );
+        if !self.inout_bits.is_empty() {
+            // Let the output reports run before the settled line.
+            text.push_str("            cosim_sample;\n            #0;\n");
+        }
+        text.push_str(
+            "            $fdisplay(FD_PROTO, \"O %0d %b\", cosim_tick, cosim_outs);\n             \
                          $fdisplay(FD_PROTO, \"R %0d\", cosim_tick);\n             \
                          $fflush(FD_PROTO);\n         \
                      end\n     \
                  end\nendmodule\n",
         );
         text
+    }
+
+    /// The forces that apply each observed level and the task that reads the
+    /// design's own drive of each bound `inout` bit.
+    fn inout_harness(&self, text: &mut String) {
+        use std::fmt::Write as _;
+
+        if self.inout_bits.is_empty() {
+            return;
+        }
+        let mut samples = String::new();
+        for (k, bound) in self.inout_bits.iter().enumerate() {
+            let port = &self.inouts[bound.port];
+            let path = format!("{}.{}", self.instance, port.name);
+            let wire = format!("cosim_io{}", bound.port);
+            // `force` takes the design's declared index. `$countdrivers` is
+            // given the position in the zero-based testbench wire instead:
+            // Icarus misreads a bit select of any other range there.
+            let (target, source) = match bound.bit {
+                Some(bit) if port.width > 1 => {
+                    writeln!(
+                        samples,
+                        "            cosim_pos = ($left({path}) > $right({path})) ? \
+                         {bit} - $right({path}) : $right({path}) - {bit};"
+                    )
+                    .unwrap();
+                    (format!("{path}[{bit}]"), format!("{wire}[cosim_pos]"))
+                }
+                _ => (wire.clone(), wire),
+            };
+            // A forced expression is evaluated once, so force constants.
+            let n = self.inputs.len() + k;
+            writeln!(
+                text,
+                "    always begin\n        \
+                     case (cosim_in{n})\n            \
+                         1'b0: force {target} = 1'b0;\n            \
+                         1'b1: force {target} = 1'b1;\n            \
+                         1'bz: force {target} = 1'bz;\n            \
+                         default: force {target} = 1'bx;\n        \
+                     endcase\n        \
+                     @(cosim_in{n});\n    \
+                 end"
+            )
+            .unwrap();
+            writeln!(text, "    reg cosim_drv{k};").unwrap();
+            writeln!(
+                samples,
+                "            cosim_multiple = $countdrivers({source}, cosim_forced, cosim_n, \
+                 cosim_n0, cosim_n1, cosim_nx);\n            \
+                 cosim_drv{k} = (cosim_n == 0) ? 1'bz : \
+                 (cosim_nx != 0 || (cosim_n0 != 0 && cosim_n1 != 0)) ? 1'bx : \
+                 (cosim_n0 != 0) ? 1'b0 : 1'b1;"
+            )
+            .unwrap();
+        }
+        text.push_str(
+            "    integer cosim_pos, cosim_multiple, cosim_forced;\n    \
+             integer cosim_n, cosim_n0, cosim_n1, cosim_nx;\n    \
+             reg cosim_probe;\n    \
+             task cosim_sample;\n        begin\n",
+        );
+        text.push_str(&samples);
+        text.push_str(
+            "        end\n    endtask\n    \
+             always @(cosim_probe) cosim_sample;\n",
+        );
+    }
+}
+
+/// The labelled nodes of a compiled simulation, as far as the strengths of
+/// the drivers of a net show in them. Icarus declares a net that needs
+/// strength resolution as `.net8`, but a pull or weak driver of some bits of a
+/// vector reaches the vector's net through part selects that drop the mark, so
+/// the net's sources are followed back too.
+struct Netlist<'a> {
+    lines: Vec<&'a str>,
+    /// Each node's definition, by label.
+    nodes: HashMap<&'a str, &'a str>,
+    /// The sources of the nets declared `.net8`.
+    needs_strength: HashSet<&'a str>,
+}
+
+/// The node labels among the operands in `text`: functors and the like,
+/// resolvers, constants and island ports. Variables and nets are not nodes.
+fn node_labels(text: &str) -> impl Iterator<Item = &str> {
+    text.split([' ', ',', ';']).filter(|word| {
+        ["L_", "RS_", "o0x", "p0x"]
+            .iter()
+            .any(|p| word.starts_with(p))
+    })
+}
+
+impl<'a> Netlist<'a> {
+    fn new(compiled: &'a str) -> Self {
+        let mut netlist = Self {
+            lines: compiled.lines().collect(),
+            nodes: HashMap::new(),
+            needs_strength: HashSet::new(),
+        };
+        for &line in &netlist.lines {
+            let Some((label, definition)) = line.split_once(' ') else {
+                continue;
+            };
+            if definition.starts_with(".net8") {
+                netlist.needs_strength.extend(node_labels(definition));
+            } else if node_labels(label).next().is_some() {
+                netlist.nodes.insert(label, definition);
+            }
+        }
+        netlist
+    }
+
+    /// Whether the net declared under `name` is found, and nothing driving it
+    /// has a strength or shares a bit with another driver.
+    fn plainly_driven(&self, name: &str) -> bool {
+        let mut pending = Vec::new();
+        let mut found = false;
+        for line in &self.lines {
+            if !line.starts_with('v') || !line.contains(name) {
+                continue;
+            }
+            if line.split_whitespace().nth(1) != Some(".net") {
+                return false;
+            }
+            found = true;
+            let operands = line.split_once(name).map_or("", |(_, rest)| rest);
+            pending.extend(node_labels(operands.split(';').next().unwrap_or("")));
+        }
+        let mut seen = HashSet::new();
+        while let Some(label) = pending.pop() {
+            if !seen.insert(label) {
+                continue;
+            }
+            // An island port is a `tran`'s.
+            if label.starts_with("p0x") || self.needs_strength.contains(label) {
+                return false;
+            }
+            let Some(definition) = self.nodes.get(label) else {
+                return false;
+            };
+            if definition.starts_with(".resolv")
+                || definition.contains("C8<")
+                || definition.contains("c8<")
+            {
+                return false;
+            }
+            if definition.starts_with(".functor") {
+                // A driver: `[s0 s1]` before its operands is its strength.
+                // What feeds it does not pass its strength through.
+                if definition
+                    .split(',')
+                    .next()
+                    .is_some_and(|d| d.contains('['))
+                {
+                    return false;
+                }
+            } else {
+                pending.extend(node_labels(definition));
+            }
+        }
+        found
     }
 }
 
@@ -1073,6 +1414,15 @@ impl IcarusDigital {
                 ));
             }
             Some(_) => {}
+        }
+        if !layout.inouts.is_empty() {
+            let compiled = fs::read(work_dir.join(SIM_FILE)).map_err(write_error)?;
+            if let Err(error) = layout.check_inout_nets(&String::from_utf8_lossy(&compiled)) {
+                if owns_work_dir {
+                    let _ = fs::remove_dir_all(&work_dir);
+                }
+                return Err(error);
+            }
         }
         build_timing_module(&work_dir, deadline, options.timeout)?;
         Ok(Self {

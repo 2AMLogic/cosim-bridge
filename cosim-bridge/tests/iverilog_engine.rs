@@ -1260,7 +1260,7 @@ fn unsupported_bindings_are_refused_before_anything_is_compiled() {
             ],
             outs(scalar("y")),
             outs(scalar("a")),
-            "port `a` is an inout",
+            "inout bit `a` is bound in one table only",
         ),
         (
             vec![port("y", PortDirection::Output, 1)],

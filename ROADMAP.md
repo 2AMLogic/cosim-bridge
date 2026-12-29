@@ -213,7 +213,8 @@ Only what the repository already rules out:
 - **Non-permissive dependencies.** `deny.toml` admits permissive licences only.
 - **Unmeasured performance claims.** Every speed or accuracy claim must cite
   the benchmark, hardware, reference version and reproducing command
-  ([`CLAUDE.md`](CLAUDE.md)). No benchmark exists on `main`, so none is made.
+  ([`CLAUDE.md`](CLAUDE.md)). The one benchmark is of run time against run
+  length ([`docs/notes/run-length-cost.md`](docs/notes/run-length-cost.md)).
 - **Unbounded or non-deterministic report output.** Query and report surfaces
   must emit deterministic JSON with explicit pagination or truncation bounds
   ([`CLAUDE.md`](CLAUDE.md)). The native runner applies these bounds to its

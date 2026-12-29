@@ -54,7 +54,9 @@
 //! cannot resolve a tick (a crossing past about `5.6e14` fs, a horizon
 //! past `2^52` fs) the advance fails with [`Error::TimingPrecision`].
 //!
-//! A replay costs the whole committed history, so the engine
+//! The landings of a replay are sent many to an exchange, the child still
+//! pausing at each. A replay costs the whole committed history
+//! (`docs/notes/run-length-cost.md`), so the engine
 //! is conservative ([`AnalogEngine::checkpoint`] is `None`) and the
 //! coordinator never asks it to restore. A crossing is dated by linear
 //! interpolation between the two points around it, so its time carries that
@@ -783,6 +785,8 @@ pub struct Sample {
 
 /// The most points read in one exchange while walking the child's plot.
 const POINTS_PER_EXCHANGE: usize = 64;
+/// The most committed landings a replay re-enacts in one exchange.
+const LANDINGS_PER_EXCHANGE: usize = 64;
 
 /// Counters of a run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1778,6 +1782,10 @@ impl NgspiceEngine {
     }
 
     fn exchange(&mut self, batch: &str) -> Result<Vec<String>, Error> {
+        self.exchange_within(batch, self.options.timeout)
+    }
+
+    fn exchange_within(&mut self, batch: &str, timeout: Duration) -> Result<Vec<String>, Error> {
         self.sentinel += 1;
         let sentinel = format!("@@{}", self.sentinel);
         let command = batch
@@ -1796,7 +1804,7 @@ impl NgspiceEngine {
         self.statistics.exchanges += 1;
         let mut lines = Vec::new();
         loop {
-            let remaining = self.options.timeout.saturating_sub(started.elapsed());
+            let remaining = timeout.saturating_sub(started.elapsed());
             let received = if remaining.is_zero() {
                 Err(RecvTimeoutError::Timeout)
             } else {
@@ -1810,7 +1818,7 @@ impl NgspiceEngine {
                 Err(RecvTimeoutError::Timeout) => {
                     return Err(Error::Timeout {
                         command,
-                        timeout: self.options.timeout,
+                        timeout,
                         context: self.unanswered(&lines, since),
                     })
                 }
@@ -2095,16 +2103,6 @@ impl NgspiceEngine {
         Ok(())
     }
 
-    /// Make the source changes of replayed landings in one exchange.
-    fn re_alter(&mut self, batches: &[Vec<Alter>]) -> Result<(), Error> {
-        let alters: Vec<Alter> = batches.iter().flatten().copied().collect();
-        if alters.is_empty() {
-            return Ok(());
-        }
-        self.exchange(&self.alter(&alters))?;
-        Ok(())
-    }
-
     /// Bring the child back to the solution it had at `now_fs`, the last
     /// committed landing, by re-enacting the history from tick zero. The
     /// first batch of tick zero goes in before the `run`, so the operating
@@ -2127,12 +2125,27 @@ impl NgspiceEngine {
             self.alter(initial)
         );
         self.exchange(&batch)?;
-        self.re_alter(later)?;
+        // The child runs its commands in order and each leg still pauses at
+        // its own tick, so many landings can share one exchange. Each keeps
+        // its share of the time allowed.
+        let mut batch: String = later.iter().map(|alters| self.alter(alters)).collect();
         let mut from_fs = first.tick_fs;
-        for landing in &history[1..] {
-            self.resume_to(from_fs, landing.tick_fs, landing.corners)?;
-            self.re_alter(&landing.batches)?;
-            from_fs = landing.tick_fs;
+        for landings in history[1..].chunks(LANDINGS_PER_EXCHANGE) {
+            for landing in landings {
+                batch.push_str(&self.time_stops(from_fs, landing.tick_fs, landing.corners));
+                batch.push_str("resume\n");
+                for alters in &landing.batches {
+                    batch.push_str(&self.alter(alters));
+                }
+                from_fs = landing.tick_fs;
+            }
+            let timeout = self.options.timeout.saturating_mul(landings.len() as u32);
+            self.exchange_within(&batch, timeout)?;
+            batch.clear();
+        }
+        // Changes made at tick zero, with no later landing to carry them.
+        if !batch.is_empty() {
+            self.exchange(&batch)?;
         }
         let point = self.last_point()?;
         match point {

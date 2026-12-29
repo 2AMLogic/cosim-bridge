@@ -176,7 +176,7 @@ numerical matter bounded by the step settings.
   this) fails with `ReplayMismatch` before any feedback is delivered.
 - **Cost of a crossing.** A crossing costs a replay of the whole committed
   history unless the child already stands on its tick, so a run with many crossings costs
-  quadratically in its length. The live tests take under a second each on
+  quadratically or worse in its length ([measured](run-length-cost.md)). The live tests take under a second each on
   this host; nothing here is a performance claim.
 - **One child, one engine.** Nothing is shared between engines, and a
   child's answers are read only up to a sentinel it echoes after each

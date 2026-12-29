@@ -181,8 +181,9 @@ impl L2eDriver {
     /// trajectory is one of fractions, so a ramp or a held value follows
     /// whatever the rails do. A driver with fixed levels ignores the rails.
     ///
-    /// The driver is an ideal rail-sensing source: the rails set its voltage
-    /// and it draws no current from them.
+    /// The rails set the voltage alone: a [`Stamp`] says nothing about where
+    /// its current comes from. The native run's `rail_current` option puts it
+    /// through the rails ([`ngspice`](crate::ngspice), module docs).
     pub fn stamp_on(&self, at_fs: u64, v_dd: f64, v_ss: f64) -> Result<Stamp, Error> {
         let mut stamp = self.level_stamp_at(at_fs)?;
         if self.params.levels == Levels::SupplyFraction {

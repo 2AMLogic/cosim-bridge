@@ -240,3 +240,47 @@ fn a_fixed_boundary_needs_no_rails_and_ignores_them() {
     };
     assert_eq!(boundary.stamps_at_rails(0, &[unusable; 2]), Ok(stamps));
 }
+
+#[test]
+fn rail_current_is_a_boolean_of_supply_relative_drivers_alone() {
+    let relative = |alpha: &str| format!("{{ supply_relative = {alpha} }}");
+    let with = |text: String, value: &str| {
+        text.replace(DRIVER, &format!("{DRIVER}rail_current = {value}\n"))
+    };
+    let draws = |manifest: &Manifest| {
+        let Profile::L2e(p) = &manifest.profiles["p"] else {
+            panic!("p is l2e")
+        };
+        let Profile::Bidir(q) = &manifest.profiles["q"] else {
+            panic!("q is bidir")
+        };
+        [p.rail_current, q.driver.rail_current]
+    };
+    let text = toml(&relative("0"), &relative("1"));
+    let absent = Manifest::from_toml(&text, Limits::default()).unwrap();
+    assert_eq!(draws(&absent), [false; 2]);
+    for (value, expected) in [("true", true), ("false", false)] {
+        let manifest = Manifest::from_toml(&with(text.clone(), value), Limits::default()).unwrap();
+        let document = json(r#"{"supply_relative": 0}"#, r#"{"supply_relative": 1}"#).replace(
+            r#""t_fall": 0"#,
+            &format!(r#""t_fall": 0, "rail_current": {value}"#),
+        );
+        let from_json = Manifest::from_json(&document, Limits::default()).unwrap();
+        assert_eq!(manifest, from_json);
+        assert_eq!(draws(&manifest), [expected; 2]);
+    }
+    let both = |code: &str| {
+        vec![
+            (code.to_owned(), "profiles.p.rail_current".to_owned()),
+            (code.to_owned(), "profiles.q.driver.rail_current".to_owned()),
+        ]
+    };
+    assert_eq!(diagnostics(&with(text, "1")), both("invalid_type"));
+    for value in ["true", "false"] {
+        assert_eq!(
+            diagnostics(&with(toml("0", "1"), value)),
+            both("invalid_parameter"),
+            "{value}"
+        );
+    }
+}

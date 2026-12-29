@@ -55,6 +55,12 @@
 //! lies in `[0, 1]`, and `v_low` is below `v_high` in either kind, so a
 //! relative pair stays ordered on any rails with `VDD` above `VSS`.
 //!
+//! A supply-relative driver may add `rail_current = true`, so that the output
+//! current flows through the domain's `vdd_net` and `vss_net` in the native
+//! analog run; absent or `false`, the driver only senses the rails
+//! ([`ngspice`](crate::ngspice), module docs, supply current). The key on a
+//! fixed-level driver, with either value, is [`Code::InvalidParameter`] at it.
+//!
 //! # Differences of two nodes
 //!
 //! An `e2l` receiver watches the voltage of its analog node. With a reference
@@ -202,6 +208,7 @@ const DRIVER_FIELDS: &[&str] = &[
     "t_rise",
     "t_fall",
     "x_policy",
+    "rail_current",
 ];
 const RECEIVER_FIELDS: &[&str] = &["v_il", "v_ih", "t_glitch", "t_x_grace", "delay"];
 const BIDIR_FIELDS: &[&str] = &["kind", "mode", "driver", "receiver"];
@@ -520,6 +527,11 @@ pub struct L2eProfile {
     pub t_fall_fs: u64,
     /// Treatment of an unknown digital input.
     pub x_policy: XPolicy,
+    /// Whether the output current is drawn from and returned to the solved
+    /// rails (module docs, driver levels). Only a supply-relative driver may
+    /// set it. It is a property of the circuit around the driver, so
+    /// [`L2eProfile::parameters`] does not carry it.
+    pub rail_current: bool,
 }
 
 impl L2eProfile {
@@ -1452,6 +1464,26 @@ impl Builder {
             None => Some(XPolicy::MidRail),
             Some(value) => self.enumerated(value, &child(path, "x_policy"), "x_policy", &POLICIES),
         };
+        let rail_current = match table.get("rail_current") {
+            None => Some(false),
+            Some(Node::Bool(draws)) => Some(*draws),
+            Some(value) => {
+                self.unexpected(value, &child(path, "rail_current"), "a boolean");
+                None
+            }
+        };
+        if table.get("rail_current").is_some()
+            && matches!(
+                (numbers.v_low, numbers.v_high),
+                (Some(Threshold::Fixed(_)), Some(Threshold::Fixed(_)))
+            )
+        {
+            self.push(
+                Code::InvalidParameter,
+                &child(path, "rail_current"),
+                "`rail_current` needs supply-relative `v_low` and `v_high`",
+            );
+        }
         self.check_driver(&numbers, path);
         let (levels, v_low, v_high) = match (numbers.v_low?, numbers.v_high?) {
             (Threshold::Fixed(low), Threshold::Fixed(high)) => (Levels::Volts, low, high),
@@ -1471,6 +1503,7 @@ impl Builder {
             t_rise_fs: t_rise_fs?,
             t_fall_fs: t_fall_fs?,
             x_policy: x_policy?,
+            rail_current: rail_current?,
         };
         if let Err(error @ l2e::Error::InvalidParameter(name)) =
             L2eDriver::new(profile.parameters())
@@ -2478,6 +2511,7 @@ mod tests {
             t_rise_fs: 0,
             t_fall_fs: 0,
             x_policy: XPolicy::MidRail,
+            rail_current: false,
         }
     }
 

@@ -54,7 +54,10 @@
 //! cannot resolve a tick (a crossing past about `5.6e14` fs, a horizon
 //! past `2^52` fs) the advance fails with [`Error::TimingPrecision`].
 //!
-//! A replay costs the whole committed history, so the engine
+//! A replay sends commands for up to 64 landings in one exchange. The
+//! child pauses at each landing, preserving its solver steps around
+//! nearby source corners. Each replay costs the whole
+//! committed history (`docs/notes/run-length-cost.md`), so the engine
 //! is conservative ([`AnalogEngine::checkpoint`] is `None`) and the
 //! coordinator never asks it to restore. A crossing is dated by linear
 //! interpolation between the two points around it, so its time carries that
@@ -840,14 +843,21 @@ pub struct Sample {
 
 /// The most points read in one exchange while walking the child's plot.
 const POINTS_PER_EXCHANGE: usize = 64;
+/// The most committed landings in one exchange under one [`Options::timeout`].
+const LANDINGS_PER_EXCHANGE: usize = 64;
 
 /// Counters of a run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Statistics {
     /// Exchanges with the child.
     pub exchanges: u64,
-    /// Replays to the committed tick: one per crossing the child was not
-    /// already standing on the tick of.
+    /// Times the committed history was re-enacted from tick zero, counted as
+    /// each replay starts, so a failed one is included. This is not one per
+    /// crossing. A crossing the child already stands on the tick of costs
+    /// none. A landing behind the child costs one, one more if the child
+    /// drops the stop while the source corners are armed, and as many again
+    /// for each further tick tried while the crossing is bracketed. A horizon
+    /// the child ran past costs one or two, with or without a crossing there.
     pub replays: u64,
     /// Replays that did not reproduce the values read at the committed
     /// tick, each of which ended in [`Error::ReplayMismatch`].
@@ -1876,11 +1886,10 @@ impl NgspiceEngine {
         batch
     }
 
-    fn resume_to(&mut self, from_fs: u64, until_fs: u64, corners: bool) -> Result<(), Error> {
+    fn resume_commands(&self, from_fs: u64, until_fs: u64, corners: bool) -> String {
         let mut batch = self.time_stops(from_fs, until_fs, corners);
         batch.push_str("resume\n");
-        self.exchange(&batch)?;
-        Ok(())
+        batch
     }
 
     fn exchange(&mut self, batch: &str) -> Result<Vec<String>, Error> {
@@ -2233,16 +2242,6 @@ impl NgspiceEngine {
         Ok(())
     }
 
-    /// Make the source changes of replayed landings in one exchange.
-    fn re_alter(&mut self, batches: &[Vec<Alter>]) -> Result<(), Error> {
-        let alters: Vec<Alter> = batches.iter().flatten().copied().collect();
-        if alters.is_empty() {
-            return Ok(());
-        }
-        self.exchange(&self.alter(&alters))?;
-        Ok(())
-    }
-
     /// Bring the child back to the solution it had at `now_fs`, the last
     /// committed landing, by re-enacting the history from tick zero. The
     /// first batch of tick zero goes in before the `run`, so the operating
@@ -2260,17 +2259,25 @@ impl NgspiceEngine {
             Some((initial, later)) => (initial.as_slice(), later),
             None => (&[], &[]),
         };
-        let batch = format!(
+        let mut batch = format!(
             "{}destroy all\ndelete all\nstop after 1\nrun\n",
             self.alter(initial)
         );
+        for alters in later {
+            batch.push_str(&self.alter(alters));
+        }
         self.exchange(&batch)?;
-        self.re_alter(later)?;
         let mut from_fs = first.tick_fs;
-        for landing in &history[1..] {
-            self.resume_to(from_fs, landing.tick_fs, landing.corners)?;
-            self.re_alter(&landing.batches)?;
-            from_fs = landing.tick_fs;
+        for landings in history[1..].chunks(LANDINGS_PER_EXCHANGE) {
+            batch.clear();
+            for landing in landings {
+                batch.push_str(&self.resume_commands(from_fs, landing.tick_fs, landing.corners));
+                for alters in &landing.batches {
+                    batch.push_str(&self.alter(alters));
+                }
+                from_fs = landing.tick_fs;
+            }
+            self.exchange(&batch)?;
         }
         let point = self.last_point()?;
         match point {
@@ -2697,7 +2704,7 @@ impl NgspiceEngine {
         let mut landed_fs = 0.0;
         for corners in [true, false] {
             self.replay()?;
-            self.resume_to(self.now_fs, tick_fs, corners)?;
+            self.exchange(&self.resume_commands(self.now_fs, tick_fs, corners))?;
             let exact = self.last_point()?.ok_or_else(|| self.solver_stopped())?;
             if exact.is_at(tick_fs) {
                 self.leg_corners = corners;

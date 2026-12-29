@@ -441,6 +441,59 @@ fn a_replay_re_enacts_every_stamp_of_tick_zero() {
 }
 
 #[test]
+fn replay_preserves_internal_charge_near_a_source_corner() {
+    if !pinned_ngspice() {
+        return;
+    }
+    // Each PWL corner follows a committed landing by 1 fs. The comparator
+    // crosses before 40 ps, while its voltage is still independent of h.
+    // Only the samples after 40 ps reveal the replayed capacitor charge.
+    let deck = "Replay near a source corner
+Vdrive in 0 1
+R1 in h 1k
+C1 h 0 1p
+.ic v(h)=0
+Vadd aux 0 PWL(0 0 5001f 1 15001f 2)
+R2 aux h 2k
+Bview out 0 V=time*1e10+max(0,time/1p-40)*v(h)";
+    let stop_fs = 60_000;
+    let start = |comparators| {
+        let mut engine = NgspiceEngine::spawn(
+            "ngspice",
+            deck,
+            drive(0.0),
+            comparators,
+            &["out".to_owned()],
+            Options {
+                max_step_fs: 10_000,
+                ..options(stop_fs)
+            },
+        )
+        .unwrap();
+        engine.try_initialize(&[Logic::One]).unwrap();
+        engine
+    };
+    let mut replay = start(vec![comparator("out", 0.03, 0.33333)]);
+    // The reference pauses once at every committed tick, including the
+    // crossing, without ever overshooting it and replaying its history.
+    let mut reference = start(vec![]);
+    for horizon in (5_000..=stop_fs).step_by(5_000) {
+        while replay.now_fs() < horizon {
+            let from = replay.now_fs();
+            let tick = replay.try_advance(from, horizon).unwrap().reached_fs;
+            assert_eq!(reference.try_advance(from, tick).unwrap().reached_fs, tick);
+            assert_eq!(
+                last_sample(&mut replay).volts[0].to_bits(),
+                last_sample(&mut reference).volts[0].to_bits(),
+                "voltage at {tick} fs"
+            );
+        }
+    }
+    assert!(replay.statistics().replays > 0);
+    assert_eq!(reference.statistics().replays, 0);
+}
+
+#[test]
 fn comparator_bindings_preserve_sample_and_level_order() {
     if !pinned_ngspice() {
         return;
@@ -921,6 +974,41 @@ fn a_timeout_carries_what_the_child_emitted() {
     for emitted in ["banner", "trouble", "ngspice 1 -> "] {
         assert!(context.contains(emitted), "{error}");
     }
+}
+
+/// A replay exchange covering several landings has the configured timeout,
+/// not one per landing.
+#[cfg(unix)]
+#[test]
+fn a_stalled_replay_of_several_landings_times_out_as_one_exchange() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let timeout = Duration::from_secs(5);
+    let mut engine = NgspiceEngine::spawn(
+        &stand_in("stalling-replay-ngspice.sh"),
+        &deck(0.0, 1.0e-12),
+        drive(0.0),
+        vec![comparator("nc", 0.25, 0.75)],
+        &["nc".to_owned()],
+        Options {
+            timeout,
+            ..options(5_000_000)
+        },
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    engine.try_initialize(&[Logic::One]).unwrap();
+    // Quiet landings, then a crossing behind the child.
+    for n in 0..8 {
+        engine.try_advance(n * 100_000, (n + 1) * 100_000).unwrap();
+    }
+    let error = engine.try_advance(800_000, 2_000_000).unwrap_err();
+    assert!(
+        matches!(&error, Error::Timeout { command, timeout: reported, .. }
+            if command == "resume" && *reported == timeout),
+        "{error}"
+    );
+    assert_eq!(engine.statistics().replays, 1);
 }
 
 /// Two thresholds crossed inside one tick, the child stopping past the

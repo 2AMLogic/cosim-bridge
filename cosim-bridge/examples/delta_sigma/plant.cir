@@ -1,0 +1,10 @@
+First-order delta-sigma integrator: C1 integrates v(in) - v(dac)
+* Node `dac` is driven by the manifest's `q` binding and the comparator
+* reads `int`. Vin is the DC input, 1.237 V of the 3.3 V full scale.
+Vin in 0 1.237
+* 100 uA/V of (in - dac) into 10 pF: 0.1 V per volt per 10 ns clock.
+Gint 0 int in dac 100u
+C1 int 0 10p
+* Start the integrator at the comparator's threshold.
+.ic v(int)=1.65
+.end

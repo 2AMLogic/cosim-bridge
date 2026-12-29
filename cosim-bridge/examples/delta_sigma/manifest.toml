@@ -1,0 +1,51 @@
+# The boundary of the delta-sigma modulator: the flip-flop output `q` is the
+# 1-bit DAC on node `dac`, and the comparator on the integrator node `int`
+# drives the flip-flop input `above`. README.md derives the bound that the
+# checks hold the output to. Times are in `timescale` units.
+
+timescale = "1ns"
+# Half of the 10 ns clock period, so every clock edge is on the grid.
+precision = 5
+# N = 64 clocks: the edges are at 5 + 10 n ns.
+stop_time = 645
+
+[[supply_domains]]
+name = "core"
+nominal_voltage = 3.3
+vdd_net = "vdd"
+vss_net = "vss"
+
+# An ideal 1-bit DAC: the supply or ground, switching at once. The netlist's
+# integrator only senses `dac`, so `r_out` carries no current.
+[profiles.driver]
+kind = "l2e"
+v_low = 0.0
+v_high = 3.3
+r_out_low = 100.0
+r_out_high = 100.0
+r_off = 1.0e9
+c_load = 0.0
+t_rise = 0
+t_fall = 0
+x_policy = "hold_previous"
+
+# A comparator with one threshold at mid-supply.
+[profiles.receiver]
+kind = "e2l"
+v_il = 1.65
+v_ih = 1.65
+t_glitch = 0
+
+[[bindings]]
+digital_port = "q"
+direction = "l2e"
+profile = "driver"
+analog_node = "dac"
+supply_domain = "core"
+
+[[bindings]]
+digital_port = "above"
+direction = "e2l"
+profile = "receiver"
+analog_node = "int"
+supply_domain = "core"

@@ -207,6 +207,7 @@ On **exit 0**, stdout contains one JSON line with `schema` equal to
 | Field | Meaning |
 | --- | --- |
 | `commits`, `crossings`, `initial_solves` | Number of committed advances, commits at comparator crossings, and solves at tick zero |
+| `replays` | Times the ngspice adapter re-enacted the committed history from tick zero to move back to a crossing or past a dropped stop. Not one per crossing: a crossing the child already stands on costs none, and one landing can cost several. Each replay costs the whole history so far ([run length](docs/notes/run-length-cost.md)) |
 | `step_count`, `breakpoint_count` | Analog advances that moved time and were kept, and distinct breakpoint ticks requested |
 | `change_count` | Digital VCD changes after the initial values |
 | `final_fs`, `stop_reason` | Final tick in femtoseconds and either `stop_tick` or `design_finished` |

@@ -179,6 +179,7 @@ fn run(args: Run, manifest: Manifest, text: &str) -> Result<Value, Error> {
     }
     let run = run?;
     drop(digital);
+    let replays = analog.statistics().replays;
     let status = analog
         .shutdown(Duration::from_secs(5))
         .map_err(|e| Error::diagnostic("ngspice_shutdown", e))?;
@@ -196,6 +197,7 @@ fn run(args: Run, manifest: Manifest, text: &str) -> Result<Value, Error> {
     Ok(json!({
         "schema": SCHEMA, "status": "ok", "command": "run",
         "commits": run.commits, "crossings": run.crossings, "initial_solves": run.initial_solves,
+        "replays": replays,
         "step_count": bundle.step_count, "breakpoint_count": bundle.breakpoint_count,
         "change_count": bundle.change_count, "final_fs": run.final_fs,
         "stop_reason": match run.stop_reason {

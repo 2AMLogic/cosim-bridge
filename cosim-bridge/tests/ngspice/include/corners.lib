@@ -1,0 +1,16 @@
+* Hand-written corners of the load in tests/ngspice_include.rs. A section
+* sets the series resistance, the capacitance and the clamp diode.
+.lib fast
+.param rser=1k cload=1p
+.model clamp d(is=1e-14 n=2)
+.include cells/load.inc
+.endl fast
+.lib slow
+.param rser=1.5k cload=2p
+.model clamp d(is=1e-11 n=2)
+.include "cells/load.inc" $ quoted
+.endl slow
+* A section no test selects: the adapter would refuse its card.
+.lib unused
+.tran 1n 2n
+.endl unused

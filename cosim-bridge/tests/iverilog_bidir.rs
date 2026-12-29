@@ -47,7 +47,7 @@ use cosim_bridge::trace::{
     write_bundle, BundleOptions, DigitalProbe, DigitalSignal, RecordingAnalog, RecordingDigital,
     RAW_FILE, SUMMARY_FILE, VCD_FILE,
 };
-use oracle::{probe, required_ngspice, unique_dir};
+use oracle::{required_iverilog, required_ngspice, unique_dir};
 use std::fs;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
@@ -65,19 +65,7 @@ use Logic::{One, Zero, X, Z};
 
 fn tools() -> bool {
     let ngspice = required_ngspice(Some(PINNED_ORACLE), TIMEOUT, "no live engine").is_some();
-    let found = |program| {
-        probe(program, &["-V"], TIMEOUT)
-            .unwrap_or_else(|error| panic!("{error}"))
-            .is_some()
-    };
-    let icarus = found("iverilog") && found("vvp");
-    if !icarus {
-        assert!(
-            std::env::var_os("COSIM_BRIDGE_REQUIRE_IVERILOG").is_none_or(|v| v.is_empty()),
-            "iverilog and vvp are required"
-        );
-        eprintln!("skipped: iverilog and vvp are not both installed");
-    }
+    let icarus = required_iverilog(TIMEOUT, None).is_some();
     ngspice && icarus
 }
 

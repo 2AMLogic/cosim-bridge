@@ -13,7 +13,8 @@
 //!
 //! The guards that require `ngspice` share one policy, [`required_ngspice`],
 //! on top of the probe: whether a missing or wrong release skips or fails
-//! is decided there, once.
+//! is decided there, once. The guards that require Icarus Verilog share
+//! [`required_iverilog`] in the same way.
 
 use std::fs::{self, File};
 use std::io::ErrorKind;
@@ -195,5 +196,33 @@ pub fn required_ngspice(
         panic!("{skip}: {REQUIRE_NGSPICE} is set, so {cannot_run}");
     }
     eprintln!("skipped: {skip}");
+    None
+}
+
+/// The environment variable under which a test that requires Icarus Verilog
+/// fails rather than skips without it, as CI sets it.
+pub const REQUIRE_IVERILOG: &str = "COSIM_BRIDGE_REQUIRE_IVERILOG";
+
+/// Probe `iverilog -V` and then `vvp -V`, each bounded by `timeout`, and
+/// decide whether a test guarded by them may run: the compiler's banner when
+/// it may, `None` when it skips. Without both an ordinary run skips with a
+/// message; under [`REQUIRE_IVERILOG`] set to a non-empty value it fails
+/// instead, adding `cannot_run`, when given, to the diagnosis. Either one
+/// that is there but cannot be launched, fails its probe or does not answer
+/// it in time fails either way.
+#[allow(dead_code, reason = "the ngspice-only targets include this module too")]
+pub fn required_iverilog(timeout: Duration, cannot_run: Option<&str>) -> Option<String> {
+    let probed =
+        |program: &str| probe(program, &["-V"], timeout).unwrap_or_else(|error| panic!("{error}"));
+    let (compiler, runtime) = (probed("iverilog"), probed("vvp"));
+    if compiler.is_some() && runtime.is_some() {
+        return compiler;
+    }
+    let message = "iverilog and vvp are not both installed";
+    if std::env::var_os(REQUIRE_IVERILOG).is_some_and(|value| !value.is_empty()) {
+        let consequence = cannot_run.map_or_else(String::new, |what| format!(", so {what}"));
+        panic!("{message}: {REQUIRE_IVERILOG} is set{consequence}");
+    }
+    eprintln!("skipped: {message}");
     None
 }

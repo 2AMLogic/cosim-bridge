@@ -254,6 +254,38 @@ fn run_publishes_repeatable_closed_loop_traces_and_counts() {
 }
 
 #[test]
+fn a_run_with_unusable_driver_rails_publishes_no_bundle() {
+    if !simulators_available() {
+        return;
+    }
+    let f = Fixture::new("rails");
+    let fixed = "v_low = 0.0\nv_high = 3.3";
+    let manifest = MANIFEST.replace("precision = 0.02", "precision = 0.5");
+    assert!(manifest.contains(fixed));
+    f.write(
+        "manifest.toml",
+        &manifest.replace(
+            fixed,
+            "v_low = { supply_relative = 0 }\nv_high = { supply_relative = 1 }",
+        ),
+    );
+    // The fixture's deck has neither rail; then rails that collapse later.
+    let collapsing = DECK.replace(
+        ".end",
+        "Vdd vdd 0 PWL(0 3.3 20n 3.3 30n -1)\nVss vss 0 0\n.end",
+    );
+    for (code, deck) in [
+        ("ngspice_unknown_node", DECK),
+        ("ngspice_invalid_rails", collapsing.as_str()),
+    ] {
+        f.write("plant.cir", deck);
+        let report = repeated(&mut f.run("out"), 1);
+        assert_eq!(report["diagnostics"][0]["code"], code, "{report}");
+        assert!(!f.0.join("out").exists());
+    }
+}
+
+#[test]
 fn missing_compiler_is_a_stable_setup_failure() {
     let f = Fixture::new("missing");
     let report = repeated(f.run("fresh").env("PATH", &f.0), 1);

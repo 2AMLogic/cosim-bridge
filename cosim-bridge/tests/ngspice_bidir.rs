@@ -277,6 +277,7 @@ impl Pin {
         Bidir::new(
             self.mode,
             l2e::Parameters {
+                levels: l2e::Levels::Volts,
                 v_low: V_SS,
                 v_high: V_DD,
                 r_out_low: self.r_out_low,

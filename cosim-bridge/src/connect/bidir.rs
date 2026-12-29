@@ -155,6 +155,18 @@ impl Bidir {
         Ok(self.driver.stamp_at(at_fs)?)
     }
 
+    /// The stamp at `at_fs` on the rails of that instant, as
+    /// [`L2eDriver::stamp_on`] gives it: what a supply-relative output stage
+    /// is sampled with.
+    pub fn stamp_on(&self, at_fs: u64, v_dd: f64, v_ss: f64) -> Result<Stamp, Error> {
+        Ok(self.driver.stamp_on(at_fs, v_dd, v_ss)?)
+    }
+
+    /// The output stage.
+    pub(crate) fn driver(&self) -> &L2eDriver {
+        &self.driver
+    }
+
     /// The target stamp and end tick of the output stage's current ramp.
     pub(crate) fn ramp(&self) -> (Stamp, u64) {
         self.driver.ramp()
@@ -237,6 +249,7 @@ mod tests {
     fn parameters() -> (l2e::Parameters, e2l::Parameters) {
         (
             l2e::Parameters {
+                levels: l2e::Levels::Volts,
                 v_low: -1.0,
                 v_high: 3.0,
                 r_out_low: 4.0,

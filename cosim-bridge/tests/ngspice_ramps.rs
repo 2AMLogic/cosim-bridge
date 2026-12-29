@@ -61,6 +61,7 @@ const RAMPED: Driver = Driver {
 impl Driver {
     fn module(self) -> L2eDriver {
         L2eDriver::new(Parameters {
+            levels: cosim_bridge::connect::l2e::Levels::Volts,
             v_low: 0.0,
             v_high: 1.0,
             r_out_low: self.r_low,

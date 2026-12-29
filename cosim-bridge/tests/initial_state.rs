@@ -138,6 +138,7 @@ fn to_ground(resistance: f64) -> (f64, f64) {
 
 fn driver(r_out_low: f64, r_out_high: f64, x_policy: XPolicy) -> l2e::Parameters {
     l2e::Parameters {
+        levels: l2e::Levels::Volts,
         v_low: 0.0,
         v_high: V_DD,
         r_out_low,

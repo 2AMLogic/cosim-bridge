@@ -29,6 +29,7 @@ const C_NODE: f64 = 100.0e-15;
 
 fn driver(x_policy: XPolicy, t_rise: u64, t_fall: u64) -> l2e::Parameters {
     l2e::Parameters {
+        levels: l2e::Levels::Volts,
         v_low: V_SS,
         v_high: V_DD,
         r_out_low: R_DRIVE,

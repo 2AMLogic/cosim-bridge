@@ -2002,6 +2002,7 @@ fn manual(bindings: Vec<Binding>, profiles: Vec<(&str, Profile)>) -> Manifest {
 /// the least `r_off`, no ramp, no load capacitance and the X policy given.
 fn driver(r_out: f64, x_policy: XPolicy) -> Profile {
     Profile::L2e(L2eProfile {
+        levels: cosim_bridge::connect::l2e::Levels::Volts,
         v_low: 0.0,
         v_high: 1.0,
         r_out_low: r_out,

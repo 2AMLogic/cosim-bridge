@@ -63,8 +63,16 @@
 //! A sample carries the rails of its binding's domain. [`Boundary::sample`]
 //! takes one [`Supply`] per domain of the manifest, in its order, so a
 //! supply-relative threshold follows the rails the plant solved, never the
-//! domain's nominal voltage. A driver's `v_low` and `v_high` are fixed
-//! profile values and do not follow the supply.
+//! domain's nominal voltage.
+//!
+//! A driver whose profile gives `v_low` and `v_high` as
+//! [`Levels::SupplyFraction`] takes its source voltage from the rails too.
+//! Its stamps exist only on rails, so a boundary that holds one
+//! ([`Boundary::needs_rails`]) is driven with
+//! [`Boundary::initialize_drivers`] and [`Boundary::drive_outputs`], and
+//! read with [`Boundary::stamps_at_rails`] or [`Boundary::stamps_on_rails`];
+//! the calls that return stamps without rails report
+//! [`l2e::Error::RailsRequired`] and change nothing.
 //!
 //! # Errors
 //!
@@ -77,7 +85,7 @@
 
 use crate::connect::bidir::{self, Bidir};
 use crate::connect::e2l::{self, resolve_thresholds, E2lReceiver, Sample, Threshold};
-use crate::connect::l2e::{self, L2eDriver, Stamp};
+use crate::connect::l2e::{self, L2eDriver, Levels, Stamp};
 use crate::connect::Logic;
 use crate::manifest::{
     Binding, BitSlice, Code, Diagnostic, Direction, Limits, Manifest, Profile, Report,
@@ -481,6 +489,22 @@ impl Boundary {
     /// [`Self::initialize_inputs`].
     pub fn initialize_outputs(&mut self, outputs: &[Logic]) -> Result<Stamps, Error> {
         self.check_width(outputs.len())?;
+        self.check_fixed()?;
+        self.initialize_drivers(outputs)?;
+        self.stamps(0)
+    }
+
+    /// Whether some driver's levels are fractions of its supply.
+    pub fn needs_rails(&self) -> bool {
+        self.output_modules
+            .iter()
+            .any(|&module| self.driver(module).levels() == Levels::SupplyFraction)
+    }
+
+    /// [`Self::initialize_outputs`] without the stamps, which a
+    /// supply-relative driver only has once the rails are solved.
+    pub fn initialize_drivers(&mut self, outputs: &[Logic]) -> Result<(), Error> {
+        self.check_width(outputs.len())?;
         let mut first = None;
         for (&module, &logic) in self.output_modules.iter().zip(outputs) {
             let taken = match &mut self.modules[module] {
@@ -492,10 +516,7 @@ impl Boundary {
                 first.get_or_insert(error);
             }
         }
-        match first {
-            Some(error) => Err(error),
-            None => self.stamps(0),
-        }
+        first.map_or(Ok(()), Err)
     }
 
     /// Apply `outputs` at `at_fs`, the tick the digital side has just
@@ -503,6 +524,18 @@ impl Boundary {
     /// [`L2eDriver::drive`] and [`Bidir::drive`] do, and return the stamps
     /// at `at_fs` with the breakpoints the transitions asked for.
     pub fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> Result<Driven, Error> {
+        self.check_width(outputs.len())?;
+        self.check_fixed()?;
+        let breakpoints = self.drive_outputs(at_fs, outputs)?;
+        Ok(Driven {
+            stamps: self.stamps(at_fs)?,
+            breakpoints,
+        })
+    }
+
+    /// [`Self::apply_outputs`] without the stamps, which a supply-relative
+    /// driver only has on the rails of an instant: the sorted breakpoints.
+    pub fn drive_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> Result<Vec<u64>, Error> {
         self.check_width(outputs.len())?;
         let mut breakpoints = BTreeSet::new();
         let mut first = None;
@@ -524,10 +557,7 @@ impl Boundary {
         if let Some(error) = first {
             return Err(error);
         }
-        Ok(Driven {
-            stamps: self.stamps(at_fs)?,
-            breakpoints: breakpoints.into_iter().collect(),
-        })
+        Ok(breakpoints.into_iter().collect())
     }
 
     /// The stamps the drivers hold at `at_fs`, a tick at or after the last
@@ -535,7 +565,51 @@ impl Boundary {
     /// that instant, so an engine places time points of its own between the
     /// breakpoints and reads the stamps at each.
     pub fn stamps_at(&self, at_fs: u64) -> Result<Stamps, Error> {
+        self.check_fixed()?;
         self.stamps(at_fs)
+    }
+
+    /// [`Self::stamps_at`] on the rails at `at_fs`, one [`Supply`] per domain
+    /// of the manifest, in its order: each supply-relative driver takes its
+    /// voltage from its own domain's, as [`L2eDriver::stamp_on`] does.
+    /// Unusable rails of such a driver are [`l2e::Error::InvalidRails`].
+    pub fn stamps_at_rails(&self, at_fs: u64, supplies: &[Supply]) -> Result<Stamps, Error> {
+        self.check_supplies(supplies)?;
+        let mut nodes = vec![Vec::new(); self.node_count];
+        for (&module, signal) in self.output_modules.iter().zip(&self.output_signals) {
+            let supply = supplies[signal.supply_domain];
+            nodes[signal.node].push(self.stamp_on(module, at_fs, supply)?);
+        }
+        Ok(Stamps { nodes })
+    }
+
+    /// [`Self::stamps_on`] on the rails at `at_fs`, as
+    /// [`Self::stamps_at_rails`] takes them.
+    pub fn stamps_on_rails(
+        &self,
+        node: usize,
+        at_fs: u64,
+        supplies: &[Supply],
+        mut each: impl FnMut(Stamp),
+    ) -> Result<(), Error> {
+        self.check_supplies(supplies)?;
+        for (&module, signal) in self.output_modules.iter().zip(&self.output_signals) {
+            if signal.node == node {
+                each(self.stamp_on(module, at_fs, supplies[signal.supply_domain])?);
+            }
+        }
+        Ok(())
+    }
+
+    /// The stamps at `at_fs` with each voltage in the unit of its driver's
+    /// levels, for an engine that resolves the rails in its own solution.
+    pub(crate) fn level_stamps(&self, at_fs: u64) -> Result<Stamps, Error> {
+        let mut nodes = vec![Vec::new(); self.node_count];
+        for (&module, signal) in self.output_modules.iter().zip(&self.output_signals) {
+            let stamp = self.driver(module).level_stamp_at(at_fs);
+            nodes[signal.node].push(stamp.map_err(Error::Driver)?);
+        }
+        Ok(Stamps { nodes })
     }
 
     /// The target and end tick of an output driver's ramp, for an engine
@@ -567,6 +641,7 @@ impl Boundary {
         at_fs: u64,
         mut each: impl FnMut(Stamp),
     ) -> Result<(), Error> {
+        self.check_fixed()?;
         for (&module, signal) in self.output_modules.iter().zip(&self.output_signals) {
             if signal.node == node {
                 each(self.stamp_of(module, at_fs)?);
@@ -764,6 +839,41 @@ impl Boundary {
             });
         }
         Ok(())
+    }
+
+    /// Refuse, before anything is applied, a call that returns stamps
+    /// without rails on a boundary whose drivers need them.
+    fn check_fixed(&self) -> Result<(), Error> {
+        match self.needs_rails() {
+            true => Err(Error::Driver(l2e::Error::RailsRequired)),
+            false => Ok(()),
+        }
+    }
+
+    fn check_supplies(&self, supplies: &[Supply]) -> Result<(), Error> {
+        if supplies.len() != self.domain_count {
+            return Err(Error::Width {
+                what: "supplies",
+                expected: self.domain_count,
+                found: supplies.len(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The output stage of `modules[module]`.
+    fn driver(&self, module: usize) -> &L2eDriver {
+        match &self.modules[module] {
+            Module::L2e(driver) => driver,
+            Module::Bidir(pin) => pin.driver(),
+            Module::E2l(_) => unreachable!("an output is never a receiver"),
+        }
+    }
+
+    fn stamp_on(&self, module: usize, at_fs: u64, supply: Supply) -> Result<Stamp, Error> {
+        self.driver(module)
+            .stamp_on(at_fs, supply.v_dd, supply.v_ss)
+            .map_err(Error::Driver)
     }
 
     /// The sample of every input from the node voltages and the supplies.

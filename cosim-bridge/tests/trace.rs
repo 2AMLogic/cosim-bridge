@@ -212,6 +212,7 @@ impl Piece {
 impl Pin {
     fn new(speculative: bool) -> Self {
         let driver = L2eDriver::new(l2e::Parameters {
+            levels: l2e::Levels::Volts,
             v_low: 0.0,
             v_high: V_DD,
             r_out_low: R_OUT,

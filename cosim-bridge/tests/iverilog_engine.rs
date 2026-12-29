@@ -204,6 +204,7 @@ struct RcPin {
 impl RcPin {
     fn new(t_x_grace: Option<u64>) -> Self {
         let driver = L2eDriver::new(Driver {
+            levels: cosim_bridge::connect::l2e::Levels::Volts,
             v_low: V_SS,
             v_high: V_DD,
             r_out_low: R_OUT,

@@ -1,0 +1,47 @@
+# The boundary of the SKY130 example. `run.py` reads the driver's values from
+# here to write them into the standalone ngspice run.
+
+timescale = "1ns"
+# The digital grid, 100 ps.
+precision = 0.1
+stop_time = 60
+
+[[supply_domains]]
+name = "core"
+nominal_voltage = 1.8
+vdd_net = "vdd"
+vss_net = "vss"
+
+# A 200 ps edge behind 100 ohm. With equal output resistances and no load
+# capacitance this is a piecewise linear voltage source and a resistor.
+[profiles.driver]
+kind = "l2e"
+v_low = 0.0
+v_high = 1.8
+r_out_low = 100.0
+r_out_high = 100.0
+r_off = 1.0e9
+c_load = 0.0
+t_rise = 0.2
+t_fall = 0.2
+x_policy = "hold_previous"
+
+[profiles.receiver]
+kind = "e2l"
+v_il = 0.6
+v_ih = 1.2
+t_glitch = 0
+
+[[bindings]]
+digital_port = "discharge"
+direction = "l2e"
+profile = "driver"
+analog_node = "gate"
+supply_domain = "core"
+
+[[bindings]]
+digital_port = "sense"
+direction = "e2l"
+profile = "receiver"
+analog_node = "out"
+supply_domain = "core"

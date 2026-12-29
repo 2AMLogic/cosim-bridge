@@ -1,0 +1,7 @@
+{
+  "ports": [
+    {"name": "sense", "direction": "input", "width": 1},
+    {"name": "discharge", "direction": "output", "width": 1}
+  ],
+  "nodes": ["gate", "drain", "out"]
+}

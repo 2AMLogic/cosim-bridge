@@ -1,0 +1,5 @@
+* The ngspice start-up file of this example, found through SPICE_SCRIPTS. The
+* SKY130 library needs the HSPICE and Spectre compatibility mode, which has to
+* be set before the circuit is read.
+set ngbehavior=hsa
+set num_threads=1

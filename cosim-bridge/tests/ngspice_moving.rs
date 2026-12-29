@@ -1,12 +1,10 @@
 //! Reference nodes and supply-relative thresholds behind
 //! [`NgspiceEngine::from_manifest`], live against `ngspice`.
 //!
-//! The expected ticks are computed directly from the written waveforms. A
-//! `PWL` source here has no corner inside the run, so the child solves the
-//! ramp that is written and linear interpolation dates a crossing of it
-//! exactly; no crossing lies on a whole tick, and the tolerance of
-//! [`RAMP_TOLERANCE_FS`] is the rounding of the child's time. The RC supply
-//! is compared with its closed form within [`RC_TOLERANCE_FS`].
+//! The expected ticks are computed directly from the written waveforms.
+//! Linear interpolation dates a crossing on a ramp to within the child's
+//! time rounding ([`RAMP_TOLERANCE_FS`]). The RC supply is compared with
+//! its closed form within [`RC_TOLERANCE_FS`].
 
 #[path = "common/oracle.rs"]
 #[allow(dead_code)]
@@ -173,6 +171,46 @@ fn a_ramping_supply_carries_a_steady_input_across_its_threshold() {
         &[(3_123_457, &[L])],
         RAMP_TOLERANCE_FS,
     );
+}
+
+#[test]
+fn a_moving_threshold_crosses_twice_between_source_corners() {
+    if !pinned_ngspice() {
+        return;
+    }
+    // Half the supply passes the steady 1 V input in both directions before
+    // the fixed receiver's ramp begins. Each crossing is halfway up or down
+    // a 1000 fs ramp, a quarter of a femtosecond past a whole tick.
+    let netlist =
+        "Two ramps\nVd vdd 0 PWL(0 1 230000.25f 1 231000.25f 3 260000.25f 3 261000.25f 1)\n\
+                   Vs vss 0 0\nVi in 0 1\nVf fixed 0 PWL(0 0 310000.25f 0 311000.25f 1)";
+    let fixed = Receiver {
+        node: "fixed",
+        reference: None,
+        ..DIFFERENCE
+    };
+    let mut engine =
+        engine(netlist, &[HALF, fixed], &["in", "fixed"], ("vdd", "vss")).expect("engine");
+    engine.try_initialize(&[]).unwrap();
+    assert_eq!(engine.comparator_levels(), [H, L]);
+    // Each advance proposes the whole remaining interval. Only crossings
+    // and the final horizon may appear as landings.
+    for (tick, levels) in [
+        (230_501, [L, L]),
+        (260_501, [H, L]),
+        (310_501, [H, H]),
+        (NS, [H, H]),
+    ] {
+        let step = engine.try_advance(engine.now_fs(), NS).expect("advance");
+        assert!(
+            step.reached_fs.abs_diff(tick) <= RAMP_TOLERANCE_FS,
+            "{step:?}"
+        );
+        assert_eq!(engine.comparator_levels(), levels);
+    }
+    assert_eq!(engine.now_fs(), NS);
+    assert!(engine.statistics().replays > 0);
+    assert_eq!(engine.statistics().replay_mismatches, 0);
 }
 
 #[test]

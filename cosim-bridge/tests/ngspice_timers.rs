@@ -8,12 +8,11 @@
 //! 1000 fs between rails chosen so that no threshold is reached on a whole
 //! tick, which keeps the expected ticks clear of floating-point rounding.
 //!
-//! A paused and resumed child places no time point at the corners of a
-//! netlist source (`src/ngspice.rs`, limits), so the digital side here has an
-//! event at every corner: the child stops there and the ramp it solves is the
-//! one written.
+//! The digital side here has no events. The engine requests a solved point
+//! at each source's first corner and the child keeps the later ones
+//! (`src/ngspice.rs`, limits), so the ramps it solves are the ones written.
 //!
-//! The last case filters the source through an RC and compares with an
+//! One case filters the source through an RC and compares with an
 //! independent batch run of the same circuit, whose recorded waveform is
 //! given to the same receivers (tolerance [`LIVE_TOLERANCE_FS`]).
 
@@ -27,12 +26,11 @@ use cosim_bridge::boundary::{Boundary, Port, PortDirection};
 use cosim_bridge::connect::e2l::{E2lReceiver, Parameters, Sample, Threshold};
 use cosim_bridge::connect::Logic;
 use cosim_bridge::manifest::{Limits, Manifest};
-use cosim_bridge::ngspice::{Error, NgspiceEngine, Options, Statistics};
+use cosim_bridge::ngspice::{Comparator, Drive, Error, NgspiceEngine, Options, Statistics};
 use cosim_bridge::scheduler::{
     AnalogEngine, Coordinator, DigitalEngine, DigitalStatus, Options as CoordinatorOptions,
 };
 use oracle::{required_ngspice, run_stage, unique_dir};
-use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
@@ -210,22 +208,19 @@ fn predicted(
     (initial, batches)
 }
 
-/// A digital side that drives nothing, has an event at each corner of the
-/// source and records what it is shown.
+/// A digital side that drives nothing, has no events and records what it is
+/// shown.
+#[derive(Default)]
 struct Watcher {
-    corners: VecDeque<u64>,
     shown: Batches,
 }
 
 impl DigitalEngine for Watcher {
     fn next_event_fs(&self) -> Option<u64> {
-        self.corners.front().copied()
+        None
     }
 
-    fn run_until(&mut self, until_fs: u64, _: impl FnMut(u64)) -> DigitalStatus {
-        while self.corners.front().is_some_and(|&at_fs| at_fs <= until_fs) {
-            self.corners.pop_front();
-        }
+    fn run_until(&mut self, _: u64, _: impl FnMut(u64)) -> DigitalStatus {
         DigitalStatus::Running
     }
 
@@ -242,20 +237,12 @@ impl DigitalEngine for Watcher {
 /// later batches and the child's counters.
 fn bridged(
     netlist: &str,
-    corners: &[(u64, f64)],
     receivers: &[Receiver],
     precision_fs: u64,
     stop_fs: u64,
 ) -> (Vec<Logic>, Batches, Statistics) {
     let mut analog = engine(netlist, receivers, MAX_STEP_FS, stop_fs);
-    let mut digital = Watcher {
-        corners: corners
-            .iter()
-            .map(|&(at_fs, _)| at_fs)
-            .filter(|&at_fs| at_fs > 0)
-            .collect(),
-        shown: Vec::new(),
-    };
+    let mut digital = Watcher::default();
     let options = CoordinatorOptions {
         precision_fs: NonZeroU64::new(precision_fs).unwrap(),
         ..CoordinatorOptions::default()
@@ -281,11 +268,11 @@ fn check(start_v: f64, ramps: &[(u64, f64)], receivers: &[Receiver], stop_fs: u6
     let netlist = format!("A scripted node\nV1 n 0 {}\nR1 n 0 1k", pwl(&corners));
     let ideal = (0..=stop_fs).map(|at_fs| (at_fs, waveform(&corners, at_fs)));
     let (initial, batches) = predicted(receivers, ideal, stop_fs);
-    let (shown_initial, shown, statistics) = bridged(&netlist, &corners, receivers, 1, stop_fs);
+    let (shown_initial, shown, statistics) = bridged(&netlist, receivers, 1, stop_fs);
     assert_eq!(shown_initial, initial, "the operating point");
     assert_eq!(shown, batches, "{statistics:?}");
     assert!(statistics.replays > 0, "{statistics:?}");
-    let again = bridged(&netlist, &corners, receivers, 1, stop_fs);
+    let again = bridged(&netlist, receivers, 1, stop_fs);
     assert_eq!(again, (shown_initial, shown, statistics), "a second run");
     batches
 }
@@ -413,7 +400,7 @@ fn delayed_changes_are_in_flight_across_replays() {
     // after its own.
     let corners = corners(0.0, &ramps);
     let netlist = format!("A scripted node\nV1 n 0 {}\nR1 n 0 1k", pwl(&corners));
-    let (_, coarse, _) = bridged(&netlist, &corners, &receivers, PS, 700 * PS);
+    let (_, coarse, _) = bridged(&netlist, &receivers, PS, 700 * PS);
     let rounded: Batches = batches
         .iter()
         .map(|(tick, levels)| (tick.div_ceil(PS) * PS, levels.clone()))
@@ -533,7 +520,7 @@ fn the_bridge_agrees_with_receivers_run_over_a_recorded_waveform() {
         .map(|(time_s, &volts)| ((time_s * 1.0e15).round() as u64, volts));
     let (initial, expected) = predicted(&receivers, recorded, stop_fs);
 
-    let (shown_initial, shown, statistics) = bridged(&circuit, &corners, &receivers, 1, stop_fs);
+    let (shown_initial, shown, statistics) = bridged(&circuit, &receivers, 1, stop_fs);
     assert_eq!(shown_initial, initial);
     let levels = |batches: &Batches| batches.iter().map(|b| b.1.clone()).collect::<Vec<_>>();
     assert_eq!(levels(&shown), levels(&expected), "{shown:?} {expected:?}");
@@ -555,4 +542,290 @@ fn the_bridge_agrees_with_receivers_run_over_a_recorded_waveform() {
         "receiver timers: {} batches within {max_error_fs} fs; {statistics:?}",
         shown.len()
     );
+}
+
+/// The coarse maximum step of the corner cases, at which the child drops a
+/// time stop less than 15 fs ahead.
+const COARSE_FS: u64 = 100 * PS;
+const COMPARATOR: Receiver = Receiver {
+    v_il: 1.5,
+    v_ih: 1.5,
+    ..BAND
+};
+
+/// Run `netlist` at the coarse step and check the level changes against
+/// `expected` ticks to within `tolerance_fs`.
+fn crossings_at(netlist: &str, expected: &[u64], tolerance_fs: u64) -> Statistics {
+    let mut analog = engine(netlist, &[COMPARATOR], COARSE_FS, 2_000 * PS);
+    let mut digital = Watcher::default();
+    Coordinator::new(CoordinatorOptions::default())
+        .run_to(&mut digital, &mut analog, 2_000 * PS)
+        .unwrap_or_else(|error| panic!("the live run failed: {error}"));
+    let shown: Vec<u64> = digital
+        .shown
+        .iter()
+        .filter_map(|&(tick, _)| (tick > 0).then_some(tick))
+        .collect();
+    assert!(
+        shown.len() == expected.len()
+            && shown
+                .iter()
+                .zip(expected)
+                .all(|(shown, expected)| shown.abs_diff(*expected) <= tolerance_fs),
+        "{netlist}: {shown:?}, expected {expected:?}"
+    );
+    let statistics = analog.statistics();
+    assert_eq!(statistics.replay_mismatches, 0);
+    statistics
+}
+
+#[test]
+fn a_crossing_just_after_the_first_corner_of_a_source_is_dated_on_its_ramp() {
+    if !pinned_ngspice() {
+        return;
+    }
+    // Each ramp takes 1 ps between 0 V and 3 V and crosses 1.5 V half way:
+    // strictly above it on the way up, at it on the way down.
+    let pwl = "PWL(0 0 230p 0 231p 3 330p 3 331p 0)";
+    for netlist in [
+        format!("pwl\nV1 n 0 {pwl}\nR1 n 0 1k"),
+        // Corners between whole femtoseconds.
+        "fractional\nV1 n 0 PWL(0 0 230000.3f 0 231000.3f 3 330000.3f 3 331000.3f 0)\nR1 n 0 1k"
+            .to_owned(),
+        "pulse\nV1 n 0 PULSE(0 3 230p 1p 1p 99p 5n)\nR1 n 0 1k".to_owned(),
+        "current source\nI1 0 n PWL(0 0 230p 0 231p 3m 330p 3m 331p 0)\nR1 n 0 1k".to_owned(),
+        // A parameter and a subcircuit, read from the child's expansion.
+        "expanded\n.param td=230p\n.subckt s out\nV1 out 0 PULSE(0 3 {td} 1p 1p 99p 5n)\n\
+         .ends\nX1 n s\nR1 n 0 1k"
+            .to_owned(),
+        // A source listed after 2000 other cards.
+        format!(
+            "long\n{}V1 n 0 {pwl}\nR1 n 0 1k",
+            (0..2000)
+                .map(|i| format!("Rx{i} z 0 1k\n"))
+                .collect::<String>()
+        ),
+    ] {
+        let statistics = crossings_at(&netlist, &[230_501, 330_500], 1);
+        // Replay traverses the same source corner on the way to each crossing.
+        assert!(statistics.replays >= 2, "{statistics:?}");
+    }
+}
+
+#[test]
+fn each_source_has_its_own_first_corner() {
+    if !pinned_ngspice() {
+        return;
+    }
+    // Two sources in series: a pulse of one, then a pulse of the other.
+    let netlist = "two sources\nV1 n m PWL(0 0 230p 0 231p 3 330p 3 331p 0)\n\
+                   V2 m 0 PULSE(0 3 730p 1p 1p 99p 5n)\nR1 n 0 1k";
+    crossings_at(netlist, &[230_501, 330_500, 730_501, 830_500], 1);
+}
+
+#[test]
+fn later_periods_of_a_pulse_add_no_pauses() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let netlist = "periodic\nV1 n 0 PULSE(0 3 230p 1p 1p 99p 500p)\nR1 n 0 1k";
+    let expected: Vec<u64> = (0..4)
+        .flat_map(|period| [230_501 + period * 500 * PS, 330_500 + period * 500 * PS])
+        .collect();
+    crossings_at(netlist, &expected, 1);
+}
+
+#[test]
+fn a_first_corner_close_to_a_stop_neither_fails_nor_loses_the_stop() {
+    if !pinned_ngspice() {
+        return;
+    }
+    // The ramp starts at the corner and crosses 1.5 V 500 fs on. A corner
+    // within 15 fs of tick zero, of a horizon on either side of it or of
+    // another source's corner is closer than the child can stop.
+    let cases: &[(u64, &[u64])] = &[
+        (5, &[]),
+        (230 * PS, &[20]),
+        (230 * PS, &[230 * PS - 20]),
+        (230 * PS, &[230 * PS - 5]),
+        (230 * PS, &[230 * PS]),
+        (230 * PS, &[230 * PS + 5]),
+        (230 * PS, &[230 * PS + 20]),
+        (230 * PS, &[230 * PS - 5, 230 * PS + 10]),
+        (230 * PS, &[229_986, 230_017]),
+    ];
+    for &(corner, horizons) in cases {
+        for offset in [0, 7] {
+            let netlist = format!(
+                "close\nV1 n 0 PWL(0 0 {corner}f 0 {}f 3)\nR1 n 0 1k\n\
+                 V2 m 0 PWL(0 0 {}f 0 900p 1)\nR2 m 0 1k",
+                corner + PS,
+                corner + offset,
+            );
+            let mut analog = engine(&netlist, &[COMPARATOR], COARSE_FS, 2_000 * PS);
+            analog.try_initialize(&[]).unwrap();
+            for &horizon in horizons {
+                let step = analog.try_advance(analog.now_fs(), horizon).unwrap();
+                assert_eq!(step.reached_fs, horizon, "{corner} {horizons:?}");
+            }
+            let step = analog.try_advance(analog.now_fs(), 2_000 * PS).unwrap();
+            let expected = corner + 501;
+            // The bridge can share a nearby horizon's point with a corner.
+            // Check the resulting crossing within one minimum interval.
+            assert!(
+                step.reached_fs.abs_diff(expected) <= 15,
+                "{corner} {horizons:?} +{offset}: {} fs",
+                step.reached_fs
+            );
+        }
+    }
+}
+
+/// A code-driven engine with a separate, grounded DC drive. Only the
+/// waveform on node `n` contributes to its crossings.
+fn code_engine(circuit: &str, comparators: Vec<Comparator>) -> NgspiceEngine {
+    let netlist = format!("drive\n{circuit}\nR1 n 0 1k\nVd d 0 0\nRd d 0 1k");
+    let drive = Drive {
+        source: "Vd".to_owned(),
+        volts_per_count: 1.0,
+        unknown_voltage: 0.0,
+    };
+    let options = Options {
+        max_step_fs: COARSE_FS,
+        stop_fs: 2_000 * PS,
+        timeout: TIMEOUT,
+    };
+    let mut analog =
+        NgspiceEngine::spawn("ngspice", &netlist, drive, comparators, &[], options).unwrap();
+    analog.try_initialize(&[Logic::Zero]).unwrap();
+    analog
+}
+
+fn point_comparator(volts: f64) -> Comparator {
+    Comparator {
+        node: "n".to_owned(),
+        low: volts,
+        high: volts,
+    }
+}
+
+#[test]
+fn a_corner_between_close_horizons_preserves_both_landings() {
+    if !pinned_ngspice() {
+        return;
+    }
+    // In the first pair the 15 fs minimum would shift the corner one tick
+    // forward. The second pair leaves the corner exactly where it is. A
+    // 16 fs leg from either point to the second horizon can be dropped.
+    for horizons in [[229_986, 230_017], [229_985, 230_016]] {
+        let mut analog = code_engine("V1 n 0 PWL(0 0 230000f 0 231000f 3)", vec![]);
+        for horizon in horizons {
+            let step = analog.try_advance(analog.now_fs(), horizon).unwrap();
+            assert_eq!(step.reached_fs, horizon);
+            assert!(step.crossings.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_horizon_just_after_a_ramp_from_a_restored_corner_is_reached() {
+    if !pinned_ngspice() {
+        return;
+    }
+    // The point restored at 230 ps makes the child keep the ramp's end at
+    // 231 ps too, and drop a stop shortly after it.
+    for horizon in [231_001, 231_005, 231_014] {
+        let mut analog = code_engine("V1 n 0 PWL(0 0 230p 0 231p 3)", vec![]);
+        for horizon in [225_000, horizon, 400_000] {
+            let step = analog.try_advance(analog.now_fs(), horizon).unwrap();
+            assert_eq!(step.reached_fs, horizon);
+            assert!(step.crossings.is_empty());
+        }
+        assert_eq!(analog.statistics().replay_mismatches, 0);
+    }
+    // A later crossing replays through the leg that reached such a horizon.
+    let circuit = "V1 m 0 PWL(0 0 230p 0 231p 3)\nRm m 0 1k\n\
+                   V2 n 0 PWL(0 0 600p 0 601p 3)";
+    let mut analog = code_engine(circuit, vec![point_comparator(1.5)]);
+    for horizon in [225_000, 231_005] {
+        let step = analog.try_advance(analog.now_fs(), horizon).unwrap();
+        assert_eq!(step.reached_fs, horizon);
+    }
+    let step = analog.try_advance(231_005, 2_000 * PS).unwrap();
+    assert!(
+        step.reached_fs.abs_diff(600_500) <= 1,
+        "{}",
+        step.reached_fs
+    );
+    let statistics = analog.statistics();
+    assert!(statistics.replays >= 1, "{statistics:?}");
+    assert_eq!(statistics.replay_mismatches, 0);
+}
+
+#[test]
+fn a_horizon_close_after_a_corner_keeps_the_crossing_on_its_ramp() {
+    if !pinned_ngspice() {
+        return;
+    }
+    // 3 V in 1000 fs from 230 ps reaches 0.03 V at 230010 fs.
+    for horizon in [230_011, 230_029, 230_030] {
+        let comparator = Comparator {
+            node: "n".to_owned(),
+            low: 0.02,
+            high: 0.03,
+        };
+        let mut analog = code_engine("V1 n 0 PWL(0 0 230p 0 231p 3)", vec![comparator]);
+        let step = analog.try_advance(0, horizon).unwrap();
+        assert!(
+            step.reached_fs.abs_diff(230_010) <= 1,
+            "{horizon}: {}",
+            step.reached_fs
+        );
+        assert_eq!(analog.comparator_levels(), [Logic::One]);
+    }
+}
+
+#[test]
+fn negative_delays_a_period_apart_land_on_the_same_first_falling_edge() {
+    if !pinned_ngspice() {
+        return;
+    }
+    for delay in ["-30p", "-530p"] {
+        let circuit = format!("V1 n 0 PULSE(0 3 {delay} 1p 1p 99p 500p)");
+        let comparator = Comparator {
+            node: "n".to_owned(),
+            low: 1.4,
+            high: 1.6,
+        };
+        let mut analog = code_engine(&circuit, vec![comparator]);
+        assert_eq!(analog.comparator_levels(), [Logic::One]);
+        let step = analog.try_advance(0, 2_000 * PS).unwrap();
+        // The 1 ps fall begins at 70 ps and reaches 1.4 V after 1600/3 fs.
+        assert_eq!(step.reached_fs, 70_534, "{delay}");
+        assert_eq!(analog.comparator_levels(), [Logic::Zero]);
+    }
+}
+
+#[test]
+fn the_code_drive_path_reads_pwl_delay_independently_of_terminal_names() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let [plain, delayed, renamed] = [
+        "V1 n 0 PWL(0 0 230p 0 231p 3)",
+        "Vss g 0 0\nV1 n g PWL(0 0 1p 3 100p 3 101p 0) td=230p",
+        "Vss td 0 0\nV1 n td PWL(0 0 1p 3 100p 3 101p 0) td=230p",
+    ]
+    .map(|circuit| {
+        let comparator = Comparator {
+            node: "n".to_owned(),
+            low: 1.5,
+            high: 1.5,
+        };
+        let mut analog = code_engine(circuit, vec![comparator]);
+        analog.try_advance(0, 2_000 * PS).unwrap().reached_fs
+    });
+    assert!(plain.abs_diff(230_500) <= 1, "{plain}");
+    assert!(delayed.abs_diff(230_500) <= 1, "{delayed}");
+    assert_eq!(renamed, delayed, "renaming the grounded terminal to td");
 }

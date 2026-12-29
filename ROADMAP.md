@@ -123,19 +123,22 @@ The README plan has five items. Against them:
   low at equality where they coincide. A receiver with a reference node
   watches the difference, and a supply-relative threshold follows the
   solved rail nets (#117, `cosim-bridge/tests/ngspice_moving.rs`).
-  The adapter refuses `bidir` bindings before starting the child.
+  A `bidir` pin uses both paths on the same node (#121). Each pin reads the
+  resolved voltage while its own intent drives or releases the node.
+  `cosim-bridge/tests/ngspice_bidir.rs` runs the two-master open-drain
+  fixture through the manifest adapter and compares it with the reference plant.
   Receiver timers (`t_glitch`, `t_x_grace`, `delay`) run through the
   boundary's receivers, with their deadlines given to the coordinator as
   wakeups (#115). The adapter takes a
   self-contained deck when it generates drivers and reserves their
-  top-level names. CI requires the same file's manifest cases: two switched RC
-  nodes through the coordinator with a descending and an ascending bit
+  top-level names. The required manifest cases in `ngspice_engine.rs` cover
+  two switched RC nodes through the coordinator with a descending and an ascending bit
   slice, two drivers of unequal resistance on one node with a
   crossing-triggered replay after both changed, a node released through its
   finite off resistance, the three X policies, the reserved identifiers,
-  the unsupported settings and the low-at-equality rule, each against its
-  closed form, and `cosim-bridge/tests/ngspice_ramps.rs` checks the ramps
-  and load capacitance.
+  tri-state contention, bidirectional receiver timers and the low-at-equality
+  rule. `cosim-bridge/tests/ngspice_ramps.rs` checks the ramps and load
+  capacitance.
   Since #108, the two external engines run together under the
   coordinator ([`cosim-bridge/tests/both_engines.rs`](cosim-bridge/tests/both_engines.rs),
   required in CI like the adapters' own files): a SAR converter's loop

@@ -3,6 +3,11 @@
 #[path = "common/oracle.rs"]
 mod oracle;
 
+use cosim_bridge::boundary::{Boundary, Port};
+use cosim_bridge::iverilog::{IcarusDigital, Options as IcarusOptions};
+use cosim_bridge::manifest::{Limits, Manifest};
+use cosim_bridge::ngspice::{NgspiceEngine, Options as NgspiceOptions};
+use cosim_bridge::scheduler::Coordinator;
 use cosim_bridge::trace::{RAW_FILE, SUMMARY_FILE, VCD_FILE};
 use serde_json::{json, Value};
 use std::fs;
@@ -251,6 +256,59 @@ fn run_publishes_repeatable_closed_loop_traces_and_counts() {
     let output = invoke(&mut f.run("occupied"), 2);
     assert!(output.stdout.is_empty());
     assert!(!output.stderr.is_empty());
+}
+
+/// The same run through the library, for the adapter's own count.
+fn library_replays(f: &Fixture) -> u64 {
+    let read = |name: &str| fs::read_to_string(f.0.join(name)).unwrap();
+    let manifest = Manifest::from_toml(&read("manifest.toml"), Limits::default()).unwrap();
+    let inventory: Value = serde_json::from_str(INVENTORY).unwrap();
+    let ports: Vec<Port> = serde_json::from_value(inventory["ports"].clone()).unwrap();
+    let nodes: Vec<String> = serde_json::from_value(inventory["nodes"].clone()).unwrap();
+    let boundary = Boundary::bind(&manifest, &ports, &nodes, Limits::default()).unwrap();
+    let inputs = boundary.power_on_inputs().to_vec();
+    let mut digital = IcarusDigital::compile(
+        &[f.0.join("design.v")],
+        "oscillator",
+        &ports,
+        boundary.outputs(),
+        boundary.inputs(),
+        IcarusOptions {
+            poll_fs: manifest.precision_fs,
+            ..IcarusOptions::default()
+        },
+    )
+    .unwrap();
+    let mut analog = NgspiceEngine::from_manifest(
+        "ngspice",
+        &read("plant.cir"),
+        &manifest,
+        boundary,
+        &nodes,
+        NgspiceOptions {
+            max_step_fs: 5_000,
+            stop_fs: manifest.stop_time_fs,
+            timeout: Duration::from_secs(60),
+        },
+    )
+    .unwrap();
+    Coordinator::new(manifest.options())
+        .with_power_on(&inputs)
+        .run_to(&mut digital, &mut analog, manifest.stop_time_fs)
+        .unwrap();
+    analog.statistics().replays
+}
+
+#[test]
+fn run_reports_the_adapters_replay_count() {
+    if !simulators_available() {
+        return;
+    }
+    let f = Fixture::new("replays");
+    let report = document(&invoke(f.run("out").args(["--max-step-fs", "5000"]), 0).stdout);
+    let replays = library_replays(&f);
+    assert!(replays > 0);
+    assert_eq!(report["replays"], replays);
 }
 
 #[test]

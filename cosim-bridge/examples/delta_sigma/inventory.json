@@ -1,0 +1,7 @@
+{
+  "ports": [
+    {"name": "above", "direction": "input", "width": 1},
+    {"name": "q", "direction": "output", "width": 1}
+  ],
+  "nodes": ["dac", "int"]
+}

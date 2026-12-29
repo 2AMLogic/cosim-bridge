@@ -789,8 +789,13 @@ const POINTS_PER_EXCHANGE: usize = 64;
 pub struct Statistics {
     /// Exchanges with the child.
     pub exchanges: u64,
-    /// Replays to the committed tick: one per crossing the child was not
-    /// already standing on the tick of.
+    /// Times the committed history was re-enacted from tick zero, counted as
+    /// each replay starts, so a failed one is included. This is not one per
+    /// crossing. A crossing the child already stands on the tick of costs
+    /// none. A landing behind the child costs one, one more if the child
+    /// drops the stop while the source corners are armed, and as many again
+    /// for each further tick tried while the crossing is bracketed. A horizon
+    /// the child ran past costs one or two, with or without a crossing there.
     pub replays: u64,
     /// Replays that did not reproduce the values read at the committed
     /// tick, each of which ended in [`Error::ReplayMismatch`].

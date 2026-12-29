@@ -328,10 +328,16 @@ use crate::trace::{AnalogProbe, Quantity};
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+#[cfg(unix)]
+use std::sync::Weak;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 mod include;
@@ -344,9 +350,16 @@ const DIAGNOSIS_LINES: usize = 12;
 const OUTPUT_TAIL_LINES: usize = 36;
 /// Bytes of an unterminated line a timeout carries.
 const PARTIAL_BYTES: usize = 512;
-/// Longest wait for the pipe readers after killing a timed-out child.
-/// A process it started may still hold a pipe open.
+/// Longest wait for the standard output reader after killing a timed-out
+/// child. A process it started may still hold the pipe open.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// Most bytes of standard error one drain takes, so that a process still
+/// writing cannot hold it. More than the stream buffers.
+#[cfg(unix)]
+const DRAIN_BYTES: usize = 1 << 20;
+/// Shortest and longest pause of the standard error thread between drains.
+#[cfg(unix)]
+const STDERR_POLL: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(20));
 /// What the child's output says when its solver could not go on.
 const SOLVER_FAILURES: [&str; 6] = [
     "converg",
@@ -1230,8 +1243,6 @@ pub struct NgspiceEngine {
     /// The bytes of standard output after the last newline.
     partial: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<StderrTail>>,
-    /// Disconnects when the standard error thread ends.
-    error_end: Receiver<()>,
     /// Number of stderr lines captured when the child last answered.
     answered_errors: u64,
     options: Options,
@@ -1597,16 +1608,29 @@ impl NgspiceEngine {
         columns: Vec<String>,
         options: Options,
     ) -> Result<Self, Error> {
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(["-n", "-p"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| Error::Spawn {
-                program: program.to_owned(),
-                message: error.to_string(),
-            })?;
+            .stdout(Stdio::piped());
+        let spawn_error = |error: io::Error| Error::Spawn {
+            program: program.to_owned(),
+            message: error.to_string(),
+        };
+        // Standard error is a socket where there are some: it can be read
+        // without blocking, so a snapshot takes what the child wrote itself.
+        #[cfg(unix)]
+        let stderr_pipe = {
+            let (ours, theirs) = UnixStream::pair().map_err(spawn_error)?;
+            ours.set_nonblocking(true).map_err(spawn_error)?;
+            command.stderr(OwnedFd::from(theirs));
+            ours
+        };
+        #[cfg(not(unix))]
+        command.stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(spawn_error)?;
+        // It holds the child's end of standard error.
+        drop(command);
         let input = spawn_writer(child.stdin.take().expect("stdin is piped"));
         let partial = Arc::new(Mutex::new(Vec::new()));
         let (sender, lines) = std::sync::mpsc::channel();
@@ -1623,34 +1647,34 @@ impl NgspiceEngine {
             });
         });
         let stderr = Arc::new(Mutex::new(StderrTail::default()));
-        let stderr_tail = stderr.clone();
-        let stderr_pipe = child.stderr.take().expect("stderr is piped");
-        // Disconnects when the reader thread ends and drops its end.
-        let (reading, error_end) = std::sync::mpsc::channel::<()>();
         #[cfg(all(test, unix))]
-        let (mut pause, paused) = tests::STDERR_PAUSE.take().unzip();
-        std::thread::spawn(move || {
-            read_chunks(stderr_pipe, |bytes| {
-                #[cfg(all(test, unix))]
-                if !tests::pause_stderr(&mut pause, bytes, tests::CapturePoint::Before) {
-                    return false;
-                }
-                stderr_tail.lock().expect("stderr tail").capture(bytes);
-                #[cfg(all(test, unix))]
-                if !tests::pause_stderr(&mut pause, bytes, tests::CapturePoint::After) {
-                    return false;
-                }
-                true
+        let (pause, paused) = tests::STDERR_PAUSE.take().unzip();
+        #[cfg(unix)]
+        {
+            stderr.lock().expect("stderr tail").stream = Some(stderr_pipe);
+            spawn_drain(
+                Arc::downgrade(&stderr),
+                #[cfg(test)]
+                pause,
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            let stderr_tail = stderr.clone();
+            let stderr_pipe = child.stderr.take().expect("stderr is piped");
+            std::thread::spawn(move || {
+                read_chunks(stderr_pipe, |bytes| {
+                    stderr_tail.lock().expect("stderr tail").capture(bytes);
+                    true
+                });
             });
-            drop(reading);
-        });
+        }
         let mut engine = Self {
             child,
             input,
             lines,
             partial,
             stderr,
-            error_end,
             answered_errors: 0,
             min_interval_fs: min_interval_fs(options.max_step_fs),
             options,
@@ -1851,9 +1875,9 @@ impl NgspiceEngine {
         }
     }
 
-    /// Kill and reap a child that did not answer, then give both pipe
-    /// readers a shared grace period. Each captured stderr line is already
-    /// in the tail, even if a reader has yet to reach EOF.
+    /// Kill and reap a child that did not answer, then give the standard
+    /// output reader a grace period. Standard error needs none: what the
+    /// child wrote is in the stream, and a snapshot reads it there.
     fn abandon(&mut self, lines: &mut Vec<String>) {
         // A child that cannot be killed cannot be waited for either.
         if self.child.kill().is_ok() {
@@ -1867,11 +1891,6 @@ impl NgspiceEngine {
                 Err(_) => break,
             }
         }
-        #[cfg(all(test, unix))]
-        if let Some(resume) = tests::RESUME_STDERR_ON_DRAIN.take() {
-            resume.send(()).expect("stderr reader waiting for drain");
-        }
-        let _ = self.error_end.recv_timeout(remaining());
     }
 
     /// What the child did emit in an exchange it never finished, bounded
@@ -1920,18 +1939,28 @@ impl NgspiceEngine {
         Error::Exited { context }
     }
 
+    /// The tail of standard error, holding all the child has written so far
+    /// where the stream can be read without blocking.
+    fn stderr_tail(&self) -> MutexGuard<'_, StderrTail> {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut stderr = self.stderr.lock().expect("stderr tail");
+        #[cfg(unix)]
+        stderr.drain();
+        stderr
+    }
+
     fn stderr_cursor(&self) -> u64 {
-        self.stderr.lock().expect("stderr tail").seen
+        self.stderr_tail().seen
     }
 
     /// The last `count` lines of the child's standard error.
     fn output_tail(&self, count: usize) -> String {
-        self.stderr.lock().expect("stderr tail").last(count)
+        self.stderr_tail().last(count)
     }
 
     /// The lines of standard error the child wrote since `since`.
     fn output_since(&self, since: u64) -> String {
-        let stderr = self.stderr.lock().expect("stderr tail");
+        let stderr = self.stderr_tail();
         let recent = stderr
             .seen
             .saturating_sub(since)
@@ -2674,6 +2703,10 @@ struct StderrTail {
     lines: VecDeque<Vec<u8>>,
     pending: Vec<u8>,
     seen: u64,
+    /// The non-blocking stream, until its end. It is only read under the
+    /// lock on this tail, so no byte is ever out of both.
+    #[cfg(unix)]
+    stream: Option<UnixStream>,
 }
 
 impl StderrTail {
@@ -2688,6 +2721,30 @@ impl StderrTail {
         });
     }
 
+    /// Capture what the stream holds now, without waiting for more.
+    #[cfg(unix)]
+    fn drain(&mut self) -> bool {
+        let Some(mut stream) = self.stream.take() else {
+            return false;
+        };
+        let mut chunk = [0_u8; 4096];
+        let mut taken = 0;
+        while taken < DRAIN_BYTES {
+            match io::Read::read(&mut stream, &mut chunk) {
+                Ok(0) => return taken > 0,
+                Ok(read) => {
+                    self.capture(&chunk[..read]);
+                    taken += read;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => return taken > 0,
+            }
+        }
+        self.stream = Some(stream);
+        taken > 0
+    }
+
     fn last(&self, count: usize) -> String {
         self.lines
             .iter()
@@ -2696,6 +2753,38 @@ impl StderrTail {
             .collect::<Vec<_>>()
             .join("\n")
     }
+}
+
+/// Drain standard error on a thread of its own, so that the child cannot
+/// block on a full stream. The thread ends with the stream or the engine.
+#[cfg(unix)]
+fn spawn_drain(tail: Weak<Mutex<StderrTail>>, #[cfg(test)] mut pause: Option<tests::StderrPause>) {
+    std::thread::spawn(move || {
+        #[cfg(test)]
+        tests::pause_stderr(&mut pause, tests::CapturePoint::Before);
+        let (shortest, longest) = STDERR_POLL;
+        let mut wait = shortest;
+        while let Some(tail) = tail.upgrade() {
+            let (read, open, _captured) = {
+                let mut tail = tail.lock().expect("stderr tail");
+                let read = tail.drain();
+                (read, tail.stream.is_some(), tail.seen > 0)
+            };
+            #[cfg(test)]
+            if _captured {
+                tests::pause_stderr(&mut pause, tests::CapturePoint::After);
+            }
+            if !open {
+                break;
+            }
+            wait = if read {
+                shortest
+            } else {
+                (wait * 2).min(longest)
+            };
+            std::thread::sleep(wait);
+        }
+    });
 }
 
 /// Read the stream to EOF or until the consumer has enough.
@@ -3732,9 +3821,13 @@ impl AnalogEngine for NgspiceEngine {
 mod tests {
     use super::{command_words, first_corners, push_card, strip_prompts, MAX_CARD_WORDS};
     #[cfg(unix)]
-    use super::{Drive, Error, NgspiceEngine, Options};
+    use super::{Drive, Error, NgspiceEngine, Options, StderrTail};
     #[cfg(unix)]
     use std::cell::Cell;
+    #[cfg(unix)]
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream;
     #[cfg(unix)]
     use std::sync::mpsc::{channel, Receiver, Sender};
     #[cfg(unix)]
@@ -3743,7 +3836,9 @@ mod tests {
     #[cfg(unix)]
     #[derive(Clone, Copy, PartialEq)]
     pub(super) enum CapturePoint {
+        /// Before the reader thread has read anything.
         Before,
+        /// Once it has captured a line.
         After,
     }
 
@@ -3757,26 +3852,23 @@ mod tests {
     #[cfg(unix)]
     thread_local! {
         pub(super) static STDERR_PAUSE: Cell<Option<(StderrPause, Receiver<()>)>> = const { Cell::new(None) };
-        pub(super) static RESUME_STDERR_ON_DRAIN: Cell<Option<Sender<()>>> = const { Cell::new(None) };
     }
 
-    /// Pause at the first complete line and signal that load can start.
+    /// Hold the reader thread at `point` until the test drops its sender,
+    /// signalling that load can start.
     #[cfg(unix)]
-    pub(super) fn pause_stderr(
-        pause: &mut Option<StderrPause>,
-        bytes: &[u8],
-        point: CapturePoint,
-    ) -> bool {
-        if pause.as_ref().is_some_and(|pause| pause.point == point) && bytes.contains(&b'\n') {
+    pub(super) fn pause_stderr(pause: &mut Option<StderrPause>, point: CapturePoint) {
+        if pause.as_ref().is_some_and(|pause| pause.point == point) {
             let pause = pause.take().unwrap();
             pause.reached.send(()).expect("waiting for stderr pause");
-            return pause.resume.recv_timeout(Duration::from_secs(10)).is_ok();
+            let _ = pause.resume.recv_timeout(Duration::from_secs(30));
         }
-        true
     }
 
+    /// The context of a timeout against a mute child, the reader thread
+    /// held at `point` for the whole of the spawn.
     #[cfg(unix)]
-    fn mute_timeout(point: CapturePoint) -> String {
+    fn mute_timeout(point: CapturePoint, timeout: Duration) -> String {
         let (reached, paused) = channel();
         let (resume, wait) = channel();
         STDERR_PAUSE.set(Some((
@@ -3787,13 +3879,6 @@ mod tests {
             },
             paused,
         )));
-        let hold_through_snapshot = match point {
-            CapturePoint::Before => {
-                RESUME_STDERR_ON_DRAIN.set(Some(resume));
-                None
-            }
-            CapturePoint::After => Some(resume),
-        };
         let error = NgspiceEngine::spawn(
             concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ngspice/mute-ngspice.sh"),
             "Title",
@@ -3807,16 +3892,11 @@ mod tests {
             Options {
                 max_step_fs: 10,
                 stop_fs: 1_000,
-                timeout: Duration::ZERO,
+                timeout,
             },
         )
         .unwrap_err();
-        if let Some(resume) = hold_through_snapshot {
-            resume
-                .send(())
-                .expect("snapshot must precede reader completion");
-        }
-        drop(RESUME_STDERR_ON_DRAIN.take());
+        resume.send(()).expect("the reader is still held");
         match error {
             Error::Timeout { context, .. } => context,
             other => panic!("{other}"),
@@ -3826,19 +3906,37 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_timeout_carries_startup_stderr_read_before_the_exchange() {
-        // The reader cannot reach EOF before the snapshot, so the drain
-        // must give up waiting and use the captured line.
-        let context = mute_timeout(CapturePoint::After);
-        assert!(context.contains("trouble"), "{context}");
+        let context = mute_timeout(CapturePoint::After, Duration::ZERO);
+        assert!(context.ends_with("stderr:\ntrouble"), "{context}");
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_timeout_carries_stderr_delivered_after_the_deadline() {
-        // The reader cannot capture the line before timeout cleanup asks
-        // it to resume. The drain must wait for that capture.
-        let context = mute_timeout(CapturePoint::Before);
-        assert!(context.contains("trouble"), "{context}");
+    fn a_timeout_carries_stderr_its_reader_never_reached() {
+        // The timeout gives the child the time to write; its reader thread
+        // stays held past it.
+        let context = mute_timeout(CapturePoint::Before, Duration::from_secs(2));
+        assert!(context.ends_with("stderr:\ntrouble"), "{context}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_drain_does_not_wait_for_a_stream_held_open() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let mut tail = StderrTail {
+            stream: Some(ours),
+            ..StderrTail::default()
+        };
+        theirs.write_all(b"one\ntw").unwrap();
+        assert!(tail.drain());
+        assert_eq!(tail.last(2), "one");
+        assert!(!tail.drain());
+        theirs.write_all(b"o\n").unwrap();
+        drop(theirs);
+        assert!(tail.drain());
+        assert_eq!(tail.last(2), "one\ntwo");
+        assert!(tail.stream.is_none());
     }
 
     fn commands(card: &str) -> Vec<String> {

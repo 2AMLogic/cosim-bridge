@@ -2677,37 +2677,6 @@ fn generated_identifiers_are_reserved() {
 }
 
 #[test]
-fn external_decks_are_refused_before_spawn() {
-    let toml = document(
-        &driver_toml("push", 1000.0, 1000.0, "mid_rail"),
-        &binding_toml("dut.d", "l2e", "push", "n"),
-    );
-    for line in [
-        ".include \"divider.cir\"",
-        ".INC divider.cir",
-        ".incl divider.cir",
-        "'.include' divider.cir",
-        ".lib \"models.lib\" tt",
-    ] {
-        let error = from_manifest(
-            "cosim-bridge-no-such-program",
-            &format!("External deck\nRload n 0 1k\n{line}"),
-            &toml,
-            &[port("dut.d", PortDirection::Output, 1)],
-            &["n"],
-            options(NS),
-        )
-        .expect_err("an external deck must be refused before spawn");
-        assert_eq!(
-            error,
-            Error::UnsupportedDeckLine {
-                line: line.to_owned()
-            }
-        );
-    }
-}
-
-#[test]
 fn an_invalid_rail_name_is_refused_before_spawn() {
     let profile =
         receiver_toml("cmp", 0.5, 0.5).replace("v_ih = 0.5", "v_ih = { supply_relative = 0.6 }");

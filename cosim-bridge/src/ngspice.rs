@@ -154,9 +154,42 @@
 //! A nonzero `c_load` adds the capacitor `Ccb<i>` from the bound node to
 //! ground; `c_load = 0` adds none. The top-level element and node names a
 //! deck generates are reserved case-insensitively, and a clash is refused
-//! with [`Error::ReservedIdentifier`]. A deck with generated drivers must
-//! be self-contained. External include and library directives in that
-//! deck return [`Error::UnsupportedDeckLine`] before the child starts.
+//! with [`Error::ReservedIdentifier`].
+//!
+//! # External files
+//!
+//! A deck with generated drivers may load circuit files with `.include
+//! <file>` (or `.inc`) and `.lib <file> <section>`, a section running from
+//! `.lib <section>` to `.endl`. The adapter reads the files itself, before
+//! the child starts, and sends the child the resulting cards, so the child
+//! loads what was checked and opens none of these files. Files and sections
+//! nest. Only the selected section of a library is read: what lies outside
+//! it is neither loaded nor checked. The loaded cards are one circuit with
+//! the netlist's: a file's `.subckt` scope, `.global` and `.model` cards act
+//! as if written in place, the owned analyses and control blocks are
+//! refused with [`Error::UnsupportedDeckLine`], and generated names with
+//! [`Error::ReservedIdentifier`]. A file has no title line.
+//!
+//! A relative path in the netlist is taken from the directory given to
+//! [`NgspiceEngine::from_manifest_in`], or from the process's working
+//! directory for [`NgspiceEngine::from_manifest`]. A relative path in a
+//! loaded file is taken from that file's directory, and from nowhere else:
+//! the child run on its own would also look in its working directory, first.
+//! A path may be quoted. Other file names on cards, as a code model's
+//! parameter, are the child's to resolve, against the process's working
+//! directory.
+//!
+//! A file that cannot be read is [`Error::IncludeFile`], a section that is
+//! not there or has no `.endl` is [`Error::LibrarySection`], and a file or
+//! section that loads itself is [`Error::IncludeCycle`]. A load is limited
+//! to 64 nested files, 10000 files and 256 MiB, repeats counted. The adapter
+//! refuses with [`Error::UnsupportedDeckLine`] a directive that is quoted,
+//! escaped or continued or has other than these arguments, a path holding
+//! `$` or starting with `~`, a section delimiter outside a selection, and a
+//! loaded file or section whose first card is a continuation. Without
+//! generated drivers, as for a receiver-only manifest or the `Drive` path,
+//! the netlist goes to the child as it is and the child resolves its
+//! directives.
 //!
 //! Manifest drivers support ramps, load capacitance and every `x_policy`.
 //! Their `v_low` and `v_high` are fixed profile values. Receivers support
@@ -269,10 +302,13 @@ use crate::trace::{AnalogProbe, Quantity};
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod include;
 
 const FS_PER_SECOND: f64 = 1.0e15;
 /// Lines of the child's standard error a diagnosis carries.
@@ -351,11 +387,33 @@ pub enum Error {
         /// What the operating system said.
         message: String,
     },
-    /// The netlist holds an analysis, control block, or an external
-    /// include or library directive alongside generated drivers.
+    /// The netlist, or a file it loads, holds an analysis, a control block,
+    /// or an include or library directive the adapter does not read (module
+    /// docs, external files).
     UnsupportedDeckLine {
         /// The line.
         line: String,
+    },
+    /// A file named by `.include` or `.lib` cannot be loaded.
+    IncludeFile {
+        /// The file, as resolved.
+        path: String,
+        /// Why.
+        message: String,
+    },
+    /// A library has no complete section of the name `.lib` selects.
+    LibrarySection {
+        /// The library, as resolved.
+        path: String,
+        /// The section.
+        section: String,
+    },
+    /// A file or library section loads itself, directly or through others.
+    IncludeCycle {
+        /// The file that is loaded again.
+        path: String,
+        /// The section, for a library.
+        section: Option<String>,
     },
     /// A parameter is not finite, empty or out of order.
     InvalidParameter {
@@ -524,6 +582,16 @@ impl fmt::Display for Error {
             Self::UnsupportedDeckLine { line } => {
                 write!(f, "the adapter cannot load this netlist line: {line}")
             }
+            Self::IncludeFile { path, message } => {
+                write!(f, "the netlist's file {path} cannot be loaded: {message}")
+            }
+            Self::LibrarySection { path, section } => {
+                write!(f, "the library {path} has no complete section {section}")
+            }
+            Self::IncludeCycle { path, section } => match section {
+                Some(section) => write!(f, "section {section} of {path} loads itself"),
+                None => write!(f, "the file {path} includes itself"),
+            },
             Self::InvalidParameter { parameter } => write!(f, "invalid parameter {parameter}"),
             Self::IntervalTooShort {
                 from_fs,
@@ -1234,13 +1302,47 @@ impl NgspiceEngine {
     /// its index in it, and every node is a sample column, its voltage at
     /// its index. A rail net of a supply-relative receiver that is not among
     /// them is a further column (module docs, moving inputs and thresholds).
-    /// When the adapter generates drivers, it takes a
-    /// self-contained netlist and reserves its generated top-level names.
+    /// When the adapter generates drivers, it reserves their top-level names
+    /// and loads the netlist's `.include` and `.lib` files itself, relative
+    /// paths from the process's working directory (module docs, external
+    /// files).
     /// The nodes are checked against the circuit at the first initialisation,
     /// as on the other path.
     pub fn from_manifest(
         program: &str,
         netlist: &str,
+        manifest: &Manifest,
+        boundary: Boundary,
+        nodes: &[impl AsRef<str>],
+        options: Options,
+    ) -> Result<Self, Error> {
+        Self::bind_manifest(program, netlist, None, manifest, boundary, nodes, options)
+    }
+
+    /// [`Self::from_manifest`] for a netlist whose relative `.include` and
+    /// `.lib` paths are taken from `base_dir`, usually the netlist file's
+    /// directory. It applies where the adapter generates drivers: the netlist
+    /// of a receiver-only manifest goes to the child as it is, and the child
+    /// resolves its paths without `base_dir`.
+    pub fn from_manifest_in(
+        program: &str,
+        netlist: &str,
+        base_dir: &Path,
+        manifest: &Manifest,
+        boundary: Boundary,
+        nodes: &[impl AsRef<str>],
+        options: Options,
+    ) -> Result<Self, Error> {
+        let base_dir = Some(base_dir);
+        Self::bind_manifest(
+            program, netlist, base_dir, manifest, boundary, nodes, options,
+        )
+    }
+
+    fn bind_manifest(
+        program: &str,
+        netlist: &str,
+        base_dir: Option<&Path>,
         manifest: &Manifest,
         boundary: Boundary,
         nodes: &[impl AsRef<str>],
@@ -1358,7 +1460,7 @@ impl NgspiceEngine {
             .chain(rails)
             .collect::<Vec<_>>();
         let checked_deck = (!pins.is_empty())
-            .then(|| manifest_deck(netlist, &pins, &named))
+            .then(|| manifest_deck(&include::expand(netlist, base_dir)?, &pins, &named))
             .transpose()?;
         let generated = pins
             .iter()
@@ -2519,9 +2621,10 @@ fn claims(binding: &Binding, port: &str, bit: Option<u32>) -> bool {
     }
 }
 
-/// Validate the same cards that will be sent to the child. ngspice folds
-/// case and expands continuations and subcircuits before solving the deck.
-fn manifest_deck(netlist: &str, pins: &[Pin], nodes: &[impl AsRef<str>]) -> Result<String, Error> {
+/// Validate the same cards that will be sent to the child: those of
+/// [`include::expand`], which has refused the owned lines. ngspice folds case
+/// and expands subcircuits before solving the deck.
+fn manifest_deck(expanded: &str, pins: &[Pin], nodes: &[impl AsRef<str>]) -> Result<String, Error> {
     let reserved_nodes: Vec<String> = pins.iter().flat_map(Pin::internal_nodes).collect();
     let reserved_elements: Vec<String> = pins.iter().flat_map(Pin::elements).collect();
     let node_name = |token: &str| {
@@ -2545,20 +2648,8 @@ fn manifest_deck(netlist: &str, pins: &[Pin], nodes: &[impl AsRef<str>]) -> Resu
         }
     }
 
-    let mut cards: Vec<String> = Vec::new();
-    for raw in netlist.lines().skip(1) {
-        let line = raw.split(['$', ';']).next().unwrap_or("");
-        let line = line.split("//").next().unwrap_or("").trim();
-        if line.is_empty() || line.starts_with('*') {
-            continue;
-        }
-        if let (Some(rest), Some(previous)) = (line.strip_prefix('+'), cards.last_mut()) {
-            previous.push(' ');
-            previous.push_str(rest.trim_start());
-        } else {
-            cards.push(line.to_owned());
-        }
-    }
+    // The expansion left one card a line after the title's.
+    let cards: Vec<&str> = expanded.lines().skip(1).collect();
 
     let names: Vec<String> = cards.iter().map(|line| deck_names(line)).collect();
     let models: BTreeSet<String> = names
@@ -2577,11 +2668,6 @@ fn manifest_deck(netlist: &str, pins: &[Pin], nodes: &[impl AsRef<str>]) -> Resu
     for (line, card) in cards.into_iter().zip(names) {
         let keyword = card.split_whitespace().next().unwrap_or("");
         let lower = keyword.to_ascii_lowercase();
-        // The child recognizes .inc and .lib by prefix. Check these even
-        // inside subcircuits, where an external deck could declare globals.
-        if lower.starts_with(".inc") || lower.starts_with(".lib") || is_owned_line(&card) {
-            return Err(Error::UnsupportedDeckLine { line });
-        }
         let identifier = match lower.as_str() {
             ".subckt" => {
                 depth += 1;
@@ -2608,10 +2694,10 @@ fn manifest_deck(netlist: &str, pins: &[Pin], nodes: &[impl AsRef<str>]) -> Resu
         if let Some(identifier) = identifier {
             return Err(Error::ReservedIdentifier {
                 identifier: identifier.to_owned(),
-                line,
+                line: line.to_owned(),
             });
         }
-        deck.push_str(&line);
+        deck.push_str(line);
         deck.push('\n');
     }
     Ok(deck)

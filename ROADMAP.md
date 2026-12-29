@@ -129,9 +129,10 @@ The README plan has five items. Against them:
   fixture through the manifest adapter and compares it with the reference plant.
   Receiver timers (`t_glitch`, `t_x_grace`, `delay`) run through the
   boundary's receivers, with their deadlines given to the coordinator as
-  wakeups (#115). The adapter takes a
-  self-contained deck when it generates drivers and reserves their
-  top-level names. The required manifest cases in `ngspice_engine.rs` cover
+  wakeups (#115). When it generates drivers the adapter reserves their
+  top-level names and expands the deck's `.include` and `.lib` files itself,
+  checking the cards it sends the child (#129,
+  `cosim-bridge/tests/ngspice_include.rs`). The required manifest cases in `ngspice_engine.rs` cover
   two switched RC nodes through the coordinator with a descending and an ascending bit
   slice, two drivers of unequal resistance on one node with a
   crossing-triggered replay after both changed, a node released through its

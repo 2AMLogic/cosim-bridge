@@ -215,7 +215,8 @@ Only what the repository already rules out:
   ([`CLAUDE.md`](CLAUDE.md)). No benchmark exists on `main`, so none is made.
 - **Unbounded or non-deterministic report output.** Query and report surfaces
   must emit deterministic JSON with explicit pagination or truncation bounds
-  ([`CLAUDE.md`](CLAUDE.md)). No such surface exists on `main` yet.
+  ([`CLAUDE.md`](CLAUDE.md)). The native runner applies these bounds to its
+  manifest, binding and simulator reports.
 - **Duplicate ad-hoc interchange schemas** where a sibling project already
   defines one ([`CLAUDE.md`](CLAUDE.md), "Siblings first").
 
@@ -224,5 +225,5 @@ Only what the repository already rules out:
 1. Settled for now: #1 closed on a conservative lockstep coordinator (#7), and checkpoint rollback stays optional for an engine that offers it. If the README's broader rollback goal is still wanted, it needs its own issue.
 2. Plan item 4: the black-box adapters are Icarus Verilog (#90) and `ngspice` (#91). Which of `iapyx` and `capsaicin` comes first, in-process or IPC?
 3. Settled by #82, #85 and #88: CI builds the pinned ngspice-47 from its release tarball, installs `iverilog`, and requires the three switched-RC comparisons and the relaxation oscillator's against the former and the receiver comparison against the latter, so both oracles the README names run as required gates. #88 moved CI to the oscillator's pin, ngspice-47, rather than the pin to the distribution's ngspice-42, which chatters on that deck. Still open: whether the rawfile read-back in `tests/trace.rs` becomes required too.
-4. `CLAUDE.md` refers to "CLI and library query/report surfaces", but the README plan describes a library only. Is a command-line front end planned, and if so where does it fall in the order?
+4. Settled for the [native runner](README.md#command-line-runner) in #126. With both black-box adapters in place, `cosim-bridge check` validates a partition manifest and `cosim-bridge run` runs it through Icarus Verilog and ngspice and publishes the trace bundle. The decision covers these two commands.
 5. The crate is at version `0.0.0` and its manifest still calls it a placeholder release. What state of the plan constitutes a first published release?

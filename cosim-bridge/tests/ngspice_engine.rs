@@ -441,6 +441,59 @@ fn a_replay_re_enacts_every_stamp_of_tick_zero() {
 }
 
 #[test]
+fn replay_preserves_internal_charge_near_a_source_corner() {
+    if !pinned_ngspice() {
+        return;
+    }
+    // Each PWL corner follows a committed landing by 1 fs. The comparator
+    // crosses before 40 ps, while its voltage is still independent of h.
+    // Only the samples after 40 ps reveal the replayed capacitor charge.
+    let deck = "Replay near a source corner
+Vdrive in 0 1
+R1 in h 1k
+C1 h 0 1p
+.ic v(h)=0
+Vadd aux 0 PWL(0 0 5001f 1 15001f 2)
+R2 aux h 2k
+Bview out 0 V=time*1e10+max(0,time/1p-40)*v(h)";
+    let stop_fs = 60_000;
+    let start = |comparators| {
+        let mut engine = NgspiceEngine::spawn(
+            "ngspice",
+            deck,
+            drive(0.0),
+            comparators,
+            &["out".to_owned()],
+            Options {
+                max_step_fs: 10_000,
+                ..options(stop_fs)
+            },
+        )
+        .unwrap();
+        engine.try_initialize(&[Logic::One]).unwrap();
+        engine
+    };
+    let mut replay = start(vec![comparator("out", 0.03, 0.33333)]);
+    // The reference pauses once at every committed tick, including the
+    // crossing, without ever overshooting it and replaying its history.
+    let mut reference = start(vec![]);
+    for horizon in (5_000..=stop_fs).step_by(5_000) {
+        while replay.now_fs() < horizon {
+            let from = replay.now_fs();
+            let tick = replay.try_advance(from, horizon).unwrap().reached_fs;
+            assert_eq!(reference.try_advance(from, tick).unwrap().reached_fs, tick);
+            assert_eq!(
+                last_sample(&mut replay).volts[0].to_bits(),
+                last_sample(&mut reference).volts[0].to_bits(),
+                "voltage at {tick} fs"
+            );
+        }
+    }
+    assert!(replay.statistics().replays > 0);
+    assert_eq!(reference.statistics().replays, 0);
+}
+
+#[test]
 fn comparator_bindings_preserve_sample_and_level_order() {
     if !pinned_ngspice() {
         return;

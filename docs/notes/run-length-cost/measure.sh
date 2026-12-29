@@ -7,7 +7,7 @@
 # tab-separated values. With several binaries their bundles are compared byte
 # for byte with the first one's, and a difference stops the script. REPEATS
 # (3) and CLOCKS ("32 64 128 256") can be set in the environment. Needs GNU
-# date, /proc/loadavg, ngspice, iverilog, vvp and a C compiler.
+# date, /proc/loadavg, jq, ngspice, iverilog, vvp and a C compiler.
 set -eu
 [ $# -ge 2 ] || { echo "usage: $0 OUT_DIR BINARY [BINARY ...]" >&2; exit 2; }
 example=$(cd "$(dirname "$0")/../../../cosim-bridge/examples/delta_sigma" && pwd)
@@ -33,11 +33,12 @@ for repeat in $(seq "${REPEATS:-3}"); do
                 --verilog "$example/modulator.v" --spice "$example/plant.cir" \
                 --out "$out")
             end=$(date +%s.%N)
-            count() { printf '%s' "$report" | sed "s/.*\"$1\":\([0-9]*\).*/\1/"; }
-            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$clocks" "$repeat" \
+            counts=$(printf '%s\n' "$report" | jq -er \
+                '[.commits, .crossings, (.replays // "NA")] | @tsv')
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$clocks" "$repeat" \
                 "$(basename "$binary")" \
                 "$(awk "BEGIN { printf \"%.2f\", $end - $start }")" "$load" \
-                "$(count commits)" "$(count crossings)" "$(count replays)"
+                "$counts"
             if [ -z "$first" ]; then
                 first=$out
             else

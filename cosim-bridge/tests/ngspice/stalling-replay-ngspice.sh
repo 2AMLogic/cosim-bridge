@@ -1,17 +1,13 @@
 #!/bin/sh
-# ngspice, except that it never gets the first `resume` of a replay that
-# covers more than one landing, nor anything after it. The netlist must have
-# no source corners, whose stops would be counted as landings.
+# Swallow the second resume in a single exchange to stall a multi-landing replay.
 {
-    replay=
-    stops=0
+    resumes=0
     while IFS= read -r line; do
         case $line in
-        'destroy all') replay=1 ;;
-        'delete all') stops=0 ;;
-        'stop when time = '*) stops=$((stops + 1)) ;;
+        'echo @@'*) resumes=0 ;;
         resume)
-            if [ -n "$replay" ] && [ "$stops" -gt 1 ]; then
+            resumes=$((resumes + 1))
+            if [ "$resumes" -eq 2 ]; then
                 # Read on until the engine closes the input.
                 cat >/dev/null
                 break

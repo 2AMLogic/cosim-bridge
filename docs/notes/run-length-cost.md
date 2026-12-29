@@ -7,19 +7,19 @@ It is a manual record, not a CI timing gate.
 
 ## Practical guide
 
-On the host below, which was heavily loaded, the current engine ran the example
-in these median times:
+On the heavily loaded host below, the `batched` prototype of the current
+replay strategy ran the example in the following median times.
 
 | Clocks | Wall time |
 | --- | --- |
 | 32 | about 1 s |
-| 64 | about 3 s |
-| 128 | about 18 s |
-| 256 | about 3.4 min |
+| 64 | about 4.6 s |
+| 128 | about 25 s |
+| 256 | about 5.2 min |
 
 - **Keep a crossing-heavy run to a hundred or two clocks.** The last doubling
-  multiplied the time by 11. At that rate 512 clocks would take over half an
-  hour. That is an extrapolation; it was not run.
+  took the median from 25 s to 309 s, a factor of 12. The longest measured
+  run length was 256 clocks.
 - **The cost comes from replays.** This loop makes 0.75 replays per clock. A
   circuit that crosses less often, per committed landing, replays less often.
 - **Watch `replays`** in the `cosim-bridge run` report. Run a short stop time
@@ -32,9 +32,10 @@ in these median times:
 [`run-length-cost/measure.sh`](run-length-cost/measure.sh) runs the example
 through `cosim-bridge run` with `stop_time` set for 32, 64, 128 and 256 clocks,
 one run at a time, and compares `trace.vcd`, `trace.raw` and `summary.json` of
-every binary byte for byte with those of the first. Run lengths up to 128 were
-timed three times and 256 twice. Every row, with the one-minute load average at
-its start, is in [`run-length-cost/results.tsv`](run-length-cost/results.tsv).
+every binary byte for byte with those of the first. The script writes `NA`
+in the replays column for binaries that predate that report field. Run lengths
+up to 128 were timed three times and 256 twice. Every row, with the one-minute
+load average at its start, is in [`run-length-cost/results.tsv`](run-length-cost/results.tsv).
 
 Three engines were timed. They differ only in `cosim-bridge/src/ngspice.rs`:
 
@@ -42,7 +43,7 @@ Three engines were timed. They differ only in `cosim-bridge/src/ngspice.rs`:
 | --- | --- | --- |
 | `per-landing` | One exchange and one pause per committed landing (the engine before this note) | commit `2f0081d` |
 | `batched` | Up to 64 landings per exchange, one pause per landing | commit `77de9d3` |
-| `quiet-stops` | Pauses only where a source changes, or after 64 landings (the current engine) | commit `8f8915a` |
+| `quiet-stops` | Experimental variant that skips pauses between source changes for up to 64 landings | commit `8f8915a` |
 
 The rows were measured on commit `8f8915a`, so build from it. From the
 repository root of a clean checkout:
@@ -102,10 +103,8 @@ row of an engine, giving `seconds = a * clocks^p`.
 | `batched` | 2.75 | 5.5e-5 | 2.34, 2.46, 3.61 |
 | `quiet-stops` | 2.52 | 1.2e-4 | 1.80, 2.49, 3.48 |
 
-**The data is not one power law.** The local exponent rises with the run
-length, so the fitted line is too low at 256 clocks (136 s against a median of
-202 s for `quiet-stops`) and would be lower still beyond it. Do not extrapolate
-with `p`.
+The local exponent rises with the run length. For `batched`, the fitted
+line predicts 223 s at 256 clocks, where the measured median was 309 s.
 
 Replays grow in proportion to the clocks and each one re-solves a history that
 grows in proportion to them, so at least quadratic growth is expected. The
@@ -113,17 +112,16 @@ excess is larger than that accounts for. Its cause was not profiled.
 
 ## What was tried
 
-**Fewer exchanges per replay** (`batched`). Each landing still pauses the
-child, but the commands for many landings are sent together. It was faster than
-`per-landing` at every length, by a factor of 2 at 256 clocks.
+**Fewer exchanges per replay** (`batched`). The adapter sends up to 64
+landings in one exchange and the child pauses at every committed tick. This
+strategy was faster than `per-landing` at every measured length, by a factor
+of 2 at 256 clocks. The current implementation applies the configured timeout
+to the whole exchange. The timings above come from the prototype at `77de9d3`.
 
-**Fewer pauses per replay** (`quiet-stops`). Only a landing that changes a
-source has to pause the child. The others schedule their time points with a
-stop that never interrupts, as source corners already do. It was about as fast
-as `batched` at 32 clocks and about 1.4 to 1.5 times as fast from 64 on. Both
-changes are in the engine.
-
-Neither changes the growth enough to make long runs cheap.
+**Fewer pauses per replay** (`quiet-stops`). This experiment replaced quiet
+pauses with non-interrupting time stops. It was about as fast as `batched` at
+32 clocks and about 1.4 to 1.5 times as fast from 64 on. We discarded it
+because it changed the analog trace near a source corner.
 
 ### Accuracy
 
@@ -135,6 +133,13 @@ only the last. Of 439 replays, 438 were identical. The other belongs to
 `a_replay_that_changes_the_committed_solution_is_an_error`, whose netlist is
 written not to repeat itself, and it differed in the same way between two
 per-landing replays.
+
+The [source-corner regression](../../cosim-bridge/tests/ngspice_engine.rs)
+places a PWL corner 1 fs after a quiet landing. An internal capacitor first
+affects the observed voltage after 40 ps. With `quiet-stops`, the endpoint
+check passed at 30 ps and the trace diverged at 45 ps. The regression compares
+the voltage bits at every commit with a second child advanced one landing at a
+time, including the crossing tick.
 
 Not tried: shorter proposals near an expected crossing, and keeping ngspice
 state so that no replay is needed.

@@ -147,9 +147,12 @@ fn run(args: Run, manifest: Manifest, text: &str) -> Result<Value, Error> {
     )?;
     let mut digital =
         RecordingDigital::new(digital, &boundary.output_names(), &boundary.input_names())?;
-    let analog = NgspiceEngine::from_manifest(
+    // The CLI needs a bound output, so the adapter always generates a driver
+    // and expands the deck's includes itself, from the deck's directory.
+    let analog = NgspiceEngine::from_manifest_in(
         "ngspice",
         &deck,
+        args.spice.parent().unwrap_or(Path::new("")),
         &manifest,
         boundary,
         &nodes,

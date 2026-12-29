@@ -105,6 +105,12 @@ impl From<iverilog::Error> for Error {
             Timeout { .. } => {
                 Self::simulator("iverilog_timeout", "Icarus Verilog timed out", error)
             }
+            // Work-directory files. The message names a path with the process
+            // ID in it, so it stays off stdout.
+            Io {
+                stage: Stage::Compile,
+                ..
+            } => Self::Input(bounded(format!("Icarus work directory: {error}"))),
             Io {
                 stage: Stage::Start,
                 error: io::ErrorKind::NotFound,
@@ -122,6 +128,9 @@ impl From<ngspice::Error> for Error {
             Spawn { .. } => "ngspice_spawn",
             InvalidParameter { .. } => "ngspice_invalid_parameter",
             UnsupportedDeckLine { .. } => "ngspice_unsupported_deck_line",
+            IncludeFile { .. } => return Self::Input(error.to_string()),
+            LibrarySection { .. } => "ngspice_library_section",
+            IncludeCycle { .. } => "ngspice_include_cycle",
             UnsupportedBinding { .. } => "ngspice_unsupported_binding",
             ReservedIdentifier { .. } => "ngspice_reserved_identifier",
             IntervalTooShort { .. } => "ngspice_interval_too_short",

@@ -261,6 +261,73 @@ fn missing_compiler_is_a_stable_setup_failure() {
     assert!(!f.0.join("fresh").exists());
 }
 
+#[test]
+fn an_unusable_temporary_directory_is_an_io_error() {
+    let f = Fixture::new("tmpdir");
+    // A regular file refuses the work directory even for a privileged user.
+    f.write("occupied", "file");
+    let mut run = f.run("fresh");
+    run.env("TMPDIR", f.0.join("occupied"));
+    for _ in 0..2 {
+        let output = invoke(&mut run, 2);
+        assert!(output.stdout.is_empty());
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(log.contains("Icarus work directory"), "{log}");
+    }
+    assert!(!f.0.join("fresh").exists());
+}
+
+#[test]
+fn includes_resolve_from_the_deck_directory() {
+    if !simulators_available() {
+        return;
+    }
+    let f = Fixture::new("include");
+    invoke(&mut f.run("out"), 0);
+    let inline = f.bundle();
+
+    // Move every card into a file beside the deck, away from the CLI's
+    // working directory.
+    fs::create_dir(f.0.join("analog")).unwrap();
+    let (title, cards) = DECK.split_once('\n').unwrap();
+    f.write("analog/parts.inc", &cards.replace(".end\n", ""));
+    f.write("plant.cir", &format!("{title}\n.include parts.inc\n.end\n"));
+    fs::rename(f.0.join("plant.cir"), f.0.join("analog/plant.cir")).unwrap();
+    let mut run = f.cli();
+    run.args([
+        "run",
+        "manifest.toml",
+        "--inventory",
+        "inventory.json",
+        "--top",
+        "oscillator",
+        "--verilog",
+        "design.v",
+        "--spice",
+        "analog/plant.cir",
+        "--out",
+        "out",
+    ]);
+    invoke(&mut run, 0);
+    assert_eq!(inline, f.bundle());
+
+    // A file in the working directory does not satisfy the include.
+    fs::rename(f.0.join("analog/parts.inc"), f.0.join("parts.inc")).unwrap();
+    let output = invoke(&mut run, 2);
+    assert!(output.stdout.is_empty());
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(log.contains("analog/parts.inc"), "{log}");
+    assert_eq!(inline, f.bundle());
+
+    for (code, deck) in [
+        ("ngspice_include_cycle", ".include plant.cir"),
+        ("ngspice_library_section", ".lib plant.cir absent"),
+    ] {
+        f.write("analog/plant.cir", &format!("{title}\n{deck}\n.end\n"));
+        assert_eq!(repeated(&mut run, 1)["diagnostics"][0]["code"], code);
+    }
+}
+
 /// Give the CLI a PATH containing exactly the selected tools. Each wrapper
 /// restores the real PATH for the program it execs (and its own helpers).
 #[cfg(unix)]
@@ -333,7 +400,7 @@ fn failed_runs_reap_children_and_preserve_the_bundle() {
     invoke(&mut f.run("out"), 0);
     let good = f.bundle();
     let singular = DECK.replace(".end", "Vone bad 0 1\nVtwo bad 0 2\n.end");
-    let external = DECK.replace(".end", ".include absent.cir\n.end");
+    let analysis = DECK.replace(".end", ".tran 1n 1u\n.end");
     let fatal = DESIGN.replace("endmodule",
         "initial begin #2; repeat (3000) $write(\"x\"); $fatal(1, \"design stopped\"); end\nendmodule");
 
@@ -344,7 +411,7 @@ fn failed_runs_reap_children_and_preserve_the_bundle() {
         (
             "ngspice_unsupported_deck_line",
             DESIGN,
-            external.as_str(),
+            analysis.as_str(),
             None,
             &[],
         ),

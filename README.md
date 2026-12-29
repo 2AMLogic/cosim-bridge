@@ -119,12 +119,18 @@ The ngspice exchange timeout is 60 seconds, with 5 seconds for shutdown after
 a successful run. Programs are resolved on `PATH` as `iverilog`, `vvp`,
 `ngspice` and `cc` (or the executable named by `CC`).
 
-The current Icarus adapter requires a bound output, rejects `inout` and
-reports output changes between polling ticks. The ngspice adapter owns the
-transient analysis and requires a self-contained deck when generating
-drivers. Its refusals include `.include` or `.lib` in that case and names
-reserved for generated sources. The [Icarus](cosim-bridge/src/iverilog.rs)
-and [ngspice](cosim-bridge/src/ngspice.rs) module docs detail the limits.
+The current Icarus adapter requires a bound output and reports output changes
+between polling ticks. It runs an `inout` port bound with `direction =
+"bidir"` when each bit of its net has at most one driver, of default strength,
+and refuses other `inout` nets. The ngspice adapter owns the transient
+analysis, so a deck may not hold its own analysis or control block, or use
+names reserved for generated sources.
+
+A deck may use `.include FILE` and `.lib FILE SECTION`. A relative path in the
+`--spice` deck is resolved from that deck's directory, and one in an included
+file from that file's directory, whatever the working directory. The
+[Icarus](cosim-bridge/src/iverilog.rs) and
+[ngspice](cosim-bridge/src/ngspice.rs) module docs detail the limits.
 
 ### Reports and exit status
 
@@ -158,7 +164,8 @@ including a leading `…` when shortened, then writes a newline.
 This keeps stdout repeatable even for a noisy child.
 
 On **exit 2**, invocation and file I/O errors (including reading a source or
-writing the bundle) give a diagnostic on stderr. Run `cosim-bridge --help`
+an included SPICE file, using the temporary directory for Icarus, or writing
+the bundle) give a diagnostic on stderr. Run `cosim-bridge --help`
 for the command syntax.
 
 ## Why build this

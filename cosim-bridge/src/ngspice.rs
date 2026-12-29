@@ -344,9 +344,8 @@ const DIAGNOSIS_LINES: usize = 12;
 const OUTPUT_TAIL_LINES: usize = 36;
 /// Bytes of an unterminated line a timeout carries.
 const PARTIAL_BYTES: usize = 512;
-/// Longest wait, once a child that timed out has been killed, for the rest
-/// of what it wrote. Its pipes end at once unless a process it started
-/// still holds them.
+/// Longest wait for the pipe readers after killing a timed-out child.
+/// A process it started may still hold a pipe open.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// What the child's output says when its solver could not go on.
 const SOLVER_FAILURES: [&str; 6] = [
@@ -370,8 +369,8 @@ pub struct Options {
     /// proposed past it. At least one.
     pub stop_fs: u64,
     /// Longest one exchange may take, from the send of its commands to the
-    /// end of the child's answer. A child that overruns it is killed, so
-    /// that everything it wrote can be read into the [`Error::Timeout`].
+    /// end of the child's answer. On expiry the child is killed, with up
+    /// to two more seconds to collect output for [`Error::Timeout`].
     pub timeout: Duration,
 }
 
@@ -1230,11 +1229,10 @@ pub struct NgspiceEngine {
     lines: Receiver<String>,
     /// The bytes of standard output after the last newline.
     partial: Arc<Mutex<Vec<u8>>>,
-    error_tail: Arc<Mutex<VecDeque<String>>>,
-    error_lines: Arc<Mutex<u64>>,
+    stderr: Arc<Mutex<StderrTail>>,
     /// Disconnects when the standard error thread ends.
     error_end: Receiver<()>,
-    /// `error_lines` when the child last answered an exchange.
+    /// Number of stderr lines captured when the child last answered.
     answered_errors: u64,
     options: Options,
     min_interval_fs: u64,
@@ -1612,41 +1610,46 @@ impl NgspiceEngine {
         let input = spawn_writer(child.stdin.take().expect("stdin is piped"));
         let partial = Arc::new(Mutex::new(Vec::new()));
         let (sender, lines) = std::sync::mpsc::channel();
-        spawn_reader(
-            child.stdout.take().expect("stdout is piped"),
-            partial.clone(),
-            move |line| sender.send(line).is_ok(),
-        );
-        let error_tail = Arc::new(Mutex::new(VecDeque::new()));
-        let error_lines = Arc::new(Mutex::new(0));
-        let (tail, count) = (error_tail.clone(), error_lines.clone());
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stdout_partial = partial.clone();
+        std::thread::spawn(move || {
+            read_chunks(stdout, |bytes| {
+                let mut pending = stdout_partial.lock().expect("partial line");
+                read_lines(bytes, &mut pending, |line| {
+                    sender
+                        .send(String::from_utf8_lossy(&line).into_owned())
+                        .is_ok()
+                })
+            });
+        });
+        let stderr = Arc::new(Mutex::new(StderrTail::default()));
+        let stderr_tail = stderr.clone();
+        let stderr_pipe = child.stderr.take().expect("stderr is piped");
         // Disconnects when the reader thread ends and drops its end.
         let (reading, error_end) = std::sync::mpsc::channel::<()>();
-        #[cfg(test)]
-        let lag = tests::STDERR.get().lag();
-        spawn_reader(
-            child.stderr.take().expect("stderr is piped"),
-            Arc::default(),
-            move |line| {
-                let _held = &reading;
-                #[cfg(test)]
-                std::thread::sleep(lag);
-                let mut tail = tail.lock().expect("error tail");
-                if tail.len() == OUTPUT_TAIL_LINES {
-                    tail.pop_front();
+        #[cfg(all(test, unix))]
+        let (mut pause, paused) = tests::STDERR_PAUSE.take().unzip();
+        std::thread::spawn(move || {
+            read_chunks(stderr_pipe, |bytes| {
+                #[cfg(all(test, unix))]
+                if !tests::pause_stderr(&mut pause, bytes, tests::CapturePoint::Before) {
+                    return false;
                 }
-                tail.push_back(line);
-                *count.lock().expect("error count") += 1;
+                stderr_tail.lock().expect("stderr tail").capture(bytes);
+                #[cfg(all(test, unix))]
+                if !tests::pause_stderr(&mut pause, bytes, tests::CapturePoint::After) {
+                    return false;
+                }
                 true
-            },
-        );
+            });
+            drop(reading);
+        });
         let mut engine = Self {
             child,
             input,
             lines,
             partial,
-            error_tail,
-            error_lines,
+            stderr,
             error_end,
             answered_errors: 0,
             min_interval_fs: min_interval_fs(options.max_step_fs),
@@ -1666,8 +1669,12 @@ impl NgspiceEngine {
             statistics: Statistics::default(),
             failure: None,
         };
-        #[cfg(test)]
-        tests::STDERR.get().before_load(&engine.error_lines);
+        #[cfg(all(test, unix))]
+        if let Some(paused) = paused {
+            paused
+                .recv_timeout(Duration::from_secs(10))
+                .expect("stderr reader did not reach its pause");
+        }
         engine
             .load(netlist, generated)
             .inspect_err(|_| {
@@ -1823,7 +1830,7 @@ impl NgspiceEngine {
             match received {
                 Ok(line) => match strip_prompts(&line) {
                     answer if answer == sentinel => {
-                        self.answered_errors = *self.error_lines.lock().expect("error count");
+                        self.answered_errors = self.stderr_cursor();
                         return Ok(lines);
                     }
                     answer => lines.push(answer.to_owned()),
@@ -1844,11 +1851,9 @@ impl NgspiceEngine {
         }
     }
 
-    /// Give up on a child that did not answer in time: kill and reap it,
-    /// then take in what it had written that its reader threads had yet to
-    /// deliver, adding the standard output to `lines`. Waiting for the end
-    /// of both pipes, and no longer than [`DRAIN_GRACE`], leaves nothing to
-    /// how those threads were scheduled.
+    /// Kill and reap a child that did not answer, then give both pipe
+    /// readers a shared grace period. Each captured stderr line is already
+    /// in the tail, even if a reader has yet to reach EOF.
     fn abandon(&mut self, lines: &mut Vec<String>) {
         // A child that cannot be killed cannot be waited for either.
         if self.child.kill().is_ok() {
@@ -1861,6 +1866,10 @@ impl NgspiceEngine {
                 Ok(line) => lines.push(strip_prompts(&line).to_owned()),
                 Err(_) => break,
             }
+        }
+        #[cfg(all(test, unix))]
+        if let Some(resume) = tests::RESUME_STDERR_ON_DRAIN.take() {
+            resume.send(()).expect("stderr reader waiting for drain");
         }
         let _ = self.error_end.recv_timeout(remaining());
     }
@@ -1911,26 +1920,23 @@ impl NgspiceEngine {
         Error::Exited { context }
     }
 
+    fn stderr_cursor(&self) -> u64 {
+        self.stderr.lock().expect("stderr tail").seen
+    }
+
     /// The last `count` lines of the child's standard error.
     fn output_tail(&self, count: usize) -> String {
-        let tail = self.error_tail.lock().expect("error tail");
-        tail.iter()
-            .skip(tail.len().saturating_sub(count))
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n")
+        self.stderr.lock().expect("stderr tail").last(count)
     }
 
     /// The lines of standard error the child wrote since `since`.
     fn output_since(&self, since: u64) -> String {
-        let tail = self.error_tail.lock().expect("error tail");
-        let seen = *self.error_lines.lock().expect("error count");
-        let recent = seen.saturating_sub(since).min(tail.len() as u64) as usize;
-        tail.iter()
-            .skip(tail.len() - recent)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n")
+        let stderr = self.stderr.lock().expect("stderr tail");
+        let recent = stderr
+            .seen
+            .saturating_sub(since)
+            .min(OUTPUT_TAIL_LINES as u64);
+        stderr.last(recent as usize)
     }
 
     /// The standard error written since `since`, waiting a bounded while for
@@ -1972,7 +1978,7 @@ impl NgspiceEngine {
     /// Print the points `indices` of every column and parse them. A point is
     /// left out when the child prints no time for it.
     fn read_points(&mut self, indices: std::ops::Range<usize>) -> Result<Vec<Point>, Error> {
-        let since = *self.error_lines.lock().expect("error count");
+        let since = self.stderr_cursor();
         let mut batch = String::new();
         for index in indices.clone() {
             // One `print` per column: a node the circuit does not have
@@ -2457,7 +2463,7 @@ impl NgspiceEngine {
             }
         }
         batch.push_str("resume\n");
-        let since = *self.error_lines.lock().expect("error count");
+        let since = self.stderr_cursor();
         self.exchange(&batch)?;
         // A fixed threshold stops the child. A moving threshold can cross
         // and return before the horizon, so inspect the whole interval.
@@ -2661,33 +2667,68 @@ fn spawn_writer(mut stdin: ChildStdin) -> Sender<Vec<u8>> {
     sender
 }
 
-/// Read `stream` to its end on a thread of its own, handing each line to
-/// `deliver` until it declines. The bytes of a line still waiting for its
-/// newline are held in `partial`, where a timeout can report them.
-fn spawn_reader<R: io::Read + Send + 'static>(
-    mut stream: R,
-    partial: Arc<Mutex<Vec<u8>>>,
-    mut deliver: impl FnMut(String) -> bool + Send + 'static,
-) {
-    std::thread::spawn(move || {
-        let mut chunk = [0_u8; 4096];
-        loop {
-            let read = match stream.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(read) => read,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            };
-            let mut pending = partial.lock().expect("partial line");
-            for &byte in &chunk[..read] {
-                if byte != b'\n' {
-                    pending.push(byte);
-                } else if !deliver(String::from_utf8_lossy(&std::mem::take(&mut *pending)).into()) {
-                    return;
-                }
+/// Complete stderr lines are captured with their cursor in one update.
+/// The pending bytes carry a line split across reads.
+#[derive(Default)]
+struct StderrTail {
+    lines: VecDeque<Vec<u8>>,
+    pending: Vec<u8>,
+    seen: u64,
+}
+
+impl StderrTail {
+    fn capture(&mut self, bytes: &[u8]) {
+        read_lines(bytes, &mut self.pending, |line| {
+            if self.lines.len() == OUTPUT_TAIL_LINES {
+                self.lines.pop_front();
             }
+            self.lines.push_back(line);
+            self.seen += 1;
+            true
+        });
+    }
+
+    fn last(&self, count: usize) -> String {
+        self.lines
+            .iter()
+            .skip(self.lines.len().saturating_sub(count))
+            .map(|line| String::from_utf8_lossy(line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Read the stream to EOF or until the consumer has enough.
+fn read_chunks(mut stream: impl io::Read, mut consume: impl FnMut(&[u8]) -> bool) {
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let read = match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if !consume(&chunk[..read]) {
+            break;
         }
-    });
+    }
+}
+
+/// Supply complete lines to the consumer, retaining a partial line for
+/// the next call or for a timeout diagnostic.
+fn read_lines(
+    bytes: &[u8],
+    pending: &mut Vec<u8>,
+    mut consume: impl FnMut(Vec<u8>) -> bool,
+) -> bool {
+    for &byte in bytes {
+        if byte != b'\n' {
+            pending.push(byte);
+        } else if !consume(std::mem::take(pending)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The line without the prompts (`ngspice 12 -> `) the child put before it.
@@ -3297,7 +3338,7 @@ impl NgspiceEngine {
             });
         }
         let alters = self.drive.initialize(outputs)?;
-        let since = *self.error_lines.lock().expect("error count");
+        let since = self.stderr_cursor();
         self.exchange(&format!(
             "{}destroy all\ndelete all\nstop after 1\nrun\n",
             self.alter(&alters)
@@ -3397,7 +3438,7 @@ impl NgspiceEngine {
         if alters.is_empty() {
             return Ok(());
         }
-        let since = *self.error_lines.lock().expect("error count");
+        let since = self.stderr_cursor();
         self.exchange(&self.alter(&alters))?;
         self.verify_drive(&alters, since)?;
         self.history
@@ -3692,53 +3733,67 @@ mod tests {
     use super::{command_words, first_corners, push_card, strip_prompts, MAX_CARD_WORDS};
     #[cfg(unix)]
     use super::{Drive, Error, NgspiceEngine, Options};
-    use std::cell::Cell;
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
-
-    /// Where the standard error thread of an engine started on this thread
-    /// is held, relative to the engine's own.
-    #[derive(Clone, Copy)]
-    pub(super) enum Stderr {
-        Unscheduled,
-        /// Its first line is counted before the first exchange begins.
-        #[cfg(unix)]
-        ReadFirst,
-        /// It delivers each line this long after reading it.
-        #[cfg(unix)]
-        Lagging(Duration),
-    }
-
-    thread_local! {
-        pub(super) static STDERR: Cell<Stderr> = const { Cell::new(Stderr::Unscheduled) };
-    }
-
-    impl Stderr {
-        pub(super) fn lag(self) -> Duration {
-            match self {
-                #[cfg(unix)]
-                Self::Lagging(lag) => lag,
-                _ => Duration::ZERO,
-            }
-        }
-
-        pub(super) fn before_load(self, lines: &Mutex<u64>) {
-            #[cfg(unix)]
-            if matches!(self, Self::ReadFirst) {
-                let started = Instant::now();
-                while *lines.lock().expect("error count") == 0 {
-                    assert!(started.elapsed() < Duration::from_secs(10), "no stderr");
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-            }
-        }
-    }
-
-    /// The `Error::Timeout` context of a child that writes to both streams
-    /// and stops answering, under `schedule`.
     #[cfg(unix)]
-    fn mute_timeout(schedule: Stderr) -> String {
-        STDERR.set(schedule);
+    use std::cell::Cell;
+    #[cfg(unix)]
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    #[cfg(unix)]
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy, PartialEq)]
+    pub(super) enum CapturePoint {
+        Before,
+        After,
+    }
+
+    #[cfg(unix)]
+    pub(super) struct StderrPause {
+        point: CapturePoint,
+        reached: Sender<()>,
+        resume: Receiver<()>,
+    }
+
+    #[cfg(unix)]
+    thread_local! {
+        pub(super) static STDERR_PAUSE: Cell<Option<(StderrPause, Receiver<()>)>> = const { Cell::new(None) };
+        pub(super) static RESUME_STDERR_ON_DRAIN: Cell<Option<Sender<()>>> = const { Cell::new(None) };
+    }
+
+    /// Pause at the first complete line and signal that load can start.
+    #[cfg(unix)]
+    pub(super) fn pause_stderr(
+        pause: &mut Option<StderrPause>,
+        bytes: &[u8],
+        point: CapturePoint,
+    ) -> bool {
+        if pause.as_ref().is_some_and(|pause| pause.point == point) && bytes.contains(&b'\n') {
+            let pause = pause.take().unwrap();
+            pause.reached.send(()).expect("waiting for stderr pause");
+            return pause.resume.recv_timeout(Duration::from_secs(10)).is_ok();
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    fn mute_timeout(point: CapturePoint) -> String {
+        let (reached, paused) = channel();
+        let (resume, wait) = channel();
+        STDERR_PAUSE.set(Some((
+            StderrPause {
+                point,
+                reached,
+                resume: wait,
+            },
+            paused,
+        )));
+        let hold_through_snapshot = match point {
+            CapturePoint::Before => {
+                RESUME_STDERR_ON_DRAIN.set(Some(resume));
+                None
+            }
+            CapturePoint::After => Some(resume),
+        };
         let error = NgspiceEngine::spawn(
             concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ngspice/mute-ngspice.sh"),
             "Title",
@@ -3752,11 +3807,16 @@ mod tests {
             Options {
                 max_step_fs: 10,
                 stop_fs: 1_000,
-                timeout: Duration::from_secs(2),
+                timeout: Duration::ZERO,
             },
         )
         .unwrap_err();
-        STDERR.set(Stderr::Unscheduled);
+        if let Some(resume) = hold_through_snapshot {
+            resume
+                .send(())
+                .expect("snapshot must precede reader completion");
+        }
+        drop(RESUME_STDERR_ON_DRAIN.take());
         match error {
             Error::Timeout { context, .. } => context,
             other => panic!("{other}"),
@@ -3766,14 +3826,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_timeout_carries_startup_stderr_read_before_the_exchange() {
-        let context = mute_timeout(Stderr::ReadFirst);
+        // The reader cannot reach EOF before the snapshot, so the drain
+        // must give up waiting and use the captured line.
+        let context = mute_timeout(CapturePoint::After);
         assert!(context.contains("trouble"), "{context}");
     }
 
     #[cfg(unix)]
     #[test]
     fn a_timeout_carries_stderr_delivered_after_the_deadline() {
-        let context = mute_timeout(Stderr::Lagging(Duration::from_millis(2_500)));
+        // The reader cannot capture the line before timeout cleanup asks
+        // it to resume. The drain must wait for that capture.
+        let context = mute_timeout(CapturePoint::Before);
         assert!(context.contains("trouble"), "{context}");
     }
 

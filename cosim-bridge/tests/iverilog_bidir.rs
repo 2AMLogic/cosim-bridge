@@ -621,9 +621,9 @@ fn inout_engine(name: &str, body: &str, width: u32) -> Result<IcarusDigital, Err
 }
 
 /// The drive is `x` when the design drives `x`, and a change of it between
-/// lattice ticks ends the run, though the forced net does not change.
+/// lattice ticks ends the run, though the observed level does not change.
 #[test]
-fn the_drive_of_a_forced_bit_is_read_and_held_to_the_grid() {
+fn the_drive_of_an_observed_bit_is_read_and_held_to_the_grid() {
     if !tools() {
         return;
     }
@@ -657,7 +657,7 @@ fn the_drive_of_a_forced_bit_is_read_and_held_to_the_grid() {
     }
 }
 
-/// Drivers whose strengths `$countdrivers` cannot report are refused.
+/// Drivers whose strengths the drive cannot carry are refused.
 #[test]
 fn drivers_that_cannot_be_told_apart_are_refused() {
     if !tools() {
@@ -693,6 +693,10 @@ fn drivers_that_cannot_be_told_apart_are_refused() {
         "    assign io[0] = 1'b0;\n    pullup(io[1]);",
         "    assign (weak1, weak0) io = 2'b11;",
         "    low_cell cell1(io[1]);",
+        "    wire w;\n    assign (weak1, weak0) w = 1'b1;\n    rnmos (io[0], w, 1'b1);",
+        "    reg d = 1'b1;\n    rpmos (io[0], d, 1'b0);",
+        "    reg d = 1'b1;\n    nmos (io[0], d, 1'b1);",
+        "    reg d = 1'b1;\n    rcmos (io[1], d, 1'b1, 1'b0);",
     ];
     for body in vectors {
         let vector = inout_engine("vector", body, 2);
@@ -701,6 +705,15 @@ fn drivers_that_cannot_be_told_apart_are_refused() {
             "{body}: {vector:?}"
         );
     }
+    // A vector wide enough that Icarus concatenates its bits in two levels.
+    let bits: String = (1..8)
+        .map(|bit| format!("\n    assign io[{bit}] = d;"))
+        .collect();
+    let switch = format!("    reg d = 1'b0;\n    rnmos (io[0], d, 1'b1);{bits}");
+    let wide = inout_engine("wide", &switch, 8);
+    assert!(matches!(wide, Err(Error::Unsupported(_))), "{wide:?}");
+    let plain = format!("    reg d = 1'b0;\n    assign io[0] = d;{bits}");
+    inout_engine("wide", &plain, 8).unwrap_or_else(|error| panic!("{error}"));
     // Separate continuous assignments to separate bits are one driver each.
     // So are a delayed one, and one that copies a pulled net: an `assign`
     // drives at strong strength whatever its source's.
@@ -708,8 +721,128 @@ fn drivers_that_cannot_be_told_apart_are_refused() {
         "    assign io[0] = 1'bz;\n    assign io[1] = 1'b0;",
         "    reg d = 1'b0;\n    assign io[0] = d;\n    assign #5 io[1] = d ? 1'b0 : 1'bz;",
         "    tri1 t;\n    assign io[0] = t;",
+        "    reg d = 1'b0;\n    and (io[0], d, d);\n    not (io[1], d);",
+        // The harness's own names, used by the design.
+        "    reg cosim_io0, cosim_in0;\n    assign io = cosim_io0 ? 2'b00 : 2'bzz;",
     ];
     for body in accepted {
         inout_engine("plain", body, 2).unwrap_or_else(|error| panic!("{body}: {error}"));
+    }
+}
+
+/// The whole of a batch is in place before any design process it wakes runs:
+/// a register clocked in the same batch samples the new level, and an initial
+/// block sees the power-on level.
+#[test]
+fn a_batch_reaches_inout_ports_before_the_design_reads_them() {
+    if !tools() {
+        return;
+    }
+    let path = source(
+        "batch",
+        "`timescale 1ps/1ps\nmodule batch(input clk, inout io, output reg sampled, \
+         output reg startup);\n    always @(posedge clk) sampled <= io;\n    \
+         initial startup = io;\nendmodule\n",
+    );
+    let signal = |name: &str| both(name, &[None]).remove(0);
+    let mut engine = IcarusDigital::compile(
+        &[path],
+        "batch",
+        &[
+            port("clk", PortDirection::Input, 1),
+            port("io", PortDirection::Inout, 1),
+            port("sampled", PortDirection::Output, 1),
+            port("startup", PortDirection::Output, 1),
+        ],
+        &[signal("io"), signal("sampled"), signal("startup")],
+        &[signal("clk"), signal("io")],
+        adapter(),
+    )
+    .unwrap();
+    engine.drive_inputs(0, &[Zero, Zero]);
+    engine.run_until(0, |_| {});
+    assert_eq!(engine.outputs(), [Z, X, Zero]);
+    engine.drive_inputs(NS, &[One, One]);
+    engine.run_until(NS, |_| {});
+    assert!(engine.failure().is_none(), "{:?}", engine.failure());
+    assert_eq!(engine.outputs(), [Z, One, Zero]);
+}
+
+/// A drive that changes and changes back within one time step between
+/// landings ends the run.
+#[test]
+fn a_drive_pulse_within_one_time_step_is_off_the_grid() {
+    if !tools() {
+        return;
+    }
+    let mut engine = inout_engine(
+        "pulse",
+        "    reg oe = 1'b0;\n    assign io = oe ? 1'b0 : 1'bz;\n    \
+         initial begin\n        #500 oe = 1'b1;\n        #0 oe = 1'b0;\n    end",
+        1,
+    )
+    .unwrap();
+    engine.drive_inputs(0, &[One]);
+    engine.run_until(0, |_| {});
+    engine.run_until(NS, |_| {});
+    match engine.take_failure() {
+        Some(Error::OffGrid {
+            output, tick_fs, ..
+        }) => {
+            assert_eq!((output.as_str(), tick_fs), ("io", 500 * PS));
+        }
+        other => panic!("expected OffGrid, got {other:?}"),
+    }
+}
+
+/// Vectors driven bit by bit, partly or not at all, run with each drive read
+/// from its own source, and a bit no table binds reads as the design drives
+/// it.
+#[test]
+fn partly_driven_and_partly_bound_vectors_keep_drive_and_level_apart() {
+    if !tools() {
+        return;
+    }
+    for width in [2u32, 9] {
+        let top = width - 1;
+        let path = source(
+            "part",
+            &format!(
+                "`timescale 1ps/1ps\nmodule part(inout [{width}:1] one, inout [1:{width}] two, \
+                 output [{top}:0] seen, output other);\n    reg d = 1'b0;\n    \
+                 assign one[1] = d;\n    assign two[1] = d;\n    assign two[2] = ~d;\n    \
+                 assign seen = {{one[1], two[1]}};\n    assign other = two[2];\nendmodule\n"
+            ),
+        );
+        // Only `one[1]` and `two[1]` are bound, of the `inout` ports.
+        let bit = |name: &str, bit: u32| both(name, &[Some(bit)]).remove(0);
+        let inouts = [bit("one", 1), bit("two", 1)];
+        let mut outputs = inouts.to_vec();
+        outputs.extend([bit("seen", 1), bit("seen", 0)]);
+        outputs.push(both("other", &[None]).remove(0));
+        let mut engine = IcarusDigital::compile(
+            &[path],
+            "part",
+            &[
+                port("one", PortDirection::Inout, width),
+                port("two", PortDirection::Inout, width),
+                port("seen", PortDirection::Output, width),
+                port("other", PortDirection::Output, 1),
+            ],
+            &outputs,
+            &inouts,
+            adapter(),
+        )
+        .unwrap();
+        for (at, levels) in [(0, [One, X]), (NS, [Zero, One])] {
+            engine.drive_inputs(at, &levels);
+            engine.run_until(at, |_| {});
+            assert!(engine.failure().is_none(), "{:?}", engine.failure());
+            let found = engine.outputs();
+            assert_eq!(found[..2], [Zero, Zero], "drive, width {width}");
+            // `two[2]` is unbound, so the design reads its own drive.
+            assert_eq!(found.last(), Some(&One), "width {width}");
+            assert_eq!(found[2..4], levels, "level, width {width}");
+        }
     }
 }

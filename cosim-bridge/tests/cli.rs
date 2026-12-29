@@ -312,6 +312,24 @@ fn run_reports_the_adapters_replay_count() {
 }
 
 #[test]
+fn a_drive_misspelled_in_both_manifest_and_inventory_publishes_no_bundle() {
+    if !simulators_available() {
+        return;
+    }
+    let f = Fixture::new("driven-node");
+    f.write("manifest.toml", &MANIFEST.replace("\"pin\"", "\"pim\""));
+    f.write("inventory.json", &INVENTORY.replace("\"pin\"", "\"pim\""));
+    let report = document(&invoke(&mut f.run("out"), 1).stdout);
+    let diagnostic = &report["diagnostics"][0];
+    assert_eq!(diagnostic["code"], "ngspice_unknown_node", "{report}");
+    assert!(
+        diagnostic["message"].as_str().unwrap().contains("pim"),
+        "{report}"
+    );
+    assert!(!f.0.join("out").exists());
+}
+
+#[test]
 fn a_run_with_unusable_driver_rails_publishes_no_bundle() {
     if !simulators_available() {
         return;

@@ -104,10 +104,14 @@ shows how to supply the two ordered arrays in JSON.
 
 The binder checks names, directions, slices and widths against this inventory,
 and reports unbound inputs. Icarus elaborates the named top and bound port
-connections, and ngspice reads the resulting circuit's node voltages. The
-accuracy of the inventory depends on its author. For example, a generated
-driver can itself introduce a node misspelled in both the manifest and the
-inventory.
+connections, and ngspice reads the resulting circuit's node voltages.
+Each `l2e` or `bidir` output must connect to a device in the supplied SPICE
+deck or to ground (`0`). Names match case-insensitively after subcircuit
+expansion, so an internal node can be bound as `x1.out`. A misspelled
+output fails before the first solve with `ngspice_unknown_node`, even if
+the inventory repeats the spelling. For an intentionally unloaded output
+or a pure driver-to-receiver loopback, add a device on the node, such as
+a large resistor to ground. Unused supply rails may be omitted from the deck.
 
 Manifest times are multiples of `timescale`, converted to integer femtoseconds.
 The coordinator and ngspice use the same `stop_time`. A clean Verilog finish

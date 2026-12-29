@@ -2767,6 +2767,75 @@ fn generated_identifiers_are_reserved() {
 }
 
 #[test]
+fn generated_drivers_require_a_connection_in_the_users_circuit() {
+    if !pinned_ngspice() {
+        return;
+    }
+    // The bidirectional receiver and the driver's own load capacitor both
+    // name the binding's node, even when the user has no device there.
+    let profile = tristate_profile("pin", "mid_rail", "t_glitch = 0")
+        .replace("c_load = 0.0", "c_load = 1e-12");
+    let ports = [port("p", PortDirection::Inout, 1)];
+    let initialize = |cards: &str, node: &str| {
+        let toml = document(&profile, &binding_toml("p", "bidir", "pin", node));
+        let mut engine = from_manifest(
+            "ngspice",
+            &format!("Title\n{cards}"),
+            &toml,
+            &ports,
+            &[node],
+            options(NS),
+        )?;
+        let before = engine.statistics().exchanges;
+        let result = engine.try_initialize(&[Logic::One]);
+        if matches!(result, Err(Error::UnknownNode { .. })) {
+            assert_eq!(
+                engine.statistics().exchanges,
+                before,
+                "a solve was requested for {node}"
+            );
+        }
+        result
+    };
+
+    let subcircuit = ".subckt load a\nR1 a out 1k\nR2 out 0 1k\n.ends\nX1 VOUT load";
+    let model = ".model dpart d\nD1 0 connected dpart\nR1 connected 0 1700";
+    for (cards, absent) in [
+        ("V1 rail 0 1", "misspelled"),
+        (".ic v(initial)=0\nR1 x 0 1k", "initial"),
+        (".nodeset v(guess)=0\nR1 x 0 1k", "guess"),
+        (".global unused\nR1 x 0 1k", "unused"),
+        (model, "dpart"),
+        (model, "1700"),
+        ("R1 bus[3] 0 1k", "bus"),
+        ("V1 rail 0 1", "v1#branch"),
+        ("IcbProbe0 real 0 0\nR1 real 0 1k", "absent"),
+        (".param gain=1\nR1 a 0 {gain}", "gain"),
+        (subcircuit, "out"),
+    ] {
+        let result = initialize(cards, absent);
+        assert!(
+            matches!(&result, Err(Error::UnknownNode { node, .. }) if node == absent),
+            "{absent} in {cards}: {result:?}"
+        );
+    }
+
+    for (cards, present) in [
+        ("V1 other 0 0", "0"),
+        (subcircuit, "vout"),
+        (subcircuit, "x1.out"),
+        ("R1 bus[3] pin 1k\nR2 bus[3] 0 1k", "pin"),
+        (".model mpart nmos\nM1 0 gate 0 0 mpart", "gate"),
+        (".model qpart npn\nQ1 0 0 0 substrate qpart", "substrate"),
+        ("IcbProbe0 pin 0 0", "pin"),
+        ("B1 pin 0 I=0", "pin"),
+        ("B1 sense 0 V=v(pin)", "pin"),
+    ] {
+        initialize(cards, present).unwrap_or_else(|error| panic!("{present} in {cards}: {error}"));
+    }
+}
+
+#[test]
 fn an_invalid_rail_name_is_refused_before_spawn() {
     let profile =
         receiver_toml("cmp", 0.5, 0.5).replace("v_ih = 0.5", "v_ih = { supply_relative = 0.6 }");

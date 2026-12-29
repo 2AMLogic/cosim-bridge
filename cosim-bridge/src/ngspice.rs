@@ -153,6 +153,17 @@
 //! sample column, its voltage at its index. SPICE ground (`0`) has a
 //! constant 0 V column.
 //!
+//! Before the first solve, every driven node except ground must have a
+//! connection on a device in the user's circuit. The check reads ngspice's
+//! own terminal numbers, so included devices and qualified subcircuit nodes
+//! such as `x1.out` count. A zero-ampere source on each checked node makes
+//! its terminal number available before the transient. These sources take
+//! unused `icbprobe<number>` names. A missing node fails
+//! with [`Error::UnknownNode`], even if a generated driver, its load capacitor
+//! or a receiver names it.
+//! Give an intentionally unloaded output or a driver-to-receiver loopback
+//! a device of its own, for example a large resistor to ground.
+//!
 //! The generated identifiers of a driver without ramps are `Vcb<i>`,
 //! `Rcb<i>` and the internal node `cbn<i>`, `i` the index in the output
 //! vector. A driver with ramps has `Bcb<i>` in their place, with the
@@ -629,8 +640,8 @@ pub enum Error {
         /// The answer.
         message: String,
     },
-    /// A watched or compared node the circuit does not have, with the
-    /// child's output about it when it emitted any.
+    /// A driven, watched or compared node, or a required supply rail,
+    /// that the supplied circuit does not have.
     UnknownNode {
         /// The node.
         node: String,
@@ -1057,7 +1068,8 @@ impl Pin {
 
     /// The element lines of the driver on `node`: the Z stamp at 0 V behind
     /// [`OFF_RESISTANCE_OHM`] until the first initialisation sets the stamp,
-    /// which it does before the first solve.
+    /// which it does before the first solve. The first card's positive
+    /// terminal is a fresh internal node used by the manifest node check.
     fn deck(&self, node: &str, columns: &[String]) -> String {
         let index = self.index;
         let volts = |column: usize| match columns[column].as_str() {
@@ -1321,11 +1333,8 @@ pub struct NgspiceEngine {
     /// The first corner after tick zero of each netlist `PWL` or `PULSE`
     /// source, in femtoseconds, ascending (module docs, limits).
     corners_fs: Vec<f64>,
-    /// The element and the other fields of each card of the loaded circuit's
-    /// listing, held while the engine is built.
-    circuit_nodes: Vec<(String, Vec<String>)>,
-    /// A rail of a supply-relative driver that the circuit does not have.
-    missing_rail: Option<String>,
+    /// A pin or rail that only the generated driver cards would connect.
+    missing_node: Option<String>,
     /// Whether the run the child stands at the end of armed the corners.
     leg_corners: bool,
     /// Columns of the sample: watched nodes, then compared nodes not watched.
@@ -1455,8 +1464,9 @@ impl NgspiceEngine {
     /// and loads the netlist's `.include` and `.lib` files itself, relative
     /// paths from the process's working directory (module docs, external
     /// files).
-    /// The nodes are checked against the circuit at the first initialisation,
-    /// as on the other path.
+    /// At initialisation, driven nodes and driver rails are checked against
+    /// the user's devices before the first solve. Other sample columns are
+    /// checked when the child prints the first point.
     pub fn from_manifest(
         program: &str,
         netlist: &str,
@@ -1629,21 +1639,7 @@ impl NgspiceEngine {
             .zip(outputs)
             .map(|(pin, signal)| pin.deck(&columns[signal.node], &columns))
             .collect::<String>();
-        // A rail only a generated source names would be created floating by
-        // that source, so look for each among the circuit's own cards.
-        let sensed: Vec<String> = pins
-            .iter()
-            .filter_map(|pin| pin.rails)
-            .flat_map(|rails| [rails.vdd, rails.vss])
-            .map(|column| columns[column].clone())
-            .filter(|name| name != "0")
-            .collect();
-        let generated_elements: Vec<String> = pins
-            .iter()
-            .flat_map(Pin::elements)
-            .map(|name| name.to_ascii_lowercase())
-            .collect();
-        let mut engine = Self::start(
+        Self::start(
             program,
             checked_deck.as_deref().unwrap_or(netlist),
             &generated,
@@ -1656,14 +1652,7 @@ impl NgspiceEngine {
             comparators,
             columns,
             options,
-        )?;
-        engine.missing_rail = sensed.into_iter().find(|rail| {
-            !engine.circuit_nodes.iter().any(|(element, fields)| {
-                !generated_elements.contains(element) && fields.contains(rail)
-            })
-        });
-        engine.circuit_nodes = Vec::new();
-        Ok(engine)
+        )
     }
 
     /// Start the child on `netlist`, followed by `generated` and the
@@ -1751,8 +1740,7 @@ impl NgspiceEngine {
             drive,
             comparators,
             corners_fs: Vec::new(),
-            circuit_nodes: Vec::new(),
-            missing_rail: None,
+            missing_node: None,
             leg_corners: true,
             columns,
             now_fs: 0,
@@ -1850,17 +1838,68 @@ impl NgspiceEngine {
         for line in generated.lines() {
             push_card(&mut batch, line);
         }
+        let checks = match &self.drive {
+            Coupling::Bits(bits) => bits.node_checks(netlist, &self.columns),
+            Coupling::Code(_) => Vec::new(),
+        };
+        for (source, node) in &checks {
+            push_card(&mut batch, &format!("{source} {node} {node} 0"));
+        }
         batch.push_str(&format!(
             "circbyline .tran {step:.17e} {stop:.17e} 0 {step:.17e}\ncircbyline .end\n"
         ));
         batch.push_str("listing expand\n");
         let listing = self.exchange(&batch)?;
         self.corners_fs = first_corners(&listing, self.options.max_step_fs, self.options.stop_fs);
-        self.circuit_nodes = listing
-            .iter()
-            .filter_map(|line| card_fields(line))
-            .collect();
+        if !checks.is_empty() {
+            // Each pin's first generated card is a voltage source whose
+            // positive terminal is a reserved internal node (Pin::deck).
+            let marker = generated
+                .split_whitespace()
+                .next()
+                .expect("driver source")
+                .to_ascii_lowercase();
+            self.missing_node = self.missing_driver_node(&marker, &checks)?;
+        }
         Ok(())
+    }
+
+    /// ngspice-47 numbers nodes on first connection, in expanded device order.
+    /// The first generated source's positive node marks the end of the user's
+    /// nodes. Read the terminal numbers from ngspice itself before any solve.
+    fn missing_driver_node(
+        &mut self,
+        marker: &str,
+        checks: &[(String, String)],
+    ) -> Result<Option<String>, Error> {
+        let mut batch = format!("print @{marker}[pos_node]\n");
+        for (source, _) in checks {
+            batch.push_str(&format!("print @{source}[pos_node]\n"));
+        }
+        let reply = self.exchange(&batch)?;
+        let mut results = reply
+            .iter()
+            .filter_map(|line| line.strip_prefix('@')?.split_once("[pos_node] = "));
+        let mut number = |source: &str| {
+            results
+                .next()
+                .filter(|(name, _)| *name == source)
+                .and_then(|(_, value)| value.parse::<f64>().ok())
+                .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0)
+                .ok_or_else(|| Error::Simulator {
+                    diagnosis: format!(
+                        "cannot read the node number of {source}: {}",
+                        self.output_tail(DIAGNOSIS_LINES)
+                    ),
+                })
+        };
+        let first_generated = number(marker)?;
+        for (source, node) in checks {
+            if number(source)? >= first_generated {
+                return Ok(Some(node.clone()));
+            }
+        }
+        Ok(None)
     }
 
     /// Arm the horizon for a proposal or replay, with the source corners
@@ -3276,18 +3315,6 @@ fn reserved_reference<'a>(
     None
 }
 
-/// The element name and the remaining fields of a card of `listing expand`,
-/// in lower case.
-fn card_fields(line: &str) -> Option<(String, Vec<String>)> {
-    let (number, card) = line.split_once(" : ")?;
-    number.trim().parse::<u64>().ok()?;
-    let mut fields = card
-        .split(|c: char| c.is_whitespace() || "(),=[]{}'\"+-*/".contains(c))
-        .filter(|field| !field.is_empty())
-        .map(str::to_ascii_lowercase);
-    Some((fields.next()?, fields.collect()))
-}
-
 /// The first corner after tick zero of each independent `PWL` or `PULSE`
 /// source in the child's `listing expand`, in femtoseconds, ascending and
 /// distinct. `tstep_fs` and `tstop_fs` are the analysis line's, which a
@@ -3487,9 +3514,9 @@ impl AnalogProbe for NgspiceEngine {
 impl NgspiceEngine {
     /// [`AnalogEngine::initialize`] with its failure typed.
     pub fn try_initialize(&mut self, outputs: &[Logic]) -> Result<(), Error> {
-        if let Some(node) = self.missing_rail.clone() {
+        if let Some(node) = self.missing_node.clone() {
             return Err(Error::UnknownNode {
-                context: "no card of the circuit names this supply rail".to_owned(),
+                context: "no device in the supplied circuit connects to this node".to_owned(),
                 node,
             });
         }
@@ -3728,6 +3755,42 @@ impl CodeDrive {
 }
 
 impl BitsDrive {
+    /// A zero-ampere source with both terminals on the same node exposes
+    /// ngspice's node number without adding a branch equation or a load.
+    fn node_checks(&self, netlist: &str, columns: &[String]) -> Vec<(String, String)> {
+        let pins = self.boundary.outputs().iter().map(|signal| signal.node);
+        let rails = self
+            .pins
+            .iter()
+            .filter_map(|pin| pin.rails)
+            .flat_map(|r| [r.vdd, r.vss]);
+        let nodes: BTreeSet<_> = pins
+            .chain(rails)
+            .map(|column| columns[column].as_str())
+            .filter(|node| *node != "0")
+            .collect();
+        if nodes.is_empty() {
+            return Vec::new();
+        }
+        // Pick unused top-level current source names. Both device declarations
+        // and references in the expanded user deck keep their meaning.
+        let mut occupied = BTreeSet::new();
+        for line in netlist.lines() {
+            let mut names = deck_names(line);
+            names.make_ascii_lowercase();
+            occupied.extend(
+                names
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|name| name.starts_with("icbprobe"))
+                    .map(str::to_owned),
+            );
+        }
+        let sources = (0usize..)
+            .map(|i| format!("icbprobe{i}"))
+            .filter(|name| !occupied.contains(name));
+        sources.zip(nodes.into_iter().map(str::to_owned)).collect()
+    }
+
     /// Sample the receiver of input `input` at `at_fs` with `v_in` and
     /// `supply`, and return the level it shows.
     fn sample(

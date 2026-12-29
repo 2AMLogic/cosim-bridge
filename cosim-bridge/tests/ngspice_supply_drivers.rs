@@ -73,7 +73,7 @@ fn at(points: &[(f64, f64)], t_fs: u64) -> f64 {
 
 fn netlist() -> String {
     format!(
-        "Rails\nVavdd avdd 0 {}\nVavss avss 0 {}\nVbvdd bvdd 0 {}",
+        "Rails\nIa pa 0 0\nVavdd avdd 0 {}\nVavss avss 0 {}\nVbvdd bvdd 0 {}",
         pwl(AVDD),
         pwl(AVSS),
         pwl(BVDD)
@@ -301,7 +301,8 @@ fn a_held_high_follows_its_own_rails_as_closed_form_and_switches_do() {
         ("avdd", "avss"),
     );
     let ports = [("a", PortDirection::Output), ("b", PortDirection::Output)];
-    let mut engine = engine(&netlist(), &manifest, &ports, &["pa", "pb"]).unwrap();
+    let deck = format!("{}\nIb pb 0 0", netlist());
+    let mut engine = engine(&deck, &manifest, &ports, &["pa", "pb"]).unwrap();
     let mut digital = Held {
         outputs: vec![Logic::One; 2],
         next_fs: NS / 4,
@@ -638,7 +639,8 @@ fn absent_and_unusable_rails_are_typed_failures() {
         );
     }
     for vdd in ["0.1", "0.0"] {
-        let netlist = format!("Rails\nVavdd avdd 0 {vdd}\nVavss avss 0 0.1\nVbvdd bvdd 0 1");
+        let netlist =
+            format!("Rails\nIa pa 0 0\nVavdd avdd 0 {vdd}\nVavss avss 0 0.1\nVbvdd bvdd 0 1");
         let error = start(&netlist, ("avdd", "avss")).expect_err("inverted rails");
         assert!(
             matches!(
@@ -653,7 +655,7 @@ fn absent_and_unusable_rails_are_typed_failures() {
         );
     }
     // The supply collapses and recovers inside one interval.
-    let netlist = "Rails\nVavdd avdd 0 PWL(0 1 1n 1 2n 0 3n 0 4n 1)\nVavss avss 0 0.1\n\
+    let netlist = "Rails\nIa pa 0 0\nVavdd avdd 0 PWL(0 1 1n 1 2n 0 3n 0 4n 1)\nVavss avss 0 0.1\n\
                    Vbvdd bvdd 0 1\nR0 avdd 0 1k";
     let mut engine = start(netlist, ("avdd", "avss")).expect("a valid start");
     engine.try_advance(0, NS / 2).expect("still valid");
@@ -830,7 +832,7 @@ fn a_resistive_supply_droops_as_switched_resistors_do() {
             &format!("{{ supply_relative = {ALPHA_HIGH} }}"),
             "{ supply_relative = 1 }",
         );
-    let netlist = format!("Droop\n{RAILS}\nVbvdd bvdd 0 1");
+    let netlist = format!("Droop\nIa pa 0 0\n{RAILS}\nVbvdd bvdd 0 1");
     let mut engine = driven(&netlist, &binding, &["pa", "avdd", "avss"]);
     let samples = run(
         &mut engine,

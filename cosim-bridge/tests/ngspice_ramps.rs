@@ -158,6 +158,9 @@ fn start(
     NgspiceEngine::from_manifest(program, netlist, &manifest, boundary, nodes, options)
 }
 
+// A zero-ampere load connects the pin without changing the reference RC.
+const UNLOADED: &str = "Unloaded pin\nIload n0 0 0";
+
 fn engine(netlist: &str, drivers: &[Driver], max_step_fs: u64) -> NgspiceEngine {
     start("ngspice", netlist, drivers, None, &["n0"], max_step_fs)
         .unwrap_or_else(|error| panic!("the child could not start: {error}"))
@@ -280,7 +283,7 @@ fn an_rc_follows_a_ramp_as_the_closed_form_does() {
             1.0 + (along(length_ns, length_ns) - 1.0) * (length_ns - t_ns).exp()
         }
     };
-    let mut engine = engine("Ramp", &[RAMPED], MAX_STEP_FS);
+    let mut engine = engine(UNLOADED, &[RAMPED], MAX_STEP_FS);
     engine.try_initialize(&[Logic::Zero]).unwrap();
     assert_eq!(engine.next_wakeup_fs(), None);
     assert_eq!(advance(&mut engine, NS), [NS]);
@@ -405,7 +408,7 @@ fn crossings_timers_and_other_edges_inside_ramps_keep_every_corner() {
     let drivers = [RAMPED, RAMPED];
     let mut engine = start(
         "ngspice",
-        "Two drivers",
+        UNLOADED,
         &drivers,
         Some((THRESHOLD, GLITCH_FS)),
         &["n0"],
@@ -506,14 +509,14 @@ fn a_ramp_end_the_child_cannot_stop_on_is_an_error() {
         t_rise: 10,
         ..RAMPED
     };
-    let mut first = engine("Short ramp", &[short], 100 * PS);
+    let mut first = engine(UNLOADED, &[short], 100 * PS);
     first.try_initialize(&[Logic::Zero]).unwrap();
     advance(&mut first, NS);
     first.try_apply_outputs(NS, &[Logic::One]).unwrap();
     assert_eq!(first.try_advance(NS, 2 * NS), Err(refused(NS, NS + 10)));
 
     // A landing just before the end, as a digital event gives it.
-    let mut second = engine("Late corner", &[RAMPED], 100 * PS);
+    let mut second = engine(UNLOADED, &[RAMPED], 100 * PS);
     second.try_initialize(&[Logic::Zero]).unwrap();
     advance(&mut second, NS);
     second.try_apply_outputs(NS, &[Logic::One]).unwrap();
@@ -577,7 +580,7 @@ fn load_capacitance_and_generated_names() {
     if !pinned_ngspice() {
         return;
     }
-    let mut engine = engine("Load", &[step, step], MAX_STEP_FS);
+    let mut engine = engine(UNLOADED, &[step, step], MAX_STEP_FS);
     engine.try_initialize(&[Logic::Zero, Logic::Zero]).unwrap();
     advance(&mut engine, NS);
     engine

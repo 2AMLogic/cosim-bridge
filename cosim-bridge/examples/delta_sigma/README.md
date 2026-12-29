@@ -14,7 +14,8 @@ cargo run --release --bin cosim-bridge -- run $e/manifest.toml \
 
 The average of `q` over the first `N` clocks approaches `vin / VDD`
 = 1.237 / 3.3. [`tests/delta_sigma.rs`](../../tests/delta_sigma.rs) checks
-every `N` from 1 to 64 against the bound below.
+every `N` from 1 to 64 against the bound below. It reads one bit per clock, so it
+also fails if `q` changes anywhere but at a rising edge.
 
 ## The bound
 

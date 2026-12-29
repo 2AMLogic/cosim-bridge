@@ -828,7 +828,8 @@ pub struct Sample {
 const POINTS_PER_EXCHANGE: usize = 64;
 /// The most committed landings a replay covers in one `resume`. A pause
 /// costs more the longer the child's plot is, but every armed stop is tested
-/// at every point, so their number is bounded.
+/// at every point, so their number is bounded. The whole `resume` is one
+/// exchange, under one [`Options::timeout`].
 const QUIET_LANDINGS_PER_PAUSE: usize = 64;
 
 /// Counters of a run.
@@ -1853,10 +1854,6 @@ impl NgspiceEngine {
     }
 
     fn exchange(&mut self, batch: &str) -> Result<Vec<String>, Error> {
-        self.exchange_within(batch, self.options.timeout)
-    }
-
-    fn exchange_within(&mut self, batch: &str, timeout: Duration) -> Result<Vec<String>, Error> {
         self.sentinel += 1;
         let sentinel = format!("@@{}", self.sentinel);
         let command = batch
@@ -1875,7 +1872,7 @@ impl NgspiceEngine {
         self.statistics.exchanges += 1;
         let mut lines = Vec::new();
         loop {
-            let remaining = timeout.saturating_sub(started.elapsed());
+            let remaining = self.options.timeout.saturating_sub(started.elapsed());
             let received = if remaining.is_zero() {
                 Err(RecvTimeoutError::Timeout)
             } else {
@@ -1889,7 +1886,7 @@ impl NgspiceEngine {
                 Err(RecvTimeoutError::Timeout) => {
                     return Err(Error::Timeout {
                         command,
-                        timeout,
+                        timeout: self.options.timeout,
                         context: self.unanswered(&lines, since),
                     })
                 }
@@ -2223,9 +2220,7 @@ impl NgspiceEngine {
             stops.push_str(&self.corner_stops(from_fs, tick_fs, landing.corners));
             from_fs = tick_fs;
             if pause {
-                // Each landing keeps its share of the time allowed.
-                let timeout = self.options.timeout.saturating_mul(covered as u32);
-                self.exchange_within(&format!("delete all\n{stops}resume\n"), timeout)?;
+                self.exchange(&format!("delete all\n{stops}resume\n"))?;
                 self.re_alter(&landing.batches)?;
                 stops.clear();
                 covered = 0;

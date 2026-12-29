@@ -21,8 +21,11 @@ for repeat in $(seq "${REPEATS:-3}"); do
         sed "s/^stop_time = .*/stop_time = $((10 * clocks + 5))/" \
             "$example/manifest.toml" >"$manifest"
         first=
+        index=0
         for binary in "$@"; do
-            out="$work/$clocks-$(basename "$binary")"
+            # Numbered: two builds often share a name.
+            index=$((index + 1))
+            out="$work/$clocks-$index-$(basename "$binary")"
             load=$(cut -d' ' -f1 /proc/loadavg)
             start=$(date +%s.%N)
             report=$("$binary" run "$manifest" \

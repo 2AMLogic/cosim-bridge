@@ -128,6 +128,14 @@ fn check(vcd: &str, raw: &[u8], clocks: u64) -> Result<(), String> {
             ));
         }
     }
+    // Reading one value per clock is the mean of the DAC only if the bit is
+    // held from edge to edge.
+    if let Some(&(tick, _)) = changes
+        .iter()
+        .find(|&&(tick, _)| tick != 0 && tick % PERIOD_FS != EDGE_FS)
+    {
+        return Err(format!("edge: `q` changes off a rising edge, at {tick} fs"));
+    }
     let mut ones = 0;
     for n in 1..=clocks {
         // The bit of the clock that starts at edge n - 1, read mid-period.
@@ -229,5 +237,18 @@ fn the_average_output_follows_the_input_and_wrong_outputs_fail() {
         let error = check(&vcd, &raw, CLOCKS).unwrap_err();
         assert!(error.starts_with("mean"), "{wrong}: {error}");
     }
+    // Half-period pulses read as the right bits in the middle of each clock,
+    // and drive the DAC for half as long.
+    let flip_flop = format!("always @(posedge clk) {DECISION}");
+    assert!(DESIGN.contains(&flip_flop));
+    let pulses = "integer phase = 0;
+    always @(posedge clk) q <= 1'b0;
+    always @(negedge clk) begin
+        if (phase == 0 || phase == 3 || phase == 5) q <= 1'b1;
+        phase = (phase + 1) % 8;
+    end";
+    let (vcd, raw) = simulate(&dir, &DESIGN.replace(&flip_flop, pulses));
+    let error = check(&vcd, &raw, CLOCKS).unwrap_err();
+    assert!(error.starts_with("edge"), "{error}");
     fs::remove_dir_all(dir).unwrap();
 }

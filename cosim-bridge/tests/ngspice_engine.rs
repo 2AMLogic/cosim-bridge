@@ -923,6 +923,41 @@ fn a_timeout_carries_what_the_child_emitted() {
     }
 }
 
+/// A replay exchange covering several landings has the configured timeout,
+/// not one per landing.
+#[cfg(unix)]
+#[test]
+fn a_stalled_replay_of_several_landings_times_out_as_one_exchange() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let timeout = Duration::from_secs(5);
+    let mut engine = NgspiceEngine::spawn(
+        &stand_in("stalling-replay-ngspice.sh"),
+        &deck(0.0, 1.0e-12),
+        drive(0.0),
+        vec![comparator("nc", 0.25, 0.75)],
+        &["nc".to_owned()],
+        Options {
+            timeout,
+            ..options(5_000_000)
+        },
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    engine.try_initialize(&[Logic::One]).unwrap();
+    // Quiet landings, then a crossing behind the child.
+    for n in 0..8 {
+        engine.try_advance(n * 100_000, (n + 1) * 100_000).unwrap();
+    }
+    let error = engine.try_advance(800_000, 2_000_000).unwrap_err();
+    assert!(
+        matches!(&error, Error::Timeout { command, timeout: reported, .. }
+            if command == "resume" && *reported == timeout),
+        "{error}"
+    );
+    assert_eq!(engine.statistics().replays, 1);
+}
+
 /// Two thresholds crossed inside one tick, the child stopping past the
 /// first before it reaches the second: a linear ramp of 1 V over 1000 fs
 /// crosses 0.10015 V at 100.15 fs and 0.10075 V at 100.75 fs. Both land

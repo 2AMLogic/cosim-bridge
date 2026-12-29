@@ -701,6 +701,14 @@ fn code_engine(circuit: &str, comparators: Vec<Comparator>) -> NgspiceEngine {
     analog
 }
 
+fn point_comparator(volts: f64) -> Comparator {
+    Comparator {
+        node: "n".to_owned(),
+        low: volts,
+        high: volts,
+    }
+}
+
 #[test]
 fn a_corner_between_close_horizons_preserves_both_landings() {
     if !pinned_ngspice() {
@@ -716,6 +724,64 @@ fn a_corner_between_close_horizons_preserves_both_landings() {
             assert_eq!(step.reached_fs, horizon);
             assert!(step.crossings.is_empty());
         }
+    }
+}
+
+#[test]
+fn a_horizon_just_after_a_ramp_from_a_restored_corner_is_reached() {
+    if !pinned_ngspice() {
+        return;
+    }
+    // The point restored at 230 ps makes the child keep the ramp's end at
+    // 231 ps too, and drop a stop shortly after it.
+    for horizon in [231_001, 231_005, 231_014] {
+        let mut analog = code_engine("V1 n 0 PWL(0 0 230p 0 231p 3)", vec![]);
+        for horizon in [225_000, horizon, 400_000] {
+            let step = analog.try_advance(analog.now_fs(), horizon).unwrap();
+            assert_eq!(step.reached_fs, horizon);
+            assert!(step.crossings.is_empty());
+        }
+        assert_eq!(analog.statistics().replay_mismatches, 0);
+    }
+    // A later crossing replays through the leg that reached such a horizon.
+    let circuit = "V1 m 0 PWL(0 0 230p 0 231p 3)\nRm m 0 1k\n\
+                   V2 n 0 PWL(0 0 600p 0 601p 3)";
+    let mut analog = code_engine(circuit, vec![point_comparator(1.5)]);
+    for horizon in [225_000, 231_005] {
+        let step = analog.try_advance(analog.now_fs(), horizon).unwrap();
+        assert_eq!(step.reached_fs, horizon);
+    }
+    let step = analog.try_advance(231_005, 2_000 * PS).unwrap();
+    assert!(
+        step.reached_fs.abs_diff(600_500) <= 1,
+        "{}",
+        step.reached_fs
+    );
+    let statistics = analog.statistics();
+    assert!(statistics.replays >= 1, "{statistics:?}");
+    assert_eq!(statistics.replay_mismatches, 0);
+}
+
+#[test]
+fn a_horizon_close_after_a_corner_keeps_the_crossing_on_its_ramp() {
+    if !pinned_ngspice() {
+        return;
+    }
+    // 3 V in 1000 fs from 230 ps reaches 0.03 V at 230010 fs.
+    for horizon in [230_011, 230_029, 230_030] {
+        let comparator = Comparator {
+            node: "n".to_owned(),
+            low: 0.02,
+            high: 0.03,
+        };
+        let mut analog = code_engine("V1 n 0 PWL(0 0 230p 0 231p 3)", vec![comparator]);
+        let step = analog.try_advance(0, horizon).unwrap();
+        assert!(
+            step.reached_fs.abs_diff(230_010) <= 1,
+            "{horizon}: {}",
+            step.reached_fs
+        );
+        assert_eq!(analog.comparator_levels(), [Logic::One]);
     }
 }
 

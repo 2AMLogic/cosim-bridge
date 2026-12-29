@@ -107,9 +107,17 @@
 //!   already resolved. A compound stop requests a solved point at that
 //!   corner without pausing the child. A repeating pulse needs only its
 //!   first corner after zero. A corner closer than [`min_interval_fs`] to
-//!   the previous point is requested one such interval after it. If the
-//!   request would leave less than two such intervals before the horizon
-//!   or replay landing, that landing supplies the nearby point instead.
+//!   the previous point is requested one such interval after it, and one
+//!   that would then not come before the horizon or replay landing is left
+//!   to that landing.
+//! - The child can also drop a time stop shortly after a source corner it
+//!   has a point on. When it runs past a horizon or a replay landing, the
+//!   engine reads what was crossed from the points of that run and lands
+//!   again without arming the source corners; replays repeat each leg as it
+//!   was made. That recovers a horizon just after a source's second corner.
+//!   One just after a later corner, or just after the end of a ramp the
+//!   child has been paused inside, can still be dropped, and the advance
+//!   then fails with [`Error::Protocol`].
 //!   The engine adds points only for `PWL` and `PULSE`. Other time functions
 //!   (`EXP`, `SIN`, `SFFM`, `AM`), behavioural sources that read `time` and
 //!   delay lines depend on the child's own time points.
@@ -911,6 +919,9 @@ impl ComparatorState {
 struct Landing {
     tick_fs: u64,
     batches: Vec<Vec<Alter>>,
+    /// Whether the leg that ended here armed the source corners. A replay
+    /// has to step the child as that leg did.
+    corners: bool,
 }
 
 /// An [`AnalogEngine`] over one `ngspice` child.
@@ -938,6 +949,8 @@ pub struct NgspiceEngine {
     /// The first corner after tick zero of each netlist `PWL` or `PULSE`
     /// source, in femtoseconds, ascending (module docs, limits).
     corners_fs: Vec<f64>,
+    /// Whether the run the child stands at the end of armed the corners.
+    leg_corners: bool,
     /// Columns of the sample: watched nodes, then compared nodes not watched.
     columns: Vec<String>,
     now_fs: u64,
@@ -1277,6 +1290,7 @@ impl NgspiceEngine {
             drive,
             comparators,
             corners_fs: Vec::new(),
+            leg_corners: true,
             columns,
             now_fs: 0,
             volts: Vec::new(),
@@ -1367,24 +1381,21 @@ impl NgspiceEngine {
         Ok(())
     }
 
-    /// Arm the horizon for a proposal or replay. A compound stop schedules
-    /// its time point in ngspice-47, but only interrupts the child when
-    /// every condition holds. Transient time is nonnegative, so the source
-    /// corners add solved points without interrupting threshold detection.
-    fn time_stops(&self, from_fs: u64, until_fs: u64) -> String {
+    /// Arm the horizon for a proposal or replay, with the source corners
+    /// before it if `corners`. A compound stop schedules its time point in
+    /// ngspice-47, but only interrupts the child when every condition
+    /// holds. Transient time is nonnegative, so the source corners add
+    /// solved points without interrupting threshold detection.
+    fn time_stops(&self, from_fs: u64, until_fs: u64, corners: bool) -> String {
         let mut batch = format!("delete all\nstop when time = {until_fs}f\n");
         let gap = self.min_interval_fs as f64;
         let mut at = from_fs as f64;
-        for &corner in &self.corners_fs {
+        for &corner in self.corners_fs.iter().filter(|_| corners) {
             if corner <= at + readback_tolerance_fs(at) {
                 continue;
             }
             let point = corner.max(at + gap);
-            // The solver takes intermediate steps even across a short final
-            // leg. At a 100 ps maximum step it skips a horizon 16 fs after a
-            // corner point despite a 15 fs minimum interval. Reserve room
-            // for two intervals before the mandatory stop.
-            if point + 2.0 * gap > until_fs as f64 {
+            if point >= until_fs as f64 {
                 break;
             }
             batch.push_str(&format!("stop when time = {point}f when time lt 0\n"));
@@ -1393,15 +1404,13 @@ impl NgspiceEngine {
         batch
     }
 
-    fn resume_to(&mut self, from_fs: u64, until_fs: u64) -> Result<(), Error> {
-        let mut batch = self.time_stops(from_fs, until_fs);
+    fn resume_to(&mut self, from_fs: u64, until_fs: u64, corners: bool) -> Result<(), Error> {
+        let mut batch = self.time_stops(from_fs, until_fs, corners);
         batch.push_str("resume\n");
         self.exchange(&batch)?;
         Ok(())
     }
 
-    /// Send `batch` followed by a sentinel, and return the child's output
-    /// lines up to that sentinel.
     fn exchange(&mut self, batch: &str) -> Result<Vec<String>, Error> {
         self.sentinel += 1;
         let sentinel = format!("@@{}", self.sentinel);
@@ -1794,7 +1803,7 @@ impl NgspiceEngine {
         self.re_alter(later)?;
         let mut from_fs = first.tick_fs;
         for landing in &history[1..] {
-            self.resume_to(from_fs, landing.tick_fs)?;
+            self.resume_to(from_fs, landing.tick_fs, landing.corners)?;
             self.re_alter(&landing.batches)?;
             from_fs = landing.tick_fs;
         }
@@ -2005,6 +2014,7 @@ impl NgspiceEngine {
             self.history.push(Landing {
                 tick_fs,
                 batches: Vec::new(),
+                corners: self.leg_corners,
             });
         }
         self.now_fs = tick_fs;
@@ -2031,7 +2041,8 @@ impl NgspiceEngine {
     /// the horizon, or the first crossing's tick, which the child is
     /// replayed to when the proposal passed it.
     fn propose(&mut self, from_fs: u64, until_fs: u64) -> Result<AnalogStep, Error> {
-        let mut batch = self.time_stops(from_fs, until_fs);
+        self.leg_corners = true;
+        let mut batch = self.time_stops(from_fs, until_fs, true);
         for (_, comparator) in self
             .variable_comparators()
             .filter(|(_, comparator)| !comparator.is_moving())
@@ -2052,26 +2063,24 @@ impl NgspiceEngine {
         // and return before the horizon, so inspect the whole interval.
         let moving = self.variable_comparators().any(|(_, c)| c.is_moving());
         let through_start = |point: &Point| point.time_fs <= from_fs as f64 || point.is_at(from_fs);
-        let points = if moving {
-            self.points_back_to(through_start)?
-        } else {
-            let end = self.point_count()?;
-            self.read_points(end.saturating_sub(2)..end)?
-        };
+        let end = self.point_count()?;
+        let mut points = self.read_points(end.saturating_sub(2)..end)?;
+        // The child can drop a time stop shortly after a source's corner and
+        // run past it (module docs, limits). Its points up to the first one
+        // past the horizon still show what was crossed on the way.
+        let passed = points.last().is_some_and(|last| last.tick_fs() > until_fs);
+        if moving || passed {
+            points = self.points_back_to(through_start)?;
+        }
+        if let Some(beyond) = points.iter().position(|point| point.tick_fs() > until_fs) {
+            points.truncate(beyond + 1);
+        }
         let Some(last) = points.last() else {
             return Err(self.solver_stopped());
         };
-        if last.tick_fs() > until_fs {
-            return Err(Error::Protocol {
-                message: format!(
-                    "asked to stop at {until_fs} fs, the child landed at {} fs",
-                    last.time_fs
-                ),
-            });
-        }
         for (i, point) in points.iter().enumerate() {
-            let standing = i + 1 == points.len();
-            if !standing && (!moving || through_start(point)) {
+            let standing = !passed && i + 1 == points.len();
+            if !standing && (!(moving || passed) || through_start(point)) {
                 continue;
             }
             let reached = self.reached(point)?;
@@ -2090,6 +2099,15 @@ impl NgspiceEngine {
                     standing,
                 );
             }
+        }
+        if passed {
+            let exact = self.replay_to(until_fs)?;
+            let reached: Vec<(usize, Logic)> = self
+                .reached(&exact)?
+                .into_iter()
+                .map(|(index, arm)| (index, arm.level))
+                .collect();
+            return self.commit(exact, until_fs, &reached);
         }
         if !last.is_at(until_fs) {
             let diagnosis = nonempty(self.output_since(since))
@@ -2119,7 +2137,12 @@ impl NgspiceEngine {
         let quiet_fs = before.time_fs - self.options.max_step_fs as f64;
         let mut lower_tick = from_fs;
         loop {
-            let (tick_fs, mut set) = self.landing(reached, &before, &now, lower_tick)?;
+            let (mut tick_fs, mut set) = self.landing(reached, &before, &now, lower_tick)?;
+            // A point past the horizon can date a crossing beyond it.
+            if tick_fs > until_fs {
+                tick_fs = until_fs;
+                set.clear();
+            }
             if standing && now.is_at(tick_fs) {
                 return self.commit(now, tick_fs, &set);
             }
@@ -2166,20 +2189,24 @@ impl NgspiceEngine {
         }
     }
 
-    /// Replay the committed history and verify the requested time stop.
+    /// Replay the committed history and land at `tick_fs`, with the source
+    /// corners armed if the child then honours that stop, and without them
+    /// if it does not.
     fn replay_to(&mut self, tick_fs: u64) -> Result<Point, Error> {
-        self.replay()?;
-        self.resume_to(self.now_fs, tick_fs)?;
-        let exact = self.last_point()?.ok_or_else(|| self.solver_stopped())?;
-        if !exact.is_at(tick_fs) {
-            return Err(Error::Protocol {
-                message: format!(
-                    "asked to land at {tick_fs} fs, the child landed at {} fs",
-                    exact.time_fs
-                ),
-            });
+        let mut landed_fs = 0.0;
+        for corners in [true, false] {
+            self.replay()?;
+            self.resume_to(self.now_fs, tick_fs, corners)?;
+            let exact = self.last_point()?.ok_or_else(|| self.solver_stopped())?;
+            if exact.is_at(tick_fs) {
+                self.leg_corners = corners;
+                return Ok(exact);
+            }
+            landed_fs = exact.time_fs;
         }
-        Ok(exact)
+        Err(Error::Protocol {
+            message: format!("asked to land at {tick_fs} fs, the child landed at {landed_fs} fs"),
+        })
     }
 }
 
@@ -2829,6 +2856,7 @@ impl NgspiceEngine {
         self.history = vec![Landing {
             tick_fs: 0,
             batches: vec![alters],
+            corners: true,
         }];
         self.fresh.push(Sample {
             tick_fs: 0,

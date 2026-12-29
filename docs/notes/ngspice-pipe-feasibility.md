@@ -261,8 +261,8 @@ top-level element or internal node returns `ReservedIdentifier`. This covers
 sources and nodes for a ramped driver, and `Ccb<i>` for a load capacitor.
 Identifiers in other namespaces, subcircuit-local names and comments
 can use those spellings. When the adapter generates
-drivers, it takes a self-contained deck and refuses external `.include`
-and `.lib` directives with `UnsupportedDeckLine`. The node list given to
+drivers, it reads `.include` and `.lib` files itself and sends the child
+the checked cards (`ngspice.rs`, external files). The node list given to
 `Boundary::bind` is given again to the engine and must
 be the same list in the same order, since the boundary names a node by its
 index in it, and the manifest's parser refuses two `l2e` bindings on one

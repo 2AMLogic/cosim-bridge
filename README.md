@@ -112,8 +112,10 @@ inventory.
 Manifest times are multiples of `timescale`, converted to integer femtoseconds.
 The coordinator and ngspice use the same `stop_time`. A clean Verilog finish
 at a settled tick can end a run earlier. Icarus polls at the manifest's
-`precision`. The maximum ngspice transient step defaults to the same interval.
-Override it with `--max-step-fs N` in positive integer femtoseconds. The
+`precision`. Its next-time callback fires when the simulator enters a new
+time slot. See the [Icarus timing probe](docs/notes/iverilog-next-time.md).
+The maximum ngspice transient step defaults to the same interval. Override
+it with `--max-step-fs N` in positive integer femtoseconds. The
 Icarus adapter allows 30 seconds for compilation and 30 seconds per exchange.
 The ngspice exchange timeout is 60 seconds, with 5 seconds for shutdown after
 a successful run. Programs are resolved on `PATH` as `iverilog`, `vvp`,

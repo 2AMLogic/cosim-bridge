@@ -54,9 +54,10 @@
 //! cannot resolve a tick (a crossing past about `5.6e14` fs, a horizon
 //! past `2^52` fs) the advance fails with [`Error::TimingPrecision`].
 //!
-//! The landings of a replay are sent many to an exchange, the child still
-//! pausing at each. A replay costs the whole committed history
-//! (`docs/notes/run-length-cost.md`), so the engine
+//! A replay pauses the child only where a source changes, and at least
+//! once per [`QUIET_LANDINGS_PER_PAUSE`] landings; the time points of the
+//! other landings are scheduled without a pause. It still costs the whole
+//! committed history (`docs/notes/run-length-cost.md`), so the engine
 //! is conservative ([`AnalogEngine::checkpoint`] is `None`) and the
 //! coordinator never asks it to restore. A crossing is dated by linear
 //! interpolation between the two points around it, so its time carries that
@@ -789,8 +790,10 @@ pub struct Sample {
 
 /// The most points read in one exchange while walking the child's plot.
 const POINTS_PER_EXCHANGE: usize = 64;
-/// The most committed landings a replay re-enacts in one exchange.
-const LANDINGS_PER_EXCHANGE: usize = 64;
+/// The most committed landings a replay covers in one `resume`. A pause
+/// costs more the longer the child's plot is, but every armed stop is tested
+/// at every point, so their number is bounded.
+const QUIET_LANDINGS_PER_PAUSE: usize = 64;
 
 /// Counters of a run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1758,6 +1761,14 @@ impl NgspiceEngine {
     /// solved points without interrupting threshold detection.
     fn time_stops(&self, from_fs: u64, until_fs: u64, corners: bool) -> String {
         let mut batch = format!("delete all\nstop when time = {until_fs}f\n");
+        batch.push_str(&self.corner_stops(from_fs, until_fs, corners));
+        batch
+    }
+
+    /// The non-interrupting stops at the source corners between two ticks,
+    /// none unless `corners`.
+    fn corner_stops(&self, from_fs: u64, until_fs: u64, corners: bool) -> String {
+        let mut batch = String::new();
         let gap = self.min_interval_fs as f64;
         let mut at = from_fs as f64;
         for &corner in self.corners_fs.iter().filter(|_| corners) {
@@ -2103,6 +2114,16 @@ impl NgspiceEngine {
         Ok(())
     }
 
+    /// Make the source changes of replayed landings in one exchange.
+    fn re_alter(&mut self, batches: &[Vec<Alter>]) -> Result<(), Error> {
+        let alters: Vec<Alter> = batches.iter().flatten().copied().collect();
+        if alters.is_empty() {
+            return Ok(());
+        }
+        self.exchange(&self.alter(&alters))?;
+        Ok(())
+    }
+
     /// Bring the child back to the solution it had at `now_fs`, the last
     /// committed landing, by re-enacting the history from tick zero. The
     /// first batch of tick zero goes in before the `run`, so the operating
@@ -2125,27 +2146,30 @@ impl NgspiceEngine {
             self.alter(initial)
         );
         self.exchange(&batch)?;
-        // The child runs its commands in order and each leg still pauses at
-        // its own tick, so many landings can share one exchange. Each keeps
-        // its share of the time allowed.
-        let mut batch: String = later.iter().map(|alters| self.alter(alters)).collect();
+        self.re_alter(later)?;
         let mut from_fs = first.tick_fs;
-        for landings in history[1..].chunks(LANDINGS_PER_EXCHANGE) {
-            for landing in landings {
-                batch.push_str(&self.time_stops(from_fs, landing.tick_fs, landing.corners));
-                batch.push_str("resume\n");
-                for alters in &landing.batches {
-                    batch.push_str(&self.alter(alters));
-                }
-                from_fs = landing.tick_fs;
+        // Only a landing that changes a source has to pause the child. The
+        // others just schedule their time points, as source corners do.
+        let mut stops = String::new();
+        let mut covered = 0;
+        for (index, landing) in history.iter().enumerate().skip(1) {
+            let tick_fs = landing.tick_fs;
+            covered += 1;
+            let pause = !landing.batches.is_empty()
+                || covered == QUIET_LANDINGS_PER_PAUSE
+                || index + 1 == history.len();
+            let condition = if pause { "" } else { " when time lt 0" };
+            stops.push_str(&format!("stop when time = {tick_fs}f{condition}\n"));
+            stops.push_str(&self.corner_stops(from_fs, tick_fs, landing.corners));
+            from_fs = tick_fs;
+            if pause {
+                // Each landing keeps its share of the time allowed.
+                let timeout = self.options.timeout.saturating_mul(covered as u32);
+                self.exchange_within(&format!("delete all\n{stops}resume\n"), timeout)?;
+                self.re_alter(&landing.batches)?;
+                stops.clear();
+                covered = 0;
             }
-            let timeout = self.options.timeout.saturating_mul(landings.len() as u32);
-            self.exchange_within(&batch, timeout)?;
-            batch.clear();
-        }
-        // Changes made at tick zero, with no later landing to carry them.
-        if !batch.is_empty() {
-            self.exchange(&batch)?;
         }
         let point = self.last_point()?;
         match point {

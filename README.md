@@ -162,11 +162,29 @@ the operating point and throughout the transient, so a held output moves with
 its supply. Logic ramps, `x` policies and the open-drain release through
 `r_off` act on the coefficients, so they follow the moving levels too.
 
-**The driver is an ideal rail-sensing source. It draws no current from the
-solved rails**: its output current returns to ground (`0`). A run therefore
-supports no conclusion about how outputs load or droop the supply, shared
-supply noise, or current backfed through an output into a collapsing or
-unpowered rail.
+**By default the driver is an ideal rail-sensing source. It draws no current
+from the solved rails**: its output current returns to ground (`0`). Set
+`rail_current` to have the outputs load the supply:
+
+```toml
+rail_current = true   # in the same table; JSON: "rail_current": true
+```
+
+The output current is then split by its direction. Current out of the pin is
+drawn from `vdd_net`; current into the pin returns to `vss_net`; and `c_load`
+sits between the pin and `vss_net`. This holds for `0`, `1`, every `x` policy,
+`z` and every instant of a ramp. No current passes from `vdd_net` to `vss_net`
+through a driver, so an unloaded output draws nothing, and on still rails one
+full cycle takes `C*dV` of charge from the supply. A fixed-level driver that
+has the key is refused with `invalid_parameter` at `rail_current`.
+
+The model still leaves out crowbar (short-circuit) current, pre-driver and
+gate-charge current, leakage and rail clamps. Current into a pin goes to
+`vss_net` even while the pin is driven high, so there is **no backfeed into
+the upper rail**, whether from an external source above it or from a charged
+load on a collapsing supply. Do not read supply current from such a run as a
+real output stage's power. The
+[ngspice module docs](cosim-bridge/src/ngspice.rs) give the generated sources.
 
 A run fails, and publishes no trace bundle, with `ngspice_unknown_node` when
 the circuit has no `vdd_net` or `vss_net` of a domain with such a driver, and

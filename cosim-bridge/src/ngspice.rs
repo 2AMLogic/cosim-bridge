@@ -156,7 +156,9 @@
 //! control sources `Vcb<i>s`, `Vcb<i>g` and `Vcb<i>j` on the internal nodes
 //! `cbn<i>s`, `cbn<i>g` and `cbn<i>j`.
 //! A nonzero `c_load` adds the capacitor `Ccb<i>` from the bound node to
-//! ground; `c_load = 0` adds none. The top-level element and node names a
+//! ground, or to `vss_net` where the driver's current flows through its rails
+//! (supply current, below), which also adds the source `Bcb<i>d`;
+//! `c_load = 0` adds no capacitor. The top-level element and node names a
 //! deck generates are reserved case-insensitively, and a clash is refused
 //! with [`Error::ReservedIdentifier`].
 //!
@@ -253,16 +255,50 @@
 //! the child solves it on the rails of its own domain at the operating point
 //! and at every time point, through any waveform of theirs.
 //!
-//! The source is ideal and only senses the rails: its current returns to
-//! ground, none is drawn from `vdd_net` or returned to `vss_net`. A run
-//! therefore says nothing about how the outputs load the supply, or about
-//! current backfed into a collapsing rail.
+//! Unless the driver sets `rail_current`, the source is ideal and only
+//! senses the rails: its current returns to ground, none is drawn from
+//! `vdd_net` or returned to `vss_net`. A run therefore says nothing about how
+//! such outputs load the supply.
 //!
 //! The rail nets are sample columns, as a relative receiver's are. One that
 //! no card of the circuit names fails at the initialisation with
 //! [`Error::UnknownNode`]. Every point of an advance is read, and one at
 //! which `v_dd` is not above `v_ss`, or either is not finite, fails with
 //! [`Error::InvalidRails`] naming the driver's binding.
+//!
+//! # Supply current
+//!
+//! With `rail_current`, `Bcb<i>` and `Ccb<i>` return to `vss_net` in place of
+//! ground, and `Bcb<i>d` carries `uramp(i)` from `vdd_net` to `vss_net`,
+//! `i` the current the driver delivers out of the pin. So the voltage at the
+//! pin is what it is without the option on rails that do not move, and the
+//! current is split by its direction alone:
+//!
+//! - **out of the pin** (`i > 0`, the driver charges or holds up its load):
+//!   all of it is drawn from `vdd_net`;
+//! - **into the pin** (`i < 0`, the driver discharges or holds down its
+//!   load): all of it returns to `vss_net`.
+//!
+//! The rule is the same for `0`, `1`, `x` under each policy, `z` and every
+//! instant of a ramp, which set only `i`. Nothing flows from `vdd_net` to
+//! `vss_net` through a driver, so an unloaded output draws nothing, mid-rail
+//! `x` and mid-ramp included. Two drivers that fight on one node do pass
+//! current between the rails. A released pin carries no more than the
+//! voltage across `r_off` over `r_off`. The load capacitance `c_load` is
+//! charged from `vdd_net` and discharges into `vss_net`, so on still rails a
+//! full cycle takes `C dV` of charge from the supply for a swing `dV`,
+//! whatever the ramp times.
+//!
+//! Left out: crowbar (short-circuit) current while a real output stage
+//! switches, pre-driver and gate-charge current, leakage, and any rail
+//! clamp. Current into a pin goes to `vss_net` even while the pin is driven
+//! high, where a real pull-up device would pass it back into `vdd_net`: the
+//! model shows no backfeed into the upper rail, as from an external source
+//! above it or a supply collapsing under a charged load. Supply current and
+//! power from such a run are those of this model, not of a real output stage.
+//!
+//! The rail check is the one above, on every solved point: rails that the
+//! driver's own load brings together or inverts fail the run.
 //!
 //! # Moving inputs and thresholds
 //!
@@ -914,6 +950,9 @@ struct DriverRails {
     vss: usize,
     /// The binding, by its index in the manifest's document order.
     binding: usize,
+    /// Whether the output current flows through these rails (module docs,
+    /// supply current).
+    current: bool,
 }
 
 /// The elements of a generated driver, and what was last applied to them.
@@ -969,6 +1008,9 @@ impl Pin {
                 .chain(CONTROLS.map(|control| format!("Vcb{index}{control}")))
                 .collect(),
         };
+        if self.rails.is_some_and(|rails| rails.current) {
+            names.push(format!("Bcb{index}d"));
+        }
         if self.c_load != 0.0 {
             names.push(format!("Ccb{index}"));
         }
@@ -991,6 +1033,17 @@ impl Pin {
     /// which it does before the first solve.
     fn deck(&self, node: &str, columns: &[String]) -> String {
         let index = self.index;
+        let volts = |column: usize| match columns[column].as_str() {
+            "0" => "0".to_owned(),
+            name => format!("v({name})"),
+        };
+        // The rails that carry the output current, by node name.
+        let supply = self
+            .rails
+            .filter(|rails| rails.current)
+            .map(|rails| (&columns[rails.vdd], &columns[rails.vss]));
+        // Where the driver and its load return.
+        let ground = supply.map_or("0", |(_, vss)| vss.as_str());
         let mut deck = match self.source {
             PinSource::Step(_) => format!(
                 "Vcb{index} cbn{index} 0 {:.17e}\nRcb{index} cbn{index} {node} {:.17e}\n",
@@ -1008,10 +1061,6 @@ impl Pin {
                 let current = match self.rails {
                     None => format!("v(cbn{index}g)*(v({node})-v(cbn{index}s))-v(cbn{index}j)"),
                     Some(rails) => {
-                        let volts = |column: usize| match columns[column].as_str() {
-                            "0" => "0".to_owned(),
-                            name => format!("v({name})"),
-                        };
                         let (vdd, vss) = (volts(rails.vdd), volts(rails.vss));
                         format!(
                             "v(cbn{index}g)*(v({node})-{vss}-v(cbn{index}s)*({vdd}-{vss}))\
@@ -1019,12 +1068,22 @@ impl Pin {
                         )
                     }
                 };
-                deck.push_str(&format!("Bcb{index} {node} 0 I={current}\n"));
+                deck.push_str(&format!("Bcb{index} {node} {ground} I={current}\n"));
+                // `current` runs from the node into the driver. What runs the
+                // other way, out of the pin, is taken from the upper rail.
+                if let Some((vdd, _)) = supply {
+                    deck.push_str(&format!(
+                        "Bcb{index}d {vdd} {ground} I=uramp(-({current}))\n"
+                    ));
+                }
                 deck
             }
         };
         if self.c_load != 0.0 {
-            deck.push_str(&format!("Ccb{index} {node} 0 {:.17e}\n", self.c_load));
+            deck.push_str(&format!(
+                "Ccb{index} {node} {ground} {:.17e}\n",
+                self.c_load
+            ));
         }
         deck
     }
@@ -1472,6 +1531,7 @@ impl NgspiceEngine {
                         vdd: column(&domain.vdd_net)?,
                         vss: column(&domain.vss_net)?,
                         binding,
+                        current: driver.rail_current,
                     })
                 }
             };

@@ -42,11 +42,13 @@ Three engines were timed. They differ only in `cosim-bridge/src/ngspice.rs`:
 | --- | --- | --- |
 | `per-landing` | One exchange and one pause per committed landing (the engine before this note) | commit `2f0081d` |
 | `batched` | Up to 64 landings per exchange, one pause per landing | commit `77de9d3` |
-| `quiet-stops` | Pauses only where a source changes, or after 64 landings (the current engine) | this tree |
+| `quiet-stops` | Pauses only where a source changes, or after 64 landings (the current engine) | commit `8f8915a` |
 
-To reproduce, from the repository root:
+The rows were measured on commit `8f8915a`, so build from it. From the
+repository root of a clean checkout:
 
 ```sh
+git checkout 8f8915a
 b=target/bins; mkdir -p $b
 build() { cargo build --release --bin cosim-bridge && cp target/release/cosim-bridge $b/$1; }
 build quiet-stops

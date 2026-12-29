@@ -24,9 +24,7 @@ use cosim_bridge::scheduler::{Coordinator, Options};
 use cosim_bridge::trace::{
     DigitalTrace, RawEncoding, RecordingAnalog, RecordingDigital, Timescale,
 };
-use plant::{
-    build_plant, BuildError, LaneMeta, NodeWaveform, PlantOverrides, Scenario, PRECISION_FS,
-};
+use plant::{build_plant, BuildError, LaneMeta, NodeWaveform, Scenario, PRECISION_FS};
 use serde::{Deserialize, Serialize};
 
 fn main() -> ExitCode {
@@ -74,8 +72,6 @@ pub struct SimRequest {
     pub speculative: bool,
     #[serde(default = "default_vcd_timescale")]
     pub vcd_timescale: String,
-    #[serde(default)]
-    pub plant: PlantOverrides,
 }
 
 #[derive(Debug, Serialize)]
@@ -243,7 +239,7 @@ pub fn run_request(req: &SimRequest) -> Result<SimResponse, String> {
     };
 
     let scenario = Scenario::parse(&req.scenario);
-    let built = match build_plant(&manifest, scenario, req.speculative, req.plant, limits) {
+    let built = match build_plant(&manifest, scenario, req.speculative, limits) {
         Ok(b) => b,
         Err(BuildError::Unsupported(message)) => {
             return Ok(SimResponse {
@@ -610,7 +606,6 @@ supply_domain = "io"
             scenario: scenario.to_owned(),
             speculative,
             vcd_timescale: "1fs".to_owned(),
-            plant: PlantOverrides::default(),
         }
     }
 
@@ -872,7 +867,6 @@ supply_domain = "io"
             scenario: "cmos_rc".to_owned(),
             speculative: true,
             vcd_timescale: "1fs".to_owned(),
-            plant: PlantOverrides::default(),
         };
         let toml_sim = run_request(&req("cmos_rc", PRESET_CMOS_RC_TOML, true))
             .unwrap()

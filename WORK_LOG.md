@@ -10,8 +10,53 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-29
+
+- **PR #133**: test: share the Icarus availability guard across integration tests
+- **PR #130**: Add a cosim-bridge CLI for manifest validation and simulation
+- **PR #131**: feat(iverilog): support inout ports bound as bidir
+- **PR #132**: feat(ngspice): load .include and .lib files in decks with generated drivers
+- **PR #127**: feat(ngspice): support bidirectional manifest bindings
+- **PR #125**: fix(ngspice): place a time point at the first corner of each netlist PWL or PULSE source
+- **Issue #114** (closed): Share the Icarus availability guard across integration tests
+- **Issue #126** (closed): Add a cosim-bridge CLI runner executing a partition manifest over Icarus Verilog and ngspice with bounded JSON reports
+- **Issue #128** (closed): Support inout ports and bidirectional manifest bindings in cosim_bridge::iverilog for live Icarus Verilog + ngspice shared-bus cosimulation
+- **Issue #129** (closed): Allow .include and .lib directives in NgspiceEngine::from_manifest, checking included content before the child loads it
+- **Issue #121** (closed): Support bidirectional bindings in the manifest-driven ngspice engine
+- **Issue #119** (closed): Place a time point at the first corner of each netlist PWL or pulse source in ngspice
+
 ### 2026-12-28
 
+- **PR #124**: feat(ngspice): support driver ramps and load capacitance on the manifest path
+- **PR #123**: Add a runnable example that joins Icarus Verilog and ngspice from one manifest
+- **PR #122**: feat(ngspice): reference nodes and supply-relative thresholds on the manifest path
+- **PR #116**: feat(ngspice): support receiver timers on the manifest path
+- **PR #113**: test(ngspice-bidir): check the bidirectional module against ngspice on a shared bus
+- **PR #112**: feat(ngspice): drive the netlist from the manifest's connect modules, one driver per bit
+- **PR #111**: test(both-engines): close a SAR loop with Verilog in Icarus Verilog and ngspice
+- **PR #107**: refactor(ngspice): store the sample column on each comparator
+- **PR #106**: test: run ngspice stand-ins from checked-in scripts
+- **PR #103**: test(ngspice): share the required version probe across integration tests
+- **PR #102**: ci: print the oracle measurements in the workspace test run
+- **PR #101**: refactor(wasm): initialize workbench node totals from the driver stamp sums
+- **PR #94**: feat(ngspice): run an ngspice child over pipes as the live analog engine
+- **PR #95**: feat(iverilog): run a Verilog design in Icarus Verilog as the digital engine
+- **PR #97**: test(oracle): run every oracle batch stage through one bounded runner
+- **Issue #118** (closed): Support driver ramps and load capacitance in the manifest-driven ngspice engine
+- **Issue #120** (closed): Add a runnable example that joins Icarus Verilog and ngspice from one manifest
+- **Issue #117** (closed): Support reference nodes and supply-relative thresholds in the manifest-driven ngspice engine
+- **Issue #115** (closed): Support receiver timers in the manifest-driven ngspice engine
+- **Issue #110** (closed): Check the bidirectional connect module against ngspice on a shared open-drain bus
+- **Issue #109** (closed): Drive an ngspice netlist from the manifest's connect modules, one driver per bit
+- **Issue #108** (closed): Run a closed-loop SAR converter with Verilog in Icarus Verilog and the analog side in ngspice
+- **Issue #105** (closed): Remove the parallel ngspice comparator column table
+- **Issue #104** (closed): tests/ngspice_engine: a just-written stand-in script intermittently fails to start with Text file busy
+- **Issue #100** (closed): Share the required ngspice version probe across integration tests
+- **Issue #99** (closed): Print oracle measurements in the workspace CI run
+- **Issue #98** (closed): Initialize workbench node totals from the driver stamp sums
+- **Issue #91** (closed): Run an ngspice circuit as the analog engine
+- **Issue #90** (closed): Run a Verilog design in Icarus Verilog as the digital engine
+- **Issue #93** (closed): Use one bounded runner for external oracle tests
 - **PR #89**: test(relaxation-oscillator): require the pinned ngspice-47 comparison in CI
 - **Issue #88** (closed): Run the relaxation-oscillator check against its pinned ngspice in CI
 

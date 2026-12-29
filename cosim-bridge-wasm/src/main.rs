@@ -640,6 +640,24 @@ supply_domain = "io"
     }
 
     #[test]
+    fn supply_relative_driver_levels_are_rejected_not_ignored() {
+        let fixed = "v_low = 0.0\nv_high = 1.8";
+        assert!(PRESET_CMOS_RC_TOML.contains(fixed));
+        let toml = PRESET_CMOS_RC_TOML.replace(
+            fixed,
+            "v_low = { supply_relative = 0 }\nv_high = { supply_relative = 1 }",
+        );
+        let response = run_request(&req("cmos_rc", &toml, false)).unwrap();
+        assert_eq!(response.status, "runtime_fault");
+        let error = response.runtime_error.unwrap();
+        assert!(
+            error.contains("supply-relative driver") && error.contains("not supported"),
+            "{error}"
+        );
+        assert!(response.simulation.is_none());
+    }
+
+    #[test]
     fn preset_cmos_rc_speculative_and_conservative_produce_identical_bundles() {
         let spec = run_request(&req("cmos_rc", PRESET_CMOS_RC_TOML, true)).unwrap();
         let cons = run_request(&req("cmos_rc", PRESET_CMOS_RC_TOML, false)).unwrap();

@@ -19,7 +19,7 @@ use cosim_bridge::boundary::{
 };
 use cosim_bridge::connect::bidir::Mode;
 use cosim_bridge::connect::e2l::{E2lReceiver, Sample};
-use cosim_bridge::connect::l2e::Stamp;
+use cosim_bridge::connect::l2e::{Levels, Stamp};
 use cosim_bridge::connect::Logic;
 use cosim_bridge::manifest::{Binding, Direction, E2lProfile, Limits, Manifest, Profile, Report};
 use cosim_bridge::scheduler::{
@@ -858,6 +858,16 @@ fn check_supported(manifest: &Manifest, domains: &BTreeMap<&str, f64>) -> Result
         ));
     }
     for (index, binding) in manifest.bindings.iter().enumerate() {
+        let driver = match manifest.profiles.get(&binding.profile) {
+            Some(Profile::L2e(profile)) => Some(profile),
+            Some(Profile::Bidir(profile)) => Some(&profile.driver),
+            _ => None,
+        };
+        if driver.is_some_and(|driver| driver.levels != Levels::Volts) {
+            return Err(format!(
+                "bindings[{index}]: a supply-relative driver level {HINT}"
+            ));
+        }
         if !binding.reference_nodes.is_empty() {
             return Err(format!("bindings[{index}]: a reference node {HINT}"));
         }

@@ -134,6 +134,47 @@ file from that file's directory, whatever the working directory. The
 [Icarus](cosim-bridge/src/iverilog.rs) and
 [ngspice](cosim-bridge/src/ngspice.rs) module docs detail the limits.
 
+### Supply-relative driver levels
+
+A driver's `v_low` and `v_high` (an `l2e` profile, or the `driver` of a
+`bidir` one) can follow the supply of the binding's domain, as receiver
+thresholds can:
+
+```toml
+[profiles.driver]
+kind = "l2e"
+v_low = { supply_relative = 0.0 }   # VSS + 0.0 * (VDD - VSS)
+v_high = { supply_relative = 1.0 }  # VSS + 1.0 * (VDD - VSS)
+```
+
+JSON writes `{"supply_relative": 1.0}`. A number, or `{ fixed = .. }`, stays a
+fixed voltage. Each coefficient lies in `[0, 1]` and `v_low` is below
+`v_high`. Both levels must be of one kind; a mixed fixed and relative pair is
+refused. These errors are `invalid_parameter` at the offending field (both
+kinds of ordering and mixing errors at `v_high`).
+
+The native run takes the rails from the solved `vdd_net` and `vss_net`, at
+the operating point and throughout the transient, so a held output moves with
+its supply. Logic ramps, `x` policies and the open-drain release through
+`r_off` act on the coefficients, so they follow the moving levels too.
+
+**The driver is an ideal rail-sensing source. It draws no current from the
+solved rails**: its output current returns to ground (`0`). A run therefore
+supports no conclusion about how outputs load or droop the supply, shared
+supply noise, or current backfed through an output into a collapsing or
+unpowered rail.
+
+A run fails, and publishes no trace bundle, with `ngspice_unknown_node` when
+the circuit has no `vdd_net` or `vss_net` of a domain with such a driver, and
+with `ngspice_invalid_rails` when `VDD` is not above `VSS` (or either is not
+finite) at the operating point or at any later solved point. Fixed-level
+drivers do not read the rails, which need not exist. The browser workbench
+does not support supply-relative drivers and says so.
+
+In the library, such a driver's stamps need the rails:
+`L2eDriver::stamp_on`, or `Boundary::stamps_at_rails` with
+`initialize_drivers` and `drive_outputs`.
+
 ### Reports and exit status
 
 On **exit 0**, stdout contains one JSON line with `schema` equal to

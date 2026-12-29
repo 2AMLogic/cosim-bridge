@@ -5,7 +5,12 @@
 //! At tick zero the driver takes the value its port settled at as a static
 //! stamp instead, without a ramp, as section 4.5 of the co-simulation
 //! contract orders (see [`L2eDriver::initialize`]).
+//!
+//! The levels are fixed voltages or fractions of the supply ([`Levels`]).
+//! Selection, ramps, interruption and the [`XPolicy`] act on the fractions,
+//! and [`L2eDriver::stamp_on`] turns them into volts on the rails it is given.
 
+use super::e2l::Threshold;
 use super::Logic;
 use std::fmt;
 
@@ -20,12 +25,26 @@ pub enum XPolicy {
     Fault,
 }
 
+/// What `v_low` and `v_high` of [`Parameters`] are measured in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Levels {
+    /// Fixed voltages.
+    Volts,
+    /// Fractions of the supply span: a level `alpha` is the voltage
+    /// `v_ss + alpha * (v_dd - v_ss)` of the rails at the time it is
+    /// sampled ([`L2eDriver::stamp_on`]). Both lie in `[0, 1]`.
+    SupplyFraction,
+}
+
 /// Electrical parameters and full transition durations, validated by [`L2eDriver::new`].
 #[derive(Clone, Copy, Debug)]
 pub struct Parameters {
-    /// Low supply in volts. Both rails must be finite, with `v_low < v_high`.
+    /// Whether `v_low` and `v_high` are volts or fractions of the supply.
+    pub levels: Levels,
+    /// Low level, in the unit of `levels`. Both levels must be finite, with
+    /// `v_low < v_high`.
     pub v_low: f64,
-    /// High supply in volts.
+    /// High level, in the unit of `levels`.
     pub v_high: f64,
     /// Low-state output resistance in ohms. Both driven resistances must be
     /// finite and positive with a finite reciprocal.
@@ -67,6 +86,12 @@ pub enum Error {
     TimeOverflow,
     /// An X input was received under [`XPolicy::Fault`].
     UnknownLogic,
+    /// A supply-relative driver was sampled without its rails
+    /// ([`L2eDriver::stamp_at`]); use [`L2eDriver::stamp_on`].
+    RailsRequired,
+    /// A supply-relative driver was sampled with rails that are not finite
+    /// or do not have `v_dd` above `v_ss`.
+    InvalidRails,
 }
 
 impl fmt::Display for Error {
@@ -76,6 +101,8 @@ impl fmt::Display for Error {
             Self::OutOfOrder => f.write_str("timestamp precedes the last accepted input"),
             Self::TimeOverflow => f.write_str("ramp completion exceeds the timestamp range"),
             Self::UnknownLogic => f.write_str("unknown logic value under the fault policy"),
+            Self::RailsRequired => f.write_str("a supply-relative driver needs its supply rails"),
+            Self::InvalidRails => f.write_str("supply rails must be finite, with v_dd above v_ss"),
         }
     }
 }
@@ -97,10 +124,11 @@ pub struct L2eDriver {
 impl L2eDriver {
     /// Validate the parameters and initialize the high-impedance stamp.
     pub fn new(params: Parameters) -> Result<Self, Error> {
-        if !params.v_low.is_finite() {
+        let in_range = |level: f64| params.levels == Levels::Volts || (0.0..=1.0).contains(&level);
+        if !params.v_low.is_finite() || !in_range(params.v_low) {
             return Err(Error::InvalidParameter("v_low"));
         }
-        if !params.v_high.is_finite() || params.v_high <= params.v_low {
+        if !params.v_high.is_finite() || !in_range(params.v_high) || params.v_high <= params.v_low {
             return Err(Error::InvalidParameter("v_high"));
         }
         for (name, r) in [
@@ -132,9 +160,42 @@ impl L2eDriver {
         })
     }
 
+    /// What the levels are measured in.
+    pub fn levels(&self) -> Levels {
+        self.params.levels
+    }
+
     /// Sample the stamp at or after the last accepted input. Sampling ahead is
     /// read-only, so a later input may still interrupt the predicted trajectory.
+    /// A supply-relative driver reports [`Error::RailsRequired`].
     pub fn stamp_at(&self, at_fs: u64) -> Result<Stamp, Error> {
+        match self.params.levels {
+            Levels::Volts => self.level_stamp_at(at_fs),
+            Levels::SupplyFraction => Err(Error::RailsRequired),
+        }
+    }
+
+    /// The stamp at `at_fs` on the rails of that instant. A supply-relative
+    /// driver takes its source voltage between `v_ss` and `v_dd`, which must
+    /// be finite with `v_dd` above `v_ss` ([`Error::InvalidRails`]). The
+    /// trajectory is one of fractions, so a ramp or a held value follows
+    /// whatever the rails do. A driver with fixed levels ignores the rails.
+    ///
+    /// The driver is an ideal rail-sensing source: the rails set its voltage
+    /// and it draws no current from them.
+    pub fn stamp_on(&self, at_fs: u64, v_dd: f64, v_ss: f64) -> Result<Stamp, Error> {
+        let mut stamp = self.level_stamp_at(at_fs)?;
+        if self.params.levels == Levels::SupplyFraction {
+            if !v_dd.is_finite() || !v_ss.is_finite() || v_dd <= v_ss {
+                return Err(Error::InvalidRails);
+            }
+            stamp.voltage = Threshold::SupplyRelative(stamp.voltage).resolve(v_dd, v_ss);
+        }
+        Ok(stamp)
+    }
+
+    /// The stamp at `at_fs` with its voltage in the unit of the levels.
+    pub(crate) fn level_stamp_at(&self, at_fs: u64) -> Result<Stamp, Error> {
         if at_fs < self.last_input_fs {
             return Err(Error::OutOfOrder);
         }
@@ -229,7 +290,7 @@ impl L2eDriver {
         logic: Logic,
         mut request_breakpoint: impl FnMut(u64),
     ) -> Result<(), Error> {
-        let from = self.stamp_at(at_fs)?;
+        let from = self.level_stamp_at(at_fs)?;
         let target = self.stamp_for(logic)?;
         if target == self.target {
             self.last_input_fs = at_fs;
@@ -264,6 +325,7 @@ mod tests {
 
     fn parameters() -> Parameters {
         Parameters {
+            levels: Levels::Volts,
             v_low: -1.0,
             v_high: 3.0,
             r_out_low: 4.0,
@@ -471,6 +533,72 @@ mod tests {
         assert_eq!(driver.stamp_at(start + 1).unwrap(), stamp(-0.5, 0.28125));
         assert_eq!(driver.stamp_at(u64::MAX).unwrap(), stamp(3.0, 0.5));
         assert_eq!(requests, [start, u64::MAX]);
+    }
+
+    fn relative() -> Parameters {
+        Parameters {
+            levels: Levels::SupplyFraction,
+            v_low: 0.25,
+            v_high: 0.75,
+            ..parameters()
+        }
+    }
+
+    #[test]
+    fn a_relative_driver_resolves_its_ramp_on_the_rails_of_each_sample() {
+        let mut driver = L2eDriver::new(relative()).unwrap();
+        driver.initialize(Logic::Zero).unwrap();
+        assert_eq!(driver.stamp_at(0), Err(Error::RailsRequired));
+        assert_eq!(driver.stamp_on(0, 5.0, 1.0).unwrap(), stamp(2.0, 0.25));
+        assert_eq!(driver.stamp_on(0, 9.0, 1.0).unwrap(), stamp(3.0, 0.25));
+        driver.drive(10, Logic::One, |_| {}).unwrap();
+        // Half way up the ramp: fraction 0.5 of rails that moved since.
+        assert_eq!(driver.stamp_on(14, 6.0, -2.0).unwrap(), stamp(2.0, 0.375));
+        // Released in the ramp: from 0.5 toward the low fraction through r_off.
+        driver.drive(14, Logic::Z, |_| {}).unwrap();
+        assert_eq!(driver.stamp_on(14, 6.0, -2.0).unwrap(), stamp(2.0, 0.375));
+        assert_eq!(driver.stamp_on(16, 9.0, 1.0).unwrap(), stamp(3.0, 1.0e-9));
+    }
+
+    #[test]
+    fn a_relative_driver_rejects_unusable_rails_and_a_fixed_one_ignores_them() {
+        let driver = L2eDriver::new(relative()).unwrap();
+        for (v_dd, v_ss) in [
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (f64::NAN, 0.0),
+            (1.0, f64::NAN),
+            (f64::INFINITY, 0.0),
+            (1.0, f64::NEG_INFINITY),
+        ] {
+            assert_eq!(driver.stamp_on(0, v_dd, v_ss), Err(Error::InvalidRails));
+        }
+        let fixed = L2eDriver::new(parameters()).unwrap();
+        assert_eq!(fixed.stamp_on(0, f64::NAN, f64::NAN), fixed.stamp_at(0));
+    }
+
+    #[test]
+    fn relative_levels_lie_in_the_unit_interval_in_order() {
+        let p = relative();
+        for (name, v_low, v_high) in [
+            ("v_low", -0.1, 0.5),
+            ("v_low", 1.1, 1.2),
+            ("v_high", 0.5, 1.1),
+            ("v_high", 0.5, 0.5),
+            ("v_high", 0.6, 0.5),
+            ("v_high", 0.5, f64::NAN),
+        ] {
+            assert_eq!(
+                L2eDriver::new(Parameters { v_low, v_high, ..p }).unwrap_err(),
+                Error::InvalidParameter(name)
+            );
+        }
+        assert!(L2eDriver::new(Parameters {
+            v_low: 0.0,
+            v_high: 1.0,
+            ..p
+        })
+        .is_ok());
     }
 
     #[test]

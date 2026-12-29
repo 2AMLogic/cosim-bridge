@@ -28,7 +28,8 @@
 //!   `l2e`, `e2l` or `bidir`. An `l2e` profile holds the fields of
 //!   [`l2e::Parameters`] (`v_low`, `v_high`, `r_out_low`, `r_out_high`,
 //!   `r_off`, `c_load`, `t_rise`, `t_fall`, and `x_policy`, which defaults to
-//!   `mid_rail`). An `e2l` profile holds the fields of [`e2l::Parameters`]:
+//!   `mid_rail`). `v_low` and `v_high` each take the forms of a threshold
+//!   below (see "Driver levels"). An `e2l` profile holds the fields of [`e2l::Parameters`]:
 //!   `v_il` and `v_ih`, each a number (a fixed voltage) or a `{ fixed = .. }`
 //!   or `{ supply_relative = .. }` table, plus `t_glitch`, the optional
 //!   `t_x_grace` and the optional `delay`, zero when absent. A `bidir` profile adds a `mode` of `open_drain` or
@@ -41,6 +42,18 @@
 //!   (`e2l` and `bidir`), and is one of the strings `"0"`, `"1"` or `"x"`,
 //!   which every bit of the binding takes; bits that differ need a binding
 //!   each. An absent `power_on` means `x`.
+//!
+//! # Driver levels
+//!
+//! `v_low` and `v_high` of a driver (an `l2e` profile, or the `driver` of a
+//! `bidir` one) are each a number or `{ fixed = .. }` (volts), or
+//! `{ supply_relative = alpha }`, the voltage `VSS + alpha * (VDD - VSS)` of
+//! the rails of the binding's domain at the time it is driven. The two must
+//! be of one kind: a mixed fixed and supply-relative pair is
+//! [`Code::InvalidParameter`] at `v_high`, since its order would depend on
+//! the solved supply (`supply_relative = 0` is `VSS` itself). Each `alpha`
+//! lies in `[0, 1]`, and `v_low` is below `v_high` in either kind, so a
+//! relative pair stays ordered on any rails with `VDD` above `VSS`.
 //!
 //! # Differences of two nodes
 //!
@@ -148,7 +161,7 @@
 
 use crate::connect::bidir::{self, Bidir, Mode};
 use crate::connect::e2l::{self, E2lReceiver, Sample, Threshold};
-use crate::connect::l2e::{self, L2eDriver, XPolicy};
+use crate::connect::l2e::{self, L2eDriver, Levels, XPolicy};
 use crate::connect::Logic;
 use crate::scheduler::Options;
 use serde::ser::{SerializeStruct, Serializer};
@@ -487,9 +500,11 @@ pub enum Profile {
 /// The profile of a logic-to-electrical driver.
 #[derive(Clone, Debug, PartialEq)]
 pub struct L2eProfile {
-    /// Low supply in volts.
+    /// Whether `v_low` and `v_high` are volts or fractions of the supply.
+    pub levels: Levels,
+    /// Low level, in the unit of `levels`.
     pub v_low: f64,
-    /// High supply in volts.
+    /// High level, in the unit of `levels`.
     pub v_high: f64,
     /// Low-state output resistance in ohms.
     pub r_out_low: f64,
@@ -511,6 +526,7 @@ impl L2eProfile {
     /// The driver parameters this profile describes.
     pub fn parameters(&self) -> l2e::Parameters {
         l2e::Parameters {
+            levels: self.levels,
             v_low: self.v_low,
             v_high: self.v_high,
             r_out_low: self.r_out_low,
@@ -978,8 +994,8 @@ struct Builder {
 /// already says; only the rules that need it are skipped.
 #[derive(Clone, Copy)]
 struct DriverNumbers {
-    v_low: Option<f64>,
-    v_high: Option<f64>,
+    v_low: Option<Threshold>,
+    v_high: Option<Threshold>,
     r_out_low: Option<f64>,
     r_out_high: Option<f64>,
     r_off: Option<f64>,
@@ -1351,14 +1367,36 @@ impl Builder {
     }
 
     fn check_driver(&mut self, numbers: &DriverNumbers, path: &str) {
-        if let (Some(v_low), Some(v_high)) = (numbers.v_low, numbers.v_high) {
-            if v_high <= v_low {
-                self.push(
-                    Code::InvalidParameter,
-                    &child(path, "v_high"),
-                    format!("`v_high` ({v_high} V) must be above `v_low` ({v_low} V)"),
-                );
+        for (key, level) in [("v_low", numbers.v_low), ("v_high", numbers.v_high)] {
+            if let Some(Threshold::SupplyRelative(alpha)) = level {
+                if !(0.0..=1.0).contains(&alpha) {
+                    self.push(
+                        Code::InvalidParameter,
+                        &child(path, key),
+                        format!("`{key}` supply fraction {alpha} must lie in [0, 1]"),
+                    );
+                }
             }
+        }
+        let unordered = match (numbers.v_low, numbers.v_high) {
+            (Some(Threshold::Fixed(low)), Some(Threshold::Fixed(high))) if high <= low => Some(
+                format!("`v_high` ({high} V) must be above `v_low` ({low} V)"),
+            ),
+            (Some(Threshold::SupplyRelative(low)), Some(Threshold::SupplyRelative(high)))
+                if high <= low =>
+            {
+                Some(format!(
+                    "`v_high` ({high} of the supply span) must be above `v_low` ({low} of the supply span)"
+                ))
+            }
+            (Some(Threshold::Fixed(_)), Some(Threshold::SupplyRelative(_)))
+            | (Some(Threshold::SupplyRelative(_)), Some(Threshold::Fixed(_))) => Some(
+                "`v_low` and `v_high` must both be fixed or both be supply-relative".to_string(),
+            ),
+            _ => None,
+        };
+        if let Some(message) = unordered {
+            self.push(Code::InvalidParameter, &child(path, "v_high"), message);
         }
         for (key, resistance) in [
             ("r_out_low", numbers.r_out_low),
@@ -1397,8 +1435,12 @@ impl Builder {
     /// valid is checked, whatever is wrong with the other fields.
     fn driver(&mut self, table: &Table, path: &str) -> Option<L2eProfile> {
         let numbers = DriverNumbers {
-            v_low: self.req_number(table, path, "v_low"),
-            v_high: self.req_number(table, path, "v_high"),
+            v_low: self
+                .required(table, path, "v_low")
+                .and_then(|value| self.threshold(value, &child(path, "v_low"))),
+            v_high: self
+                .required(table, path, "v_high")
+                .and_then(|value| self.threshold(value, &child(path, "v_high"))),
             r_out_low: self.req_resistance(table, path, "r_out_low"),
             r_out_high: self.req_resistance(table, path, "r_out_high"),
             r_off: self.req_resistance(table, path, "r_off"),
@@ -1411,9 +1453,17 @@ impl Builder {
             Some(value) => self.enumerated(value, &child(path, "x_policy"), "x_policy", &POLICIES),
         };
         self.check_driver(&numbers, path);
+        let (levels, v_low, v_high) = match (numbers.v_low?, numbers.v_high?) {
+            (Threshold::Fixed(low), Threshold::Fixed(high)) => (Levels::Volts, low, high),
+            (Threshold::SupplyRelative(low), Threshold::SupplyRelative(high)) => {
+                (Levels::SupplyFraction, low, high)
+            }
+            _ => return None,
+        };
         let profile = L2eProfile {
-            v_low: numbers.v_low?,
-            v_high: numbers.v_high?,
+            levels,
+            v_low,
+            v_high,
             r_out_low: numbers.r_out_low?,
             r_out_high: numbers.r_out_high?,
             r_off: numbers.r_off?,
@@ -2418,6 +2468,7 @@ mod tests {
 
     fn driver() -> L2eProfile {
         L2eProfile {
+            levels: Levels::Volts,
             v_low: 0.0,
             v_high: 1.2,
             r_out_low: 50.0,
@@ -2435,8 +2486,8 @@ mod tests {
     fn driver_accepted(profile: &L2eProfile) -> bool {
         let mut builder = Builder::new();
         let numbers = DriverNumbers {
-            v_low: Some(profile.v_low),
-            v_high: Some(profile.v_high),
+            v_low: Some(Threshold::Fixed(profile.v_low)),
+            v_high: Some(Threshold::Fixed(profile.v_high)),
             r_out_low: Some(profile.r_out_low),
             r_out_high: Some(profile.r_out_high),
             r_off: Some(profile.r_off),

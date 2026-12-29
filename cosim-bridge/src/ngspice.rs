@@ -192,8 +192,9 @@
 //! directives.
 //!
 //! Manifest drivers support ramps, load capacitance and every `x_policy`.
-//! Their `v_low` and `v_high` are fixed profile values. Receivers support
-//! fixed and supply-relative thresholds, reference nodes and timers.
+//! Their `v_low` and `v_high` are fixed or follow the rails (below).
+//! Receivers support fixed and supply-relative thresholds, reference nodes
+//! and timers.
 //! A bidirectional pin's drive follows its digital intent. An open-drain
 //! `1` releases the node through `r_off`. Each pin reads the solved node
 //! voltage, including the contributions of its peers and the external
@@ -237,6 +238,27 @@
 //! committed tick, as of a very short ramp or after a landing just before
 //! it, fails the advance with [`Error::IntervalTooShort`] and is never
 //! skipped or taken late. A maximum step of 5 ps or less rules that out.
+//!
+//! # Supply-relative drivers
+//!
+//! A driver with supply-relative `v_low` and `v_high` is always the
+//! behavioural source of a driver with ramps, whatever its ramp times. Its
+//! controls `s`, `g` and `j` hold fractions of the supply where a fixed
+//! driver holds volts, and its current is
+//! `g (v(node) - v(vss) - s (v(vdd) - v(vss))) - j (v(vdd) - v(vss))`, so
+//! the child solves it on the rails of its own domain at the operating point
+//! and at every time point, through any waveform of theirs.
+//!
+//! The source is ideal and only senses the rails: its current returns to
+//! ground, none is drawn from `vdd_net` or returned to `vss_net`. A run
+//! therefore says nothing about how the outputs load the supply, or about
+//! current backfed into a collapsing rail.
+//!
+//! The rail nets are sample columns, as a relative receiver's are. One that
+//! no card of the circuit names fails at the initialisation with
+//! [`Error::UnknownNode`]. Every point of an advance is read, and one at
+//! which `v_dd` is not above `v_ss`, or either is not finite, fails with
+//! [`Error::InvalidRails`] naming the driver's binding.
 //!
 //! # Moving inputs and thresholds
 //!
@@ -294,7 +316,7 @@
 
 use crate::boundary::{Boundary, Signal, Stamps, Supply};
 use crate::connect::e2l::{self, resolve_thresholds, Threshold};
-use crate::connect::l2e::{Stamp, XPolicy};
+use crate::connect::l2e::{Levels, Stamp, XPolicy};
 use crate::connect::Logic;
 use crate::manifest::{Binding, E2lProfile, L2eProfile, Manifest, Profile};
 use crate::scheduler::{commit_tick, AnalogEngine, AnalogResult, AnalogStep, Crossing};
@@ -453,7 +475,8 @@ pub enum Error {
         /// What it asks for.
         setting: &'static str,
     },
-    /// The solved rails of a receiver with a supply-relative threshold do
+    /// The solved rails of a receiver with a supply-relative threshold, or of
+    /// a driver with supply-relative levels, do
     /// not satisfy `v_dd > v_ss`.
     InvalidRails {
         /// The binding, by its index in the manifest's document order.
@@ -876,6 +899,17 @@ struct Pin {
     /// The load capacitance in farads, zero for none.
     c_load: f64,
     source: PinSource,
+    /// `Some` where the levels are fractions of the supply.
+    rails: Option<DriverRails>,
+}
+
+/// The sample columns of the rails a supply-relative driver follows.
+#[derive(Clone, Copy)]
+struct DriverRails {
+    vdd: usize,
+    vss: usize,
+    /// The binding, by its index in the manifest's document order.
+    binding: usize,
 }
 
 /// The elements of a generated driver, and what was last applied to them.
@@ -890,9 +924,17 @@ enum PinSource {
 }
 
 impl Pin {
-    fn new(index: usize, stamp_index: usize, binding: usize, profile: &L2eProfile) -> Self {
-        let ramps = profile.t_rise_fs > 0 || profile.t_fall_fs > 0;
+    fn new(
+        index: usize,
+        stamp_index: usize,
+        binding: usize,
+        profile: &L2eProfile,
+        rails: Option<DriverRails>,
+    ) -> Self {
+        // Only the behavioural source can follow the rails.
+        let ramps = rails.is_some() || profile.t_rise_fs > 0 || profile.t_fall_fs > 0;
         Self {
+            rails,
             index,
             stamp_index,
             fault_binding: (profile.x_policy == XPolicy::Fault).then_some(binding),
@@ -943,7 +985,7 @@ impl Pin {
     /// The element lines of the driver on `node`: the Z stamp at 0 V behind
     /// [`OFF_RESISTANCE_OHM`] until the first initialisation sets the stamp,
     /// which it does before the first solve.
-    fn deck(&self, node: &str) -> String {
+    fn deck(&self, node: &str, columns: &[String]) -> String {
         let index = self.index;
         let mut deck = match self.source {
             PinSource::Step(_) => format!(
@@ -959,10 +1001,21 @@ impl Pin {
                          PWL(0 {value:.17e} 1 {value:.17e})\n"
                     ));
                 }
-                deck.push_str(&format!(
-                    "Bcb{index} {node} 0 \
-                     I=v(cbn{index}g)*(v({node})-v(cbn{index}s))-v(cbn{index}j)\n"
-                ));
+                let current = match self.rails {
+                    None => format!("v(cbn{index}g)*(v({node})-v(cbn{index}s))-v(cbn{index}j)"),
+                    Some(rails) => {
+                        let volts = |column: usize| match columns[column].as_str() {
+                            "0" => "0".to_owned(),
+                            name => format!("v({name})"),
+                        };
+                        let (vdd, vss) = (volts(rails.vdd), volts(rails.vss));
+                        format!(
+                            "v(cbn{index}g)*(v({node})-{vss}-v(cbn{index}s)*({vdd}-{vss}))\
+                             -v(cbn{index}j)*({vdd}-{vss})"
+                        )
+                    }
+                };
+                deck.push_str(&format!("Bcb{index} {node} 0 I={current}\n"));
                 deck
             }
         };
@@ -1177,6 +1230,11 @@ pub struct NgspiceEngine {
     /// The first corner after tick zero of each netlist `PWL` or `PULSE`
     /// source, in femtoseconds, ascending (module docs, limits).
     corners_fs: Vec<f64>,
+    /// The element and the other fields of each card of the loaded circuit's
+    /// listing, held while the engine is built.
+    circuit_nodes: Vec<(String, Vec<String>)>,
+    /// A rail of a supply-relative driver that the circuit does not have.
+    missing_rail: Option<String>,
     /// Whether the run the child stands at the end of armed the corners.
     leg_corners: bool,
     /// Columns of the sample: watched nodes, then compared nodes not watched.
@@ -1373,24 +1431,6 @@ impl NgspiceEngine {
                 });
             }
         }
-        // The boundary groups stamps by analog node in output-vector order.
-        let mut drivers_per_node = vec![0; nodes.len()];
-        let mut pins = Vec::with_capacity(outputs.len());
-        for (index, signal) in outputs.iter().enumerate() {
-            let (binding, profile) = binding_profile(manifest, signal)?;
-            let driver = match profile {
-                Profile::L2e(driver) => driver,
-                Profile::Bidir(pin) => &pin.driver,
-                Profile::E2l(_) => {
-                    return Err(Error::InvalidParameter {
-                        parameter: "manifest",
-                    })
-                }
-            };
-            let count = &mut drivers_per_node[signal.node];
-            pins.push(Pin::new(index, *count, binding, driver));
-            *count += 1;
-        }
         let supplies = manifest
             .supply_domains
             .iter()
@@ -1405,6 +1445,36 @@ impl NgspiceEngine {
             .collect::<Vec<_>>();
         // Rail nets the node list does not name, as the manifest spells them.
         let mut rails: Vec<&str> = Vec::new();
+        // The boundary groups stamps by analog node in output-vector order.
+        let mut drivers_per_node = vec![0; nodes.len()];
+        let mut pins = Vec::with_capacity(outputs.len());
+        for (index, signal) in outputs.iter().enumerate() {
+            let (binding, profile) = binding_profile(manifest, signal)?;
+            let driver = match profile {
+                Profile::L2e(driver) => driver,
+                Profile::Bidir(pin) => &pin.driver,
+                Profile::E2l(_) => {
+                    return Err(Error::InvalidParameter {
+                        parameter: "manifest",
+                    })
+                }
+            };
+            let driver_rails = match driver.levels {
+                Levels::Volts => None,
+                Levels::SupplyFraction => {
+                    let domain = &manifest.supply_domains[signal.supply_domain];
+                    let mut column = |net| rail_column(net, &mut columns, &mut rails);
+                    Some(DriverRails {
+                        vdd: column(&domain.vdd_net)?,
+                        vss: column(&domain.vss_net)?,
+                        binding,
+                    })
+                }
+            };
+            let count = &mut drivers_per_node[signal.node];
+            pins.push(Pin::new(index, *count, binding, driver, driver_rails));
+            *count += 1;
+        }
         let mut comparators = Vec::with_capacity(inputs.len());
         for (input, signal) in inputs.iter().enumerate() {
             let (binding, profile) = binding_profile(manifest, signal)?;
@@ -1465,9 +1535,23 @@ impl NgspiceEngine {
         let generated = pins
             .iter()
             .zip(outputs)
-            .map(|(pin, signal)| pin.deck(&columns[signal.node]))
+            .map(|(pin, signal)| pin.deck(&columns[signal.node], &columns))
             .collect::<String>();
-        Self::start(
+        // A rail only a generated source names would be created floating by
+        // that source, so look for each among the circuit's own cards.
+        let sensed: Vec<String> = pins
+            .iter()
+            .filter_map(|pin| pin.rails)
+            .flat_map(|rails| [rails.vdd, rails.vss])
+            .map(|column| columns[column].clone())
+            .filter(|name| name != "0")
+            .collect();
+        let generated_elements: Vec<String> = pins
+            .iter()
+            .flat_map(Pin::elements)
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        let mut engine = Self::start(
             program,
             checked_deck.as_deref().unwrap_or(netlist),
             &generated,
@@ -1480,7 +1564,14 @@ impl NgspiceEngine {
             comparators,
             columns,
             options,
-        )
+        )?;
+        engine.missing_rail = sensed.into_iter().find(|rail| {
+            !engine.circuit_nodes.iter().any(|(element, fields)| {
+                !generated_elements.contains(element) && fields.contains(rail)
+            })
+        });
+        engine.circuit_nodes = Vec::new();
+        Ok(engine)
     }
 
     /// Start the child on `netlist`, followed by `generated` and the
@@ -1541,6 +1632,8 @@ impl NgspiceEngine {
             drive,
             comparators,
             corners_fs: Vec::new(),
+            circuit_nodes: Vec::new(),
+            missing_rail: None,
             leg_corners: true,
             columns,
             now_fs: 0,
@@ -1642,6 +1735,10 @@ impl NgspiceEngine {
         batch.push_str("listing expand\n");
         let listing = self.exchange(&batch)?;
         self.corners_fs = first_corners(&listing, self.options.max_step_fs, self.options.stop_fs);
+        self.circuit_nodes = listing
+            .iter()
+            .filter_map(|line| card_fields(line))
+            .collect();
         Ok(())
     }
 
@@ -2073,6 +2170,35 @@ impl NgspiceEngine {
         classify(diagnosis.unwrap_or_else(|| "no output".to_owned()))
     }
 
+    /// Whether some driver follows its rails.
+    fn has_driver_rails(&self) -> bool {
+        matches!(&self.drive, Coupling::Bits(drive) if drive.pins.iter().any(|p| p.rails.is_some()))
+    }
+
+    /// Report the first supply-relative driver whose rails at `point` are
+    /// unusable.
+    fn check_driver_rails(&self, point: &Point) -> Result<(), Error> {
+        let Coupling::Bits(drive) = &self.drive else {
+            return Ok(());
+        };
+        for (pin, signal) in drive.pins.iter().zip(drive.boundary.outputs()) {
+            let Some(rails) = pin.rails else {
+                continue;
+            };
+            let (v_dd, v_ss) = (point.volts[rails.vdd], point.volts[rails.vss]);
+            if !v_dd.is_finite() || !v_ss.is_finite() || v_dd <= v_ss {
+                return Err(Error::InvalidRails {
+                    binding: rails.binding,
+                    port: signal.port.clone(),
+                    at_fs: point.tick_fs(),
+                    v_dd: format!("{v_dd:e}"),
+                    v_ss: format!("{v_ss:e}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Comparator `index` as `point` has it, and the voltage it watches
     /// there: the node less its reference, against thresholds resolved from
     /// the rails of the point.
@@ -2209,6 +2335,7 @@ impl NgspiceEngine {
         tick_fs: u64,
         crossings: &[(usize, Logic)],
     ) -> Result<AnalogStep, Error> {
+        self.check_driver_rails(&point)?;
         for &(index, level) in crossings {
             let (state, volts) = self.view(index, &point)?;
             // The solution can be further on than the threshold located.
@@ -2294,7 +2421,10 @@ impl NgspiceEngine {
         // run past it (module docs, limits). Its points up to the first one
         // past the horizon still show what was crossed on the way.
         let passed = points.last().is_some_and(|last| last.tick_fs() > until_fs);
-        if moving || passed {
+        // Rails can collapse and recover within an interval, so a driver
+        // that follows them has every point inspected too.
+        let whole = moving || passed || self.has_driver_rails();
+        if whole {
             points = self.points_back_to(through_start)?;
         }
         if let Some(beyond) = points.iter().position(|point| point.tick_fs() > until_fs) {
@@ -2305,8 +2435,11 @@ impl NgspiceEngine {
         };
         for (i, point) in points.iter().enumerate() {
             let standing = !passed && i + 1 == points.len();
-            if !standing && (!(moving || passed) || through_start(point)) {
+            if !standing && (!whole || through_start(point)) {
                 continue;
+            }
+            if point.tick_fs() <= until_fs {
+                self.check_driver_rails(point)?;
             }
             let reached = self.reached(point)?;
             if !reached.is_empty() {
@@ -2842,6 +2975,18 @@ fn reserved_reference<'a>(
     None
 }
 
+/// The element name and the remaining fields of a card of `listing expand`,
+/// in lower case.
+fn card_fields(line: &str) -> Option<(String, Vec<String>)> {
+    let (number, card) = line.split_once(" : ")?;
+    number.trim().parse::<u64>().ok()?;
+    let mut fields = card
+        .split(|c: char| c.is_whitespace() || "(),=[]{}'\"+-*/".contains(c))
+        .filter(|field| !field.is_empty())
+        .map(str::to_ascii_lowercase);
+    Some((fields.next()?, fields.collect()))
+}
+
 /// The first corner after tick zero of each independent `PWL` or `PULSE`
 /// source in the child's `listing expand`, in femtoseconds, ascending and
 /// distinct. `tstep_fs` and `tstop_fs` are the analysis line's, which a
@@ -3041,6 +3186,12 @@ impl AnalogProbe for NgspiceEngine {
 impl NgspiceEngine {
     /// [`AnalogEngine::initialize`] with its failure typed.
     pub fn try_initialize(&mut self, outputs: &[Logic]) -> Result<(), Error> {
+        if let Some(node) = self.missing_rail.clone() {
+            return Err(Error::UnknownNode {
+                context: "no card of the circuit names this supply rail".to_owned(),
+                node,
+            });
+        }
         let alters = self.drive.initialize(outputs)?;
         let since = *self.error_lines.lock().expect("error count");
         self.exchange(&format!(
@@ -3061,6 +3212,7 @@ impl NgspiceEngine {
             });
         }
         // Invalid rails are reported before the boundary sees them.
+        self.check_driver_rails(&point)?;
         let views = (0..self.comparators.len())
             .map(|index| self.view(index, &point))
             .collect::<Result<Vec<_>, _>>()?;
@@ -3168,10 +3320,11 @@ impl Coupling {
             }),
             Self::Bits(drive) => {
                 drive.check_faults(outputs)?;
-                let stamps = drive
+                drive
                     .boundary
-                    .initialize_outputs(outputs)
+                    .initialize_drivers(outputs)
                     .map_err(BitsDrive::refused)?;
+                let stamps = drive.boundary.level_stamps(0).map_err(BitsDrive::refused)?;
                 drive.changes(&stamps, 0, true)
             }
         }
@@ -3194,14 +3347,18 @@ impl Coupling {
             }
             Self::Bits(drive) => {
                 drive.check_faults(outputs)?;
-                let driven = drive
+                drive
                     .boundary
-                    .apply_outputs(at_fs, outputs)
+                    .drive_outputs(at_fs, outputs)
+                    .map_err(BitsDrive::refused)?;
+                let stamps = drive
+                    .boundary
+                    .level_stamps(at_fs)
                     .map_err(BitsDrive::refused)?;
                 // The requested breakpoints are not used: ramp ends are
                 // taken from the drivers, so an interrupted ramp's is
                 // dropped.
-                drive.changes(&driven.stamps, at_fs, false)
+                drive.changes(&stamps, at_fs, false)
             }
         }
     }

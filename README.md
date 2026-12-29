@@ -69,6 +69,105 @@ To adapt it, copy the files in
 | `manifest.toml` | which port meets which node, the drivers and receivers, the grid and stop time |
 | `main.rs` | binding, both engines, the coordinator, the trace bundle and the check |
 
+## Command-line runner
+
+From the workspace root, validate a partition manifest or run the oscillator
+through both simulators with the native binary.
+
+```sh
+cargo build --bin cosim-bridge
+example=cosim-bridge/examples/relaxation_oscillator
+target/debug/cosim-bridge check "$example/manifest.toml"
+target/debug/cosim-bridge run "$example/manifest.toml" \
+    --inventory "$example/inventory.json" --top oscillator \
+    --verilog "$example/oscillator.v" --spice "$example/plant.cir" \
+    --out target/oscillator --max-step-fs 5000
+```
+
+Both commands select the parser by the UTF-8 manifest's `.toml` or `.json`
+extension. `check` validates syntax and electrical rules using only the
+manifest. For `run`, supply one `--verilog` per source in compilation order.
+The runner resolves relative paths from the working directory.
+
+### Binding and timing
+
+Supply the top module's ports and the plant's nodes independently of the
+manifest. The [example inventory](cosim-bridge/examples/relaxation_oscillator/inventory.json)
+shows how to supply the two ordered arrays in JSON.
+
+- `ports` contains objects with `name`, `direction` (`input`, `output` or
+  `inout`, from the design's point of view) and positive integer `width`.
+  Give every input and every port the manifest may bind. Use bare port names
+  or names qualified with the generated instance `dut`.
+- `nodes` contains SPICE node names as strings. They supply the binder's
+  indices and the nodes the analog adapter observes.
+
+The binder checks names, directions, slices and widths against this inventory,
+and reports unbound inputs. Icarus elaborates the named top and bound port
+connections, and ngspice reads the resulting circuit's node voltages. The
+accuracy of the inventory depends on its author. For example, a generated
+driver can itself introduce a node misspelled in both the manifest and the
+inventory.
+
+Manifest times are multiples of `timescale`, converted to integer femtoseconds.
+The coordinator and ngspice use the same `stop_time`. A clean Verilog finish
+at a settled tick can end a run earlier. Icarus polls at the manifest's
+`precision`. The maximum ngspice transient step defaults to the same interval.
+Override it with `--max-step-fs N` in positive integer femtoseconds. The
+Icarus adapter allows 30 seconds for compilation and 30 seconds per exchange.
+The ngspice exchange timeout is 60 seconds, with 5 seconds for shutdown after
+a successful run. Programs are resolved on `PATH` as `iverilog`, `vvp`,
+`ngspice` and `cc` (or the executable named by `CC`).
+
+The current Icarus adapter requires a bound output and reports output changes
+between polling ticks. It runs an `inout` port bound with `direction =
+"bidir"` when each bit of its net has at most one driver, of default strength,
+and refuses other `inout` nets. The ngspice adapter owns the transient
+analysis, so a deck may not hold its own analysis or control block, or use
+names reserved for generated sources.
+
+A deck may use `.include FILE` and `.lib FILE SECTION`. A relative path in the
+`--spice` deck is resolved from that deck's directory, and one in an included
+file from that file's directory, whatever the working directory. The
+[Icarus](cosim-bridge/src/iverilog.rs) and
+[ngspice](cosim-bridge/src/ngspice.rs) module docs detail the limits.
+
+### Reports and exit status
+
+On **exit 0**, stdout contains one JSON line with `schema` equal to
+`cosim-bridge/cli/1`, `status` equal to `ok`, and `command` equal to
+`check` or `run`. A successful `run` publishes `trace.vcd`, `trace.raw` and
+`summary.json` in `--out` and includes these fields on stdout.
+
+| Field | Meaning |
+| --- | --- |
+| `commits`, `crossings`, `initial_solves` | Number of committed advances, commits at comparator crossings, and solves at tick zero |
+| `step_count`, `breakpoint_count` | Analog advances that moved time and were kept, and distinct breakpoint ticks requested |
+| `change_count` | Digital VCD changes after the initial values |
+| `final_fs`, `stop_reason` | Final tick in femtoseconds and either `stop_tick` or `design_finished` |
+
+On **exit 1**, stdout contains the same `schema`, `status` equal to `error`,
+and a `diagnostics` array. Each entry has a stable `code`, a `path` (empty
+for a whole-document or simulator failure), and a human-readable `message`.
+Manifest and binding errors are sorted and deduplicated before applying
+`max_diagnostics` (100). `total` includes all distinct findings, and
+`truncated` is true when the list omits entries. A setup, simulation or trace
+failure has one diagnostic. Examples include `unknown_port`, `unknown_node`,
+`ngspice_unsupported_deck_line`, `ngspice_convergence` and `vvp_exited`.
+A failed simulation publishes no files.
+
+Each diagnostic path and message is capped at 1,024 UTF-8 bytes before JSON
+escaping, including a trailing `…` when shortened. Raw compiler or simulator
+transcripts, which can contain temporary paths or solver timings, appear only
+on stderr. The CLI keeps the last 1,024 UTF-8 bytes of the diagnostic,
+including a leading `…` when shortened, then writes a newline.
+This keeps stdout repeatable even for a noisy child.
+
+On **exit 2**, invocation and file I/O errors (including reading a source or
+an included SPICE file, using the temporary directory for Icarus, or writing
+the bundle) give a diagnostic on stderr. Run `cosim-bridge --help`
+for the command syntax.
+
 ## Why build this
 
 Mixed-signal blocks — PLLs, SAR and sigma-delta ADCs, USB/Ethernet/SerDes PHYs, switched-mode power converters, and digitally calibrated analog loops — fail most often at the digital/analog boundary (polarity inversions, register-map scaling, startup deadlocks, clock-domain handshakes). `cosim-bridge` provides a deterministic Rust time-synchronization kernel and parameterized connect modules (`L2E`, `E2L`, bidirectional Thevenin) without hand-stitched ad-hoc testbenches.

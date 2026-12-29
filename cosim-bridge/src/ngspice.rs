@@ -1188,6 +1188,7 @@ pub struct NgspiceEngine {
     fresh: Vec<Sample>,
     sentinel: u64,
     statistics: Statistics,
+    failure: Option<Error>,
 }
 
 impl fmt::Debug for NgspiceEngine {
@@ -1548,6 +1549,7 @@ impl NgspiceEngine {
             fresh: Vec::new(),
             sentinel: 0,
             statistics: Statistics::default(),
+            failure: None,
         };
         engine
             .load(netlist, generated)
@@ -1555,6 +1557,18 @@ impl NgspiceEngine {
                 let _ = engine.close(Duration::from_secs(1));
             })
             .map(|()| engine)
+    }
+
+    /// The typed failure of the last failed `AnalogEngine` operation. The
+    /// coordinator receives its text through `AnalogResult`.
+    pub fn take_failure(&mut self) -> Option<Error> {
+        self.failure.take()
+    }
+
+    fn record_failure(&mut self, error: Error) -> String {
+        let diagnosis = error.to_string();
+        self.failure = Some(error);
+        diagnosis
     }
 
     /// The counters of the run so far.
@@ -3370,19 +3384,19 @@ impl AnalogEngine for NgspiceEngine {
 
     fn initialize(&mut self, outputs: &[Logic]) -> AnalogResult<()> {
         self.try_initialize(outputs)
-            .map_err(|error| error.to_string())
+            .map_err(|error| self.record_failure(error))
     }
 
     fn advance(&mut self, from_fs: u64, until_fs: u64) -> AnalogResult<AnalogStep> {
         self.try_advance(from_fs, until_fs)
-            .map_err(|error| error.to_string())
+            .map_err(|error| self.record_failure(error))
     }
 
     fn add_breakpoint(&mut self, _at_fs: u64) {}
 
     fn apply_outputs(&mut self, at_fs: u64, outputs: &[Logic]) -> AnalogResult<()> {
         self.try_apply_outputs(at_fs, outputs)
-            .map_err(|error| error.to_string())
+            .map_err(|error| self.record_failure(error))
     }
 
     fn comparator_levels(&self) -> Vec<Logic> {

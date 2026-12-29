@@ -89,7 +89,8 @@ use std::fmt;
 
 /// A digital port of the design, as the digital engine exposes it on the
 /// boundary. Give [`Boundary::bind`] one for every port a binding may name.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Port {
     /// The name bindings refer to, in the engine's hierarchical-name syntax.
     pub name: String,
@@ -101,7 +102,8 @@ pub struct Port {
 
 /// Which way the design uses a digital port, and so which bindings may
 /// claim it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum PortDirection {
     /// The design reads the port and never drives it: an `e2l` binding
     /// claims it.

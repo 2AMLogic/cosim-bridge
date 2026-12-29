@@ -1,0 +1,7 @@
+{
+  "ports": [
+    {"name": "sense", "direction": "input", "width": 1},
+    {"name": "drive", "direction": "output", "width": 1}
+  ],
+  "nodes": ["pin", "cap"]
+}

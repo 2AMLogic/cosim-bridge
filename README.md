@@ -134,6 +134,10 @@ file from that file's directory, whatever the working directory. The
 [Icarus](cosim-bridge/src/iverilog.rs) and
 [ngspice](cosim-bridge/src/ngspice.rs) module docs detail the limits.
 
+For a foundry model library, see the opt-in
+[SKY130 example](cosim-bridge/examples/sky130_relaxation/README.md), which also
+shows how to set the ngspice compatibility mode such a library needs.
+
 ### Supply-relative driver levels
 
 A driver's `v_low` and `v_high` (an `l2e` profile, or the `driver` of a

@@ -127,16 +127,17 @@
 //!
 //! [`NgspiceEngine::from_manifest`] binds the other way round: the outputs
 //! are not a code into one source but the bits of a [`Boundary`] bound from
-//! a [`Manifest`], and every `l2e` bit drives its node as a Thevenin source
-//! of its own. Its voltage and resistance follow the
+//! a [`Manifest`], and every `l2e` or `bidir` bit drives its node as a
+//! Thevenin source of its own. Its voltage and resistance follow the
 //! [`Stamp`](crate::connect::l2e::Stamp) the connect module gives for `0`,
 //! `1`, `x` and `z`: `0` and `1` through the driven resistances, `z` as
 //! `v_low` through the finite `r_off`, and `x` by the profile's policy,
 //! the midpoint of the driven stamps, the stamp that stands, or a typed
 //! fault. Two bits on one node both contribute, as the parallel sources
-//! they are. Every `e2l` bit is a comparator on its node, less its
-//! reference node where it has one, with the thresholds of its profile
-//! (module docs, moving inputs and thresholds) and the receiver's region rule
+//! they are. Every `e2l` or `bidir` bit has a comparator on its node. An
+//! `e2l` binding can name a reference node to subtract. The comparator
+//! uses the thresholds of its profile (module docs, moving inputs and
+//! thresholds) and the receiver's region rule
 //! ([`e2l`](crate::connect::e2l)): a comparator, whose thresholds are one,
 //! reads low at equality and rises only strictly above it, where the
 //! [`Comparator`] of the `Drive` path gives equality to the high side.
@@ -160,10 +161,12 @@
 //! Manifest drivers support ramps, load capacitance and every `x_policy`.
 //! Their `v_low` and `v_high` are fixed profile values. Receivers support
 //! fixed and supply-relative thresholds, reference nodes and timers.
-//! A `bidir` binding returns [`Error::UnsupportedBinding`] before the child
-//! starts, naming the binding and the setting. Under the fault policy, an
-//! `x` at initialisation or a later update returns [`Error::UnknownLogic`]
-//! naming the binding before any stamp in that batch is applied.
+//! A bidirectional pin's drive follows its digital intent. An open-drain
+//! `1` releases the node through `r_off`. Each pin reads the solved node
+//! voltage, including the contributions of its peers and the external
+//! circuit. Under the fault policy, an `x` at initialisation or a later
+//! update returns [`Error::UnknownLogic`] naming the binding before any
+//! stamp in that batch is applied.
 //!
 //! The node list given to [`Boundary::bind`](crate::boundary::Boundary::bind)
 //! is given again to the engine and must be the same list in the same
@@ -792,9 +795,6 @@ struct BitsDrive {
     supplies: Vec<Supply>,
     /// One per output-vector index, in its order.
     pins: Vec<Pin>,
-    /// For each output-vector index, the binding driving it under the
-    /// fault policy, by its index in the manifest.
-    faults: Vec<Option<usize>>,
 }
 
 /// The generated driver of one output bit.
@@ -803,6 +803,8 @@ struct Pin {
     index: usize,
     /// This driver's index among the stamps on its bound node.
     stamp_index: usize,
+    /// Manifest binding to report if an X would fault this driver.
+    fault_binding: Option<usize>,
     /// The load capacitance in farads, zero for none.
     c_load: f64,
     source: PinSource,
@@ -820,12 +822,13 @@ enum PinSource {
 }
 
 impl Pin {
-    fn new(index: usize, stamp_index: usize, profile: Option<&L2eProfile>) -> Self {
-        let ramps = profile.is_some_and(|profile| profile.t_rise_fs > 0 || profile.t_fall_fs > 0);
+    fn new(index: usize, stamp_index: usize, binding: usize, profile: &L2eProfile) -> Self {
+        let ramps = profile.t_rise_fs > 0 || profile.t_fall_fs > 0;
         Self {
             index,
             stamp_index,
-            c_load: profile.map_or(0.0, |profile| profile.c_load),
+            fault_binding: (profile.x_policy == XPolicy::Fault).then_some(binding),
+            c_load: profile.c_load,
             source: match ramps {
                 true => PinSource::Ramp(None),
                 false => PinSource::Step(None),
@@ -1220,8 +1223,9 @@ impl NgspiceEngine {
 
     /// Start `program` on `netlist` with the outputs and inputs of a bound
     /// manifest: [`Self::spawn`]'s child and landing, with the boundary's
-    /// drivers as one Thevenin source per `l2e` bit and its receivers as
-    /// the comparators (module docs, the manifest path).
+    /// drivers as one Thevenin source per output bit and its receivers as
+    /// the comparators. A `bidir` bit drives and senses the same node
+    /// (module docs, the manifest path).
     ///
     /// `boundary` is `manifest` bound with `nodes`, the same list in the
     /// same order, as [`Boundary::bind`](crate::boundary::Boundary::bind)
@@ -1231,9 +1235,8 @@ impl NgspiceEngine {
     /// them is a further column (module docs, moving inputs and thresholds).
     /// When the adapter generates drivers, it takes a
     /// self-contained netlist and reserves its generated top-level names.
-    /// Unsupported bindings return [`Error::UnsupportedBinding`] before
-    /// the child starts. The nodes are checked against the circuit at the
-    /// first initialisation, as on the other path.
+    /// The nodes are checked against the circuit at the first initialisation,
+    /// as on the other path.
     pub fn from_manifest(
         program: &str,
         netlist: &str,
@@ -1246,19 +1249,14 @@ impl NgspiceEngine {
         if !nodes.iter().all(|node| is_name(node.as_ref())) {
             return Err(Error::InvalidParameter { parameter: "nodes" });
         }
-        for (index, binding) in manifest.bindings.iter().enumerate() {
-            let Some(profile) = manifest.profiles.get(&binding.profile) else {
-                return Err(Error::InvalidParameter {
-                    parameter: "manifest",
-                });
-            };
-            if matches!(profile, Profile::Bidir(_)) {
-                return Err(Error::UnsupportedBinding {
-                    binding: index,
-                    port: binding.digital_port.clone(),
-                    setting: "a `bidir` binding",
-                });
-            }
+        if manifest
+            .bindings
+            .iter()
+            .any(|binding| !manifest.profiles.contains_key(&binding.profile))
+        {
+            return Err(Error::InvalidParameter {
+                parameter: "manifest",
+            });
         }
         let outputs = boundary.outputs();
         let inputs = boundary.inputs();
@@ -1274,24 +1272,22 @@ impl NgspiceEngine {
         }
         // The boundary groups stamps by analog node in output-vector order.
         let mut drivers_per_node = vec![0; nodes.len()];
-        let pins: Vec<Pin> = outputs
-            .iter()
-            .enumerate()
-            .map(|(index, signal)| {
-                let count = &mut drivers_per_node[signal.node];
-                let profile = manifest
-                    .bindings
-                    .iter()
-                    .filter(|binding| claims(binding, &signal.port, signal.bit))
-                    .find_map(|binding| match manifest.profiles.get(&binding.profile) {
-                        Some(Profile::L2e(profile)) => Some(profile),
-                        _ => None,
-                    });
-                let pin = Pin::new(index, *count, profile);
-                *count += 1;
-                pin
-            })
-            .collect();
+        let mut pins = Vec::with_capacity(outputs.len());
+        for (index, signal) in outputs.iter().enumerate() {
+            let (binding, profile) = binding_profile(manifest, signal)?;
+            let driver = match profile {
+                Profile::L2e(driver) => driver,
+                Profile::Bidir(pin) => &pin.driver,
+                Profile::E2l(_) => {
+                    return Err(Error::InvalidParameter {
+                        parameter: "manifest",
+                    })
+                }
+            };
+            let count = &mut drivers_per_node[signal.node];
+            pins.push(Pin::new(index, *count, binding, driver));
+            *count += 1;
+        }
         let supplies = manifest
             .supply_domains
             .iter()
@@ -1308,10 +1304,15 @@ impl NgspiceEngine {
         let mut rails: Vec<&str> = Vec::new();
         let mut comparators = Vec::with_capacity(inputs.len());
         for (input, signal) in inputs.iter().enumerate() {
-            let Some((binding, profile)) = receiver_of(manifest, signal) else {
-                return Err(Error::InvalidParameter {
-                    parameter: "manifest",
-                });
+            let (binding, profile) = binding_profile(manifest, signal)?;
+            let profile = match profile {
+                Profile::E2l(receiver) => receiver,
+                Profile::Bidir(pin) => &pin.receiver,
+                Profile::L2e(_) => {
+                    return Err(Error::InvalidParameter {
+                        parameter: "manifest",
+                    })
+                }
             };
             let supply_relative = |threshold| matches!(threshold, Threshold::SupplyRelative(_));
             let relative = if supply_relative(profile.v_il) || supply_relative(profile.v_ih) {
@@ -1358,23 +1359,6 @@ impl NgspiceEngine {
         let checked_deck = (!pins.is_empty())
             .then(|| manifest_deck(netlist, &pins, &named))
             .transpose()?;
-        let faults: Vec<Option<usize>> = outputs
-            .iter()
-            .map(|signal| {
-                manifest
-                    .bindings
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, binding)| claims(binding, &signal.port, signal.bit))
-                    .find_map(|(index, binding)| {
-                        matches!(
-                            manifest.profiles.get(&binding.profile),
-                            Some(Profile::L2e(profile)) if profile.x_policy == XPolicy::Fault
-                        )
-                        .then_some(index)
-                    })
-            })
-            .collect();
         let generated = pins
             .iter()
             .zip(outputs)
@@ -1389,7 +1373,6 @@ impl NgspiceEngine {
                 node_count: nodes.len(),
                 supplies,
                 pins,
-                faults,
             })),
             comparators,
             columns,
@@ -2456,20 +2439,25 @@ fn check_options(options: &Options) -> Result<(), Error> {
     Ok(())
 }
 
-/// The receiver binding of `signal`, by its index in the manifest, and its
-/// profile.
-fn receiver_of<'a>(manifest: &'a Manifest, signal: &Signal) -> Option<(usize, &'a E2lProfile)> {
+/// The manifest binding that owns this port bit, and its connect profile.
+fn binding_profile<'a>(
+    manifest: &'a Manifest,
+    signal: &Signal,
+) -> Result<(usize, &'a Profile), Error> {
     manifest
         .bindings
         .iter()
         .enumerate()
-        .filter(|(_, binding)| claims(binding, &signal.port, signal.bit))
-        .find_map(
-            |(index, binding)| match manifest.profiles.get(&binding.profile) {
-                Some(Profile::E2l(profile)) => Some((index, profile)),
-                _ => None,
-            },
-        )
+        .find(|(_, binding)| claims(binding, &signal.port, signal.bit))
+        .and_then(|(index, binding)| {
+            manifest
+                .profiles
+                .get(&binding.profile)
+                .map(|profile| (index, profile))
+        })
+        .ok_or(Error::InvalidParameter {
+            parameter: "manifest",
+        })
 }
 
 /// Whether the receiver sets a glitch filter, a grace window, even of zero,
@@ -3208,12 +3196,12 @@ impl BitsDrive {
     /// The first output driven `x` under the fault policy, as the typed
     /// fault naming its binding.
     fn check_faults(&self, outputs: &[Logic]) -> Result<(), Error> {
-        self.faults
+        self.pins
             .iter()
             .zip(self.boundary.outputs())
             .zip(outputs)
-            .find_map(|((fault, signal), &level)| {
-                fault
+            .find_map(|((pin, signal), &level)| {
+                pin.fault_binding
                     .filter(|_| level == Logic::X)
                     .map(|binding| Error::UnknownLogic {
                         binding,

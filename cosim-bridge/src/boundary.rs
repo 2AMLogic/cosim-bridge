@@ -536,9 +536,8 @@ impl Boundary {
         self.stamps(at_fs)
     }
 
-    /// The target and end tick of the ramp of output `output`'s `l2e`
-    /// driver, for an engine that generates the ramp itself. A `bidir` pin,
-    /// which such an engine does not take, is an error.
+    /// The target and end tick of an output driver's ramp, for an engine
+    /// that generates the ramp itself.
     pub(crate) fn ramp(&self, output: usize) -> Result<(Stamp, u64), Error> {
         match self
             .output_modules
@@ -546,6 +545,7 @@ impl Boundary {
             .map(|&module| &self.modules[module])
         {
             Some(Module::L2e(driver)) => Ok(driver.ramp()),
+            Some(Module::Bidir(pin)) => Ok(pin.ramp()),
             _ => Err(Error::Width {
                 what: "outputs",
                 expected: self.output_modules.len(),

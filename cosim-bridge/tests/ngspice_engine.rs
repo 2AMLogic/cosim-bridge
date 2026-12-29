@@ -56,8 +56,8 @@
 //! form's time constant. The voltages are held to [`VOLTAGE_TOLERANCE_V`]
 //! and the crossing ticks to [`TIME_TOLERANCE_FS`] as above, each replay
 //! must reproduce the committed sample bit for bit, and the three X
-//! policies, the reserved identifiers, the unsupported settings and the
-//! low-at-equality rule of a comparator are each checked.
+//! policies, the reserved identifiers, bidirectional contention and receiver
+//! timers, and the low-at-equality rule of a comparator are each checked.
 //!
 //! # Without the child
 //!
@@ -2725,44 +2725,112 @@ fn an_invalid_rail_name_is_refused_before_spawn() {
     assert_eq!(error, Error::InvalidParameter { parameter: "rails" });
 }
 
+/// Tri-state pins drive high through 1 kOhm and low through 100 Ohm.
+fn tristate_profile(name: &str, policy: &str, timers: &str) -> String {
+    format!(
+        "[profiles.{name}]\nkind = \"bidir\"\nmode = \"tri_state\"\n\
+         [profiles.{name}.driver]\nv_low = 0.0\nv_high = 1.0\nr_out_low = 100.0\n\
+         r_out_high = 1000.0\nr_off = 1.0e9\nc_load = 0.0\nt_rise = 0\nt_fall = 0\n\
+         x_policy = \"{policy}\"\n[profiles.{name}.receiver]\nv_il = 0.3\nv_ih = 0.7\n{timers}\n"
+    )
+}
+
 #[test]
-fn the_first_bidir_binding_is_refused_before_spawn() {
-    let profiles = format!(
-        "{}{}",
-        receiver_toml("cmp", 0.3, 0.7),
-        "[profiles.pin]\nkind = \"bidir\"\nmode = \"open_drain\"\n\n\
-         [profiles.pin.driver]\nv_low = 0.0\nv_high = 1.0\nr_out_low = 1000.0\nr_out_high = 1000.0\n\
-         r_off = 1.0e9\nc_load = 0.0\nt_rise = 0\nt_fall = 0\n\n\
-         [profiles.pin.receiver]\nv_il = 0.3\nv_ih = 0.7\nt_glitch = 0\n\n"
-    );
+fn bidir_contention_and_faults_preserve_the_drivers_intents() {
+    use Logic::{One, Zero, X};
+
+    if !pinned_ngspice() {
+        return;
+    }
+    let profiles = [
+        receiver_toml("monitor", 0.3, 0.7),
+        tristate_profile("a", "hold_previous", "t_glitch = 0"),
+        tristate_profile("b", "fault", "t_glitch = 0"),
+    ]
+    .concat();
     let bindings = [
-        binding_toml("dut.q", "e2l", "cmp", "sda"),
-        binding_toml("dut.sda", "bidir", "pin", "sda"),
-        binding_toml("dut.scl", "bidir", "pin", "scl"),
+        binding_toml("q", "e2l", "monitor", "bus"),
+        binding_toml("a", "bidir", "a", "bus"),
+        binding_toml("b", "bidir", "b", "bus"),
     ]
     .concat();
     let ports = [
-        port("dut.q", PortDirection::Input, 1),
-        port("dut.scl", PortDirection::Inout, 1),
-        port("dut.sda", PortDirection::Inout, 1),
+        port("q", PortDirection::Input, 1),
+        port("a", PortDirection::Inout, 1),
+        port("b", PortDirection::Inout, 1),
     ];
-    let error = from_manifest(
-        "cosim-bridge-no-such-program",
-        "Title\nC1 sda 0 1p\nC2 scl 0 1p",
+    let mut engine = from_manifest(
+        "ngspice",
+        "Bus with pull-up\nVdd vdd 0 1\nRpull vdd bus 2k",
         &document(&profiles, &bindings),
         &ports,
-        &["sda", "scl"],
-        options(NS),
+        &["bus"],
+        options(5 * NS),
     )
-    .unwrap_err();
-    assert_eq!(
-        error,
-        Error::UnsupportedBinding {
-            binding: 1,
-            port: "dut.sda".to_owned(),
-            setting: "a `bidir` binding"
-        }
-    );
+    .unwrap();
+    let fault = Error::UnknownLogic {
+        binding: 2,
+        port: "b".into(),
+    };
+    // A failed initial batch must leave A released. X holds that stamp.
+    assert_eq!(engine.try_initialize(&[One, X]), Err(fault.clone()));
+    engine.try_initialize(&[X, Zero]).unwrap();
+    let released = (1.0 / 2000.0) / (1.0 / 2000.0 + 1.0 / 100.0 + 1.0e-9);
+    assert!((voltage(&mut engine, 0) - released).abs() < VOLTAGE_TOLERANCE_V);
+    advance_through(&mut engine, NS);
+    engine.try_apply_outputs(NS, &[One, Zero]).unwrap();
+    advance_through(&mut engine, 2 * NS);
+    // A drives high, B drives low and the pull-up also sources current.
+    let pull_high = 1.0 / 2000.0 + 1.0 / 1000.0;
+    let contention = pull_high / (pull_high + 1.0 / 100.0);
+    assert!((voltage(&mut engine, 0) - contention).abs() < VOLTAGE_TOLERANCE_V);
+    assert_eq!(engine.comparator_levels(), [Zero; 3]);
+    // A's rejected low intent must change neither the circuit nor the
+    // driver's held target when the caller retries the batch.
+    assert_eq!(engine.try_apply_outputs(2 * NS, &[Zero, X]), Err(fault));
+    engine.try_apply_outputs(2 * NS, &[X, Zero]).unwrap();
+    advance_through(&mut engine, 3 * NS);
+    assert!((voltage(&mut engine, 0) - contention).abs() < VOLTAGE_TOLERANCE_V);
+}
+
+#[test]
+fn bidir_fixed_thresholds_apply_grace_glitch_and_delay() {
+    if !pinned_ngspice() {
+        return;
+    }
+    let mut engine = from_manifest(
+        "ngspice",
+        "Linear ramp\nVbus bus 0 PWL(0 0 10n 1)",
+        &document(
+            &tristate_profile(
+                "pin",
+                "hold_previous",
+                "t_glitch = 3\nt_x_grace = 2\ndelay = 1",
+            ),
+            &binding_toml("pin", "bidir", "pin", "bus"),
+        ),
+        &[port("pin", PortDirection::Inout, 1)],
+        &["bus"],
+        options(12 * NS),
+    )
+    .unwrap();
+    let mut script = Scripted::new(vec![(0, vec![Logic::Z])]);
+    Coordinator::new(CoordinatorOptions::default())
+        .run_to(&mut script, &mut engine, 12 * NS)
+        .unwrap();
+    // The 0.3–0.7 V band is entered just after 3 ns and left at 7 ns.
+    // X follows 2 ns of grace, high follows 3 ns of glitch filtering,
+    // and both are delivered after another 1 ns of output delay.
+    // Allow a tick for rounding the linear crossing.
+    assert_eq!(script.inputs.len(), 3, "{:?}", script.inputs);
+    for ((tick, levels), (expected, level)) in script.inputs.iter().zip([
+        (0, Logic::Zero),
+        (6 * NS + 1, Logic::X),
+        (11 * NS, Logic::One),
+    ]) {
+        assert!(tick.abs_diff(expected) <= 1, "{:?}", script.inputs);
+        assert_eq!(levels, &[level]);
+    }
 }
 
 /// A receiver with equal thresholds reads low at equality: a node an ideal

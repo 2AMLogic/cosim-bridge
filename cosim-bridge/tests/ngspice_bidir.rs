@@ -5,6 +5,9 @@
 //! and `ngspice.rs` the switched-RC fixtures; no outside simulator had
 //! looked at contention, release into a pull-up or a drive change in the
 //! middle of a ramp, which is where a wrong stamp shows.
+//! A second run of the open-drain fixture binds both masters through
+//! [`NgspiceEngine::from_manifest`] and checks the live adapter against
+//! the same reference plant, including the levels delivered to each master.
 //!
 //! # The circuit
 //!
@@ -170,14 +173,18 @@ mod oracle;
 #[path = "common/rawfile.rs"]
 mod rawfile;
 
+use cosim_bridge::boundary::{Boundary, Port, PortDirection};
 use cosim_bridge::connect::bidir::{Bidir, Mode};
 use cosim_bridge::connect::e2l::{self, Sample, Threshold};
 use cosim_bridge::connect::l2e::{self, XPolicy};
 use cosim_bridge::connect::Logic;
+use cosim_bridge::manifest::{Limits, Manifest};
+use cosim_bridge::ngspice::{NgspiceEngine, Options as NgspiceOptions};
 use cosim_bridge::scheduler::{
     commit_tick, AnalogEngine, AnalogResult, AnalogStep, Coordinator, Crossing, DigitalEngine,
     DigitalStatus, Options, RunSummary,
 };
+use cosim_bridge::trace::AnalogProbe;
 use oracle::{required_ngspice, run_stage, unique_dir};
 use rawfile::{interpolate, read_raw, trips, Crossing as Placed, Raw, TICK_MATCH_S};
 use std::f64::consts::E;
@@ -1414,6 +1421,151 @@ fn an_open_drain_bus_matches_ngspice() {
         check(&fixture, Control::Faithful, "open-drain").unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(agreement.crossings, fixture.crossings);
     report("open drain", &fixture, &agreement);
+}
+
+/// The live adapter for the open-drain reference fixture. Both masters bind
+/// to the same bus. The nominal supply differs from the rail in the deck
+/// so a comparator using nominal thresholds will cross at the wrong times.
+fn open_drain_engine(fixture: &Fixture) -> NgspiceEngine {
+    let pin = fixture.pins[0];
+    let mut toml = format!(
+        r#"timescale = "1fs"
+stop_time = {stop_fs}
+[[supply_domains]]
+name = "bus"
+nominal_voltage = 2.8
+vdd_net = "vdd"
+vss_net = "0"
+[profiles.master]
+kind = "bidir"
+mode = "open_drain"
+[profiles.master.driver]
+v_low = {V_SS}
+v_high = {V_DD}
+r_out_low = {low}
+r_out_high = {high}
+r_off = {R_OFF}
+t_rise = {rise}
+t_fall = {fall}
+c_load = {load:e}
+x_policy = "hold_previous"
+[profiles.master.receiver]
+v_il = {{ supply_relative = 0.25 }}
+v_ih = {{ supply_relative = 0.75 }}
+t_glitch = {T_GLITCH}
+"#,
+        stop_fs = fixture.stop_fs,
+        low = pin.r_out_low,
+        high = pin.r_out_high,
+        rise = pin.t_rise,
+        fall = pin.t_fall,
+        load = pin.c_load
+    );
+    let ports = ["a", "b"].map(|name| {
+        toml.push_str(&format!(
+            "[[bindings]]\ndigital_port = \"{name}\"\nprofile = \"master\"\ndirection = \"bidir\"\n\
+             analog_node = \"{NODE}\"\nsupply_domain = \"bus\"\n"
+        ));
+        Port {
+            name: name.into(),
+            direction: PortDirection::Inout,
+            width: 1,
+        }
+    });
+    let manifest = Manifest::from_toml(&toml, Limits::default()).unwrap();
+    let boundary = Boundary::bind(&manifest, &ports, &[NODE], Limits::default()).unwrap();
+    // Use adaptive steps through the 100 ps conductance ramps. The 5 ps
+    // ceiling also lets the child resolve timer deadlines one tick apart.
+    let netlist = format!(
+        "Bus\nVdd vdd 0 {V_DD}\nRpull vdd {NODE} {R_PULL}\nCbus {NODE} 0 {C_NODE:e}\n\
+         .options reltol=1e-9 chgtol=1e-21 trtol=1"
+    );
+    NgspiceEngine::from_manifest(
+        "ngspice",
+        &netlist,
+        &manifest,
+        boundary,
+        &[NODE],
+        NgspiceOptions {
+            stop_fs: fixture.stop_fs,
+            max_step_fs: 5 * PS,
+            timeout: TIMEOUT,
+        },
+    )
+    .unwrap()
+}
+
+/// The same two masters, scripted intents, bus and tolerances as the
+/// reference run. Compare the levels delivered to the digital side and
+/// the electrical response of the live adapter.
+#[test]
+fn a_manifest_open_drain_bus_matches_the_reference_plant() {
+    if required_ngspice(Some("ngspice-47"), TIMEOUT, "the live bus needs ngspice-47").is_none() {
+        return;
+    }
+    let fixture = Fixture::open_drain();
+    let reference = simulate(&fixture);
+    let mut engine = open_drain_engine(&fixture);
+    let mut script = Script::new(fixture.changes.clone());
+    let summary = Coordinator::new(Options::default())
+        .run_to(&mut script, &mut engine, fixture.stop_fs)
+        .unwrap();
+    assert_eq!(summary.final_fs, fixture.stop_fs);
+    assert_eq!(
+        script.shown.len(),
+        reference.script.shown.len(),
+        "{:?}",
+        script.shown
+    );
+    for ((tick, levels), (expected_tick, expected)) in
+        script.shown.iter().zip(&reference.script.shown)
+    {
+        assert_eq!(levels, expected, "inputs at {tick} fs");
+        assert!(
+            tick.abs_diff(*expected_tick) as f64 <= LOGIC_TIME_TOLERANCE_FS,
+            "inputs at {tick} fs, expected {expected_tick}"
+        );
+    }
+
+    let mut raw = Raw {
+        times_s: Vec::new(),
+        volts: Vec::new(),
+    };
+    engine.drain_samples(|tick, volts| {
+        raw.times_s.push(seconds(tick));
+        raw.volts.push(volts[0]);
+    });
+    // Each hysteresis crossing also has a preceding entry into the band,
+    // which the live adapter reports so a timer can be cancelled there.
+    assert_eq!(summary.crossings, 2 * reference.summary.crossings);
+    let crossings = oracle_crossings(&raw);
+    assert_eq!(crossings.len(), reference.bus.crossings.len());
+    for (crossing, &(tick, rising)) in crossings.iter().zip(&reference.bus.crossings) {
+        assert_eq!(crossing.rising, rising);
+        assert!(
+            (crossing.time_fs - tick as f64).abs() <= TIME_TOLERANCE_FS,
+            "{crossing:?} expected at {tick} fs"
+        );
+    }
+
+    // Both starts and ends are commits. The voltage at each end checks the
+    // ramp trajectory and the combined pin loads, even while the bus stays low.
+    for pin in &reference.bus.pins {
+        for &(sample_tick, _) in &pin.corners {
+            let expected = reference
+                .bus
+                .samples
+                .iter()
+                .find(|(at, _)| *at == sample_tick)
+                .unwrap()
+                .1;
+            let measured = raw.at_tick(sample_tick).unwrap();
+            assert!(
+                (measured - expected).abs() <= VOLTAGE_TOLERANCE_V,
+                "at {sample_tick} fs: {measured} V, expected {expected} V"
+            );
+        }
+    }
 }
 
 #[test]

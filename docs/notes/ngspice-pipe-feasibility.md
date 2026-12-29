@@ -182,13 +182,13 @@ numerical matter bounded by the step settings.
   child's answers are read only up to a sentinel it echoes after each
   batch, so a child that hangs is caught by the timeout, never waited on
   for ever.
-- **The manifest path takes a subset.** Below.
+- **Generated drivers require a self-contained netlist.** See the manifest path below.
 
 ## The manifest path
 
 `NgspiceEngine::from_manifest` binds the child to a
 [`Boundary`](../../cosim-bridge/src/boundary.rs) instead of to one source
-(issue #109). Every `l2e` bit of the output vector drives its node as a
+(issue #109). Every `l2e` or `bidir` bit of the output vector drives its node as a
 Thevenin source. Two bits on one node act as parallel sources. For a
 driver without ramps, the adapter generates a voltage source `Vcb<i>`
 from an internal node `cbn<i>` to ground and a series resistor `Rcb<i>`
@@ -196,7 +196,7 @@ from `cbn<i>` to the bound node. The first initialisation sets every
 source and resistance to its driver's stamp before the first solve, and
 each update `alter`s the ones whose stamp moved and reads them back: `0` and `1` through the driven
 resistances, `z` as `v_low` through the finite `r_off`, and `x` by the
-profile's policy. Every `e2l` bit on a single node with fixed thresholds is
+profile's policy. Every receiver on a single node with fixed thresholds is
 a `stop when` on its node at those thresholds, with a comparator's rise `gt` where the
 `Drive` path's is `ge`, since a receiver with one threshold reads low at
 equality. A strict rise lands strictly after the interpolated equality
@@ -249,11 +249,15 @@ before the child's first step, was also seen to charge a capacitor at once;
 the coordinator makes no such change, and a direct caller of
 `try_apply_outputs` at tick zero can.
 
-A `bidir` binding returns `UnsupportedBinding` before the child starts,
-naming the binding and its port. Generated names are reserved. A
-case-insensitive clash with a generated top-level element or internal
-node returns `ReservedIdentifier`. This covers `Vcb<i>`, `Rcb<i>` and
-`cbn<i>` for a driver without ramps, `Bcb<i>` and its three control
+Bidirectional bindings can share a node. Each pin contributes its own
+driver stamp and load capacitance. Each receiver observes the solved
+voltage using its own thresholds and timers. An open-drain high intent
+releases the pin, so it can read low while a peer is pulling down. In
+tri-state contention both driven resistances contribute to the solution.
+
+Generated names are reserved. A case-insensitive clash with a generated
+top-level element or internal node returns `ReservedIdentifier`. This covers
+`Vcb<i>`, `Rcb<i>` and `cbn<i>` for a driver without ramps, `Bcb<i>` and its three control
 sources and nodes for a ramped driver, and `Ccb<i>` for a load capacitor.
 Identifiers in other namespaces, subcircuit-local names and comments
 can use those spellings. When the adapter generates
@@ -262,8 +266,8 @@ and `.lib` directives with `UnsupportedDeckLine`. The node list given to
 `Boundary::bind` is given again to the engine and must
 be the same list in the same order, since the boundary names a node by its
 index in it, and the manifest's parser refuses two `l2e` bindings on one
-node (`DuplicateL2eDriver`), so the two-driver case is a manifest built by
-hand.
+node (`DuplicateL2eDriver`). The case above with two `l2e` drivers uses a
+manifest built by hand.
 
 ### Reference nodes and supply-relative thresholds
 

@@ -155,6 +155,11 @@ impl Bidir {
         Ok(self.driver.stamp_at(at_fs)?)
     }
 
+    /// The target stamp and end tick of the output stage's current ramp.
+    pub(crate) fn ramp(&self) -> (Stamp, u64) {
+        self.driver.ramp()
+    }
+
     /// Apply the digital side's drive intent in timestamp order, mapped
     /// through [`Mode`] and then driven exactly as [`L2eDriver::drive`] would:
     /// the callback receives the ramp start and completion ticks, an `X`

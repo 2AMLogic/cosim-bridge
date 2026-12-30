@@ -12,6 +12,23 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-29
 
+- **PR #150**: Reject manifest drivers on nodes absent from the SPICE circuit
+- **PR #148**: feat: measure run-length cost, report replays, and replay with fewer pauses
+- **PR #147**: Keep the child's stderr in ngspice timeout diagnostics
+- **PR #146**: feat: let driver outputs draw their current from the solved rails
+- **PR #145**: Run a SKY130 transistor-level circuit against its Verilog controller
+- **PR #140**: Remove unused plant overrides from the cosim-bridge-wasm request
+- **PR #139**: Let driver levels follow the solved supply rails
+- **PR #138**: docs: measure Icarus next-time callbacks at the parked exchange
+- **PR #134**: docs: Guide document maintenance update
+- **Issue #149** (closed): ngspice: reject manifest bindings to analog nodes absent from the user's SPICE deck
+- **Issue #144** (closed): Let driver outputs draw their current from the solved supply rails
+- **Issue #143** (closed): Stop a_timeout_carries_what_the_child_emitted failing on busy runners
+- **Issue #142** (closed): Measure how run time grows on a long clocked loop, and report replays
+- **Issue #141** (closed): Run a SKY130 transistor-level circuit against its Verilog controller
+- **Issue #136** (closed): Skip idle polling ticks by asking Icarus Verilog for its next event time
+- **Issue #135** (closed): Let driver levels follow the solved supply rails
+- **Issue #45** (closed): Remove unused plant-override and vcd_timescale request knobs from cosim-bridge-wasm
 - **PR #133**: test: share the Icarus availability guard across integration tests
 - **PR #130**: Add a cosim-bridge CLI for manifest validation and simulation
 - **PR #131**: feat(iverilog): support inout ports bound as bidir

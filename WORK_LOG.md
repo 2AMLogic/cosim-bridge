@@ -10,6 +10,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-31
+
+- **PR #152**: refactor: remove never-constructed ngspice::Error::UnsupportedBinding
+- **Issue #137** (closed): Remove the never-constructed ngspice::Error::UnsupportedBinding variant
+
 ### 2026-12-29
 
 - **PR #150**: Reject manifest drivers on nodes absent from the SPICE circuit

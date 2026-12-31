@@ -65,8 +65,8 @@ use cosim_bridge::scheduler::{
     RunSummary, StopReason,
 };
 use cosim_bridge::trace::{
-    write_bundle, AnalogProbe, Quantity, RecordingAnalog, RecordingDigital, RAW_FILE, SUMMARY_FILE,
-    VCD_FILE,
+    write_bundle, AnalogProbe, DigitalProbe, Quantity, RecordingAnalog, RecordingDigital, RAW_FILE,
+    SUMMARY_FILE, VCD_FILE,
 };
 use oracle::{required_iverilog, unique_dir};
 use oscillator::RcOscillator;
@@ -1028,6 +1028,58 @@ fn run_with(
     Coordinator::new(precision(NS)).run_to(digital, analog, stop_fs)
 }
 
+/// An input-only top has no output at any settle, is polled through idle
+/// ticks, and ends a run as any other design does.
+#[test]
+fn an_input_only_design_settles_with_no_outputs() {
+    if required_iverilog(TIMEOUT, None).is_none() {
+        return;
+    }
+    let monitor = |name: &str, body: &str| {
+        compile(
+            &[source(
+                name,
+                &format!("`timescale 1ps/1ps\nmodule {name}(input a);\n{body}endmodule\n"),
+            )],
+            name,
+            &[port("a", PortDirection::Input, 1)],
+            &[],
+            &scalar("a"),
+            adapter(NS, TIMEOUT),
+        )
+    };
+
+    let mut idle = monitor("idle", "");
+    for (tick_fs, level) in [(0, Logic::X), (0, Logic::Zero), (NS, Logic::One)]
+        .into_iter()
+        .chain([(2 * NS, Logic::One), (3 * NS, Logic::One)])
+    {
+        idle.drive_inputs(tick_fs, &[level]);
+        assert_eq!(idle.run_until(tick_fs, |_| {}), DigitalStatus::Running);
+        assert_eq!(idle.take_failure(), None);
+        assert!(idle.outputs().is_empty());
+        idle.drain_events(|_, signal, _| panic!("an output event: {signal:?}"));
+        assert_eq!(idle.next_event_fs(), Some(tick_fs + NS));
+    }
+
+    let mut finishing = monitor("finishing", "    initial #2000 $finish;\n");
+    let mut analog = Levels::new(vec![], vec![Logic::Zero]);
+    let summary = run_with(&mut finishing, &mut analog, 3 * NS).unwrap();
+    assert_eq!(summary.final_fs, 2 * NS);
+    assert_eq!(summary.stop_reason, StopReason::DesignFinished);
+    assert!(analog.applied.iter().all(|(_, bits)| bits.is_empty()));
+
+    let mut early = monitor("early_monitor", "    initial #2500 $finish;\n");
+    let mut analog = Levels::new(vec![], vec![Logic::Zero]);
+    assert_eq!(
+        run_with(&mut early, &mut analog, 3 * NS).unwrap_err(),
+        SchedulerError::FinishTickMismatch {
+            expected_fs: 3 * NS,
+            tick_fs: 2500 * PS,
+        }
+    );
+}
+
 /// Compile failure, a finish during an incomplete exchange, a finish at the
 /// landing, an unexpected exit, a timeout and a dropped run are told apart;
 /// each failure ends with the simulator reaped, and none publishes an
@@ -1284,8 +1336,8 @@ fn unsupported_bindings_are_refused_before_anything_is_compiled() {
                 port("a", PortDirection::Input, 1),
             ],
             outs(Vec::new()),
-            outs(scalar("a")),
-            "no output is bound",
+            outs(Vec::new()),
+            "no bit is bound",
         ),
         (
             vec![

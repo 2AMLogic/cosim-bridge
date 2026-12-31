@@ -27,11 +27,20 @@
 //! shape is [`Error::Unsupported`]: a bit beyond its port's width, a scalar
 //! binding of a wider port, a port missing from the list, a port bound as both
 //! input and output, an `inout` bit not bound exactly once in each table, a
-//! design with no bound output, or more than [`MAX_BOUND_BITS`]
+//! design with no bound bit in either table, or more than [`MAX_BOUND_BITS`]
 //! bits on one side, which one command line cannot carry. A port name is
 //! `instance.port`; every port must name the same instance, which the
 //! testbench instantiates, or none at all, in which case
 //! [`Options::instance`] names it.
+//!
+//! # Input-only designs
+//!
+//! The output table may be empty while the input table is not: a monitor
+//! that observes the analog side and drives nothing. The exchange and the
+//! polling lattice are the same, each settle reports zero outputs and no
+//! output events, and `$finish` and `$fatal` end the run as in any design.
+//! [`Error::OffGrid`] cannot arise from such a design, which has no output
+//! to change between landings.
 //!
 //! # `inout` ports
 //!
@@ -503,8 +512,8 @@ impl Layout {
         instance: &str,
     ) -> Result<Self, Error> {
         let unsupported = |why: String| Err(Error::Unsupported(why));
-        if outputs.is_empty() {
-            return unsupported("no output is bound".to_owned());
+        if outputs.is_empty() && inputs.is_empty() {
+            return unsupported("no bit is bound".to_owned());
         }
         for (side, bits) in [("input", inputs.len()), ("output", outputs.len())] {
             if bits > MAX_BOUND_BITS {
@@ -765,13 +774,18 @@ impl Layout {
                 }
             })
             .collect();
-        writeln!(
-            text,
-            "    wire [{}:0] cosim_outs = {{{}}};",
-            self.output_width() - 1,
-            output_selects.join(", ")
-        )
-        .unwrap();
+        // Verilog has no zero-width vector: an input-only design has no
+        // `cosim_outs`, and reports its settled outputs as an empty field.
+        let has_outputs = self.output_width() > 0;
+        if has_outputs {
+            writeln!(
+                text,
+                "    wire [{}:0] cosim_outs = {{{}}};",
+                self.output_width() - 1,
+                output_selects.join(", ")
+            )
+            .unwrap();
+        }
 
         writeln!(
             text,
@@ -793,13 +807,17 @@ impl Layout {
         text.push_str(
             "    reg [63:0] cosim_tick;\n     \
                  reg cosim_request, cosim_ready;\n     \
-                 integer rc, n;\n     \
-                 always @(cosim_outs) begin\n         \
+                 integer rc, n;\n",
+        );
+        if has_outputs {
+            text.push_str(
+                "    always @(cosim_outs) begin\n         \
                      $fdisplay(FD_PROTO, \"C %0d %b\", $time, cosim_outs);\n         \
                      $fflush(FD_PROTO);\n     \
-                 end\n     \
-                 initial begin\n",
-        );
+                 end\n",
+            );
+        }
+        text.push_str("    initial begin\n");
         let port_bits = |bits: &[(Slot, Option<u32>)]| -> Vec<(usize, Option<u32>)> {
             bits.iter()
                 .filter_map(|&(slot, bit)| match slot {
@@ -876,9 +894,13 @@ impl Layout {
             // Let the drive and output reports run before the settled line.
             text.push_str("            #0;\n");
         }
+        text.push_str(if has_outputs {
+            "            $fdisplay(FD_PROTO, \"O %0d %b\", cosim_tick, cosim_outs);\n"
+        } else {
+            "            $fdisplay(FD_PROTO, \"O %0d \", cosim_tick);\n"
+        });
         text.push_str(
-            "            $fdisplay(FD_PROTO, \"O %0d %b\", cosim_tick, cosim_outs);\n             \
-                         $fdisplay(FD_PROTO, \"R %0d\", cosim_tick);\n             \
+            "            $fdisplay(FD_PROTO, \"R %0d\", cosim_tick);\n             \
                          $fflush(FD_PROTO);\n         \
                      end\n     \
                  end\nendmodule\n",

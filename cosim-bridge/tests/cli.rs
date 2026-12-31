@@ -555,3 +555,226 @@ fn failed_runs_reap_children_and_preserve_the_bundle() {
         }
     }
 }
+
+/// The relaxation oscillator's receiver alone, on its domain and grid, and a
+/// second one on the complement of the ramp when `complement`.
+fn receiver_only(name: &str, design: &str, complement: bool) -> Fixture {
+    let f = Fixture::new(name);
+    let (head, rest) = MANIFEST.split_once("[profiles.driver]").unwrap();
+    let receiver = &rest[rest.find("# A receiver").unwrap()..rest.find("[[bindings]]").unwrap()];
+    let binding = |port: &str, node: &str| {
+        format!(
+            "[[bindings]]\ndigital_port = \"{port}\"\ndirection = \"e2l\"\n\
+             profile = \"receiver\"\nanalog_node = \"{node}\"\nsupply_domain = \"core\"\n"
+        )
+    };
+    let mut manifest = format!("{head}{receiver}{}", binding("sense", "cap"));
+    let mut ports = vec![json!({"name": "sense", "direction": "input", "width": 1})];
+    let mut nodes = vec!["cap"];
+    let mut deck = "Ramp\nV1 cap 0 PWL(0 0 10n 3.3 20n 0)\n".to_owned();
+    if complement {
+        manifest += &binding("nsense", "ncap");
+        ports.push(json!({"name": "nsense", "direction": "input", "width": 1}));
+        nodes.push("ncap");
+        deck += "V2 ncap 0 PWL(0 3.3 10n 0 20n 3.3)\n";
+    }
+    f.write("manifest.toml", &manifest);
+    f.write(
+        "inventory.json",
+        &json!({"ports": ports, "nodes": nodes}).to_string(),
+    );
+    f.write("plant.cir", &(deck + ".end\n"));
+    f.write("design.v", &format!("`timescale 1fs/1fs\n{design}"));
+    f
+}
+
+fn monitor(f: &Fixture, out: &str) -> Command {
+    let mut command = f.cli();
+    command.args([
+        "run",
+        "manifest.toml",
+        "--inventory",
+        "inventory.json",
+        "--top",
+        "monitor",
+        "--verilog",
+        "design.v",
+        "--spice",
+        "plant.cir",
+        "--out",
+        out,
+    ]);
+    command
+}
+
+/// The `(tick, level)` changes of the one-bit VCD variable `name`.
+fn vcd_changes(vcd: &str, name: &str) -> Vec<(u64, char)> {
+    let id = vcd
+        .lines()
+        .filter_map(|line| line.strip_prefix("$var wire 1 "))
+        .find_map(|var| {
+            let mut words = var.split(' ');
+            let id = words.next()?;
+            (words.next()? == name).then_some(id)
+        })
+        .unwrap();
+    let mut tick = 0;
+    let mut changes = Vec::new();
+    for line in vcd.lines() {
+        if let Some(time) = line.strip_prefix('#') {
+            tick = time.parse().unwrap();
+        } else if line.get(1..) == Some(id) {
+            changes.push((tick, line.chars().next().unwrap()));
+        }
+    }
+    changes
+}
+
+/// The ramp climbs and falls at 0.33 V/ns. It reaches `v_ih`, 2.2 V, at
+/// 6.667 ns and `v_il`, 1.1 V, at 16.667 ns, so on the 20 ps grid `sense`
+/// rises at 6.68 ns and falls at 16.68 ns. The complement crosses the other
+/// threshold of each pair at the same instants. The monitor checks each edge
+/// against the other input, which a partly applied batch would leave stale.
+#[test]
+fn a_receiver_only_monitor_sees_each_edge_once_and_repeats_exactly() {
+    if !simulators_available() {
+        return;
+    }
+    let design = r#"module monitor(input sense, input nsense);
+    integer rises = 0, falls = 0, nrises = 0, nfalls = 0;
+    task check(input integer tick, input other, input level);
+        if ($time != tick || other !== level)
+            $fatal(1, "edge at %0d with the other input %b", $time, other);
+    endtask
+    always @(posedge sense) begin rises = rises + 1; check(6680000, nsense, 1'b0); end
+    always @(negedge sense) if ($time > 0) begin falls = falls + 1; check(16680000, nsense, 1'b1); end
+    always @(posedge nsense) if ($time > 0) begin nrises = nrises + 1; check(16680000, sense, 1'b0); end
+    always @(negedge nsense) begin nfalls = nfalls + 1; check(6680000, sense, 1'b1); end
+    initial begin
+        #1 if (sense !== 1'b0 || nsense !== 1'b1) $fatal(1, "startup %b %b", sense, nsense);
+        #40000000 if (rises != 1 || falls != 1 || nrises != 1 || nfalls != 1)
+            $fatal(1, "counts %0d %0d %0d %0d", rises, falls, nrises, nfalls);
+    end
+endmodule
+"#;
+    let f = receiver_only("monitor", design, true);
+    let first = invoke(&mut monitor(&f, "out"), 0);
+    let bundle = f.bundle();
+    let second = invoke(&mut monitor(&f, "out"), 0);
+    assert_eq!(first.stdout, second.stdout);
+    assert_eq!(bundle, f.bundle());
+    let report = document(&first.stdout);
+    assert_eq!(report["final_fs"], 50_000_000);
+    assert_eq!(report["stop_reason"], "stop_tick");
+    let vcd = std::str::from_utf8(&bundle[0]).unwrap();
+    assert_eq!(vcd.matches("$var ").count(), 2, "no output lane: {vcd}");
+    assert_eq!(
+        vcd_changes(vcd, "sense")[1..],
+        [(0, '0'), (6_680_000, '1'), (16_680_000, '0')]
+    );
+    assert_eq!(
+        vcd_changes(vcd, "nsense")[1..],
+        [(0, '1'), (6_680_000, '0'), (16_680_000, '1')]
+    );
+}
+
+#[test]
+fn a_receiver_only_monitor_can_finish_at_a_settled_tick() {
+    if !simulators_available() {
+        return;
+    }
+    let f = receiver_only(
+        "monitor-finish",
+        "module monitor(input sense);\n    always @(negedge sense) if ($time > 0) #13320000 $finish;\nendmodule\n",
+        false,
+    );
+    let report = document(&invoke(&mut monitor(&f, "out"), 0).stdout);
+    assert_eq!(report["final_fs"], 30_000_000);
+    assert_eq!(report["stop_reason"], "design_finished");
+    let [vcd, raw, summary] = f.bundle();
+    assert!(!raw.is_empty());
+    let summary: Value = serde_json::from_slice(&summary).unwrap();
+    assert_eq!(summary["final_fs"], 30_000_000);
+    assert_eq!(summary["stop_reason"], "design_finished");
+    assert_eq!(
+        vcd_changes(std::str::from_utf8(&vcd).unwrap(), "sense").len(),
+        4
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fatal_receiver_only_monitor_publishes_no_bundle_and_reaps_both_children() {
+    if !simulators_available() {
+        return;
+    }
+    let f = receiver_only(
+        "monitor-fatal",
+        "module monitor(input sense);\n    always @(posedge sense) $fatal(1, \"monitor tripped\");\nendmodule\n",
+        false,
+    );
+    let mut command = monitor(&f, "out");
+    watch_children(&f, &mut command, None);
+    let output = invoke(&mut command, 1);
+    let report = document(&output.stdout);
+    assert_eq!(report["diagnostics"][0]["code"], "vvp_exited", "{report}");
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(log.contains("monitor tripped"), "{log}");
+    assert_reaped(&f, &["ngspice", "vvp"]);
+    assert!(!f.0.join("out").exists());
+}
+
+/// Without generated drivers the deck reaches ngspice as it is, so ngspice
+/// resolves a relative include, here from the CLI's working directory and not
+/// from the deck's.
+#[test]
+fn a_receiver_only_include_is_resolved_by_ngspice() {
+    if !simulators_available() {
+        return;
+    }
+    let f = receiver_only(
+        "monitor-include",
+        "module monitor(input sense);\nendmodule\n",
+        false,
+    );
+    fs::create_dir(f.0.join("analog")).unwrap();
+    f.write("analog/plant.cir", "Ramp\n.include parts.inc\n.end\n");
+    fs::rename(f.0.join("analog/plant.cir"), f.0.join("plant.cir")).unwrap();
+    f.write("parts.inc", "V1 cap 0 PWL(0 0 10n 3.3 20n 0)\n");
+    invoke(&mut monitor(&f, "out"), 0);
+}
+
+#[test]
+fn a_run_with_no_bound_signals_publishes_no_bundle() {
+    let f = Fixture::new("unbound");
+    f.write(
+        "manifest.json",
+        &json!({"timescale": "1ns", "stop_time": 0, "supply_domains": [],
+            "profiles": {}, "bindings": []})
+        .to_string(),
+    );
+    f.write("inventory.json", r#"{"ports": [], "nodes": []}"#);
+    f.write("design.v", "module monitor;\nendmodule\n");
+    let report = repeated(
+        f.cli().args([
+            "run",
+            "manifest.json",
+            "--inventory",
+            "inventory.json",
+            "--top",
+            "monitor",
+            "--verilog",
+            "design.v",
+            "--spice",
+            "plant.cir",
+            "--out",
+            "out",
+        ]),
+        1,
+    );
+    assert_eq!(
+        report["diagnostics"][0]["code"], "iverilog_unsupported",
+        "{report}"
+    );
+    assert!(!f.0.join("out").exists());
+}

@@ -125,16 +125,23 @@ The ngspice exchange timeout is 60 seconds, with 5 seconds for shutdown after
 a successful run. Programs are resolved on `PATH` as `iverilog`, `vvp`,
 `ngspice` and `cc` (or the executable named by `CC`).
 
-The current Icarus adapter requires a bound output and reports output changes
-between polling ticks. It runs an `inout` port bound with `direction =
+The Icarus adapter requires at least one bound bit. A design may have no bound
+output: a Verilog monitor that observes the netlist through `e2l` receivers
+and drives nothing, whose trace holds only its inputs. (`check` also accepts a
+manifest with no bindings, which `run` rejects.) The adapter rejects an output
+change between polling ticks. It runs an `inout` port bound with `direction =
 "bidir"` when each bit of its net has at most one driver, of default strength,
 and refuses other `inout` nets. The ngspice adapter owns the transient
 analysis, so a deck may not hold its own analysis or control block, or use
 names reserved for generated sources.
 
-A deck may use `.include FILE` and `.lib FILE SECTION`. A relative path in the
+A deck may use `.include FILE` and `.lib FILE SECTION`. When the manifest
+binds an output, a relative path in the
 `--spice` deck is resolved from that deck's directory, and one in an included
-file from that file's directory, whatever the working directory. The
+file from that file's directory, whatever the working directory. With only
+`e2l` bindings the deck goes to ngspice as it is, and ngspice resolves these
+directives itself: a relative path in the deck is not taken from the deck's
+directory, so run from that directory or use absolute paths. The
 [Icarus](cosim-bridge/src/iverilog.rs) and
 [ngspice](cosim-bridge/src/ngspice.rs) module docs detail the limits.
 

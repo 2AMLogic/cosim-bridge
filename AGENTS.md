@@ -9,3 +9,13 @@ Work is coordinated through `loom:` labels on issues and pull requests, and the 
 Where this project is going, and what is next, is in [`ROADMAP.md`](ROADMAP.md).
 Read it before proposing or planning work. `WORK_PLAN.md` is a generated
 snapshot of the tracker, not direction.
+
+<!-- BEGIN REPO-SKILLS -->
+This repository has [Repo Skills](https://github.com/2AMLogic/repo) v0.31.11 installed —
+general repository hygiene and environment workflows invoked as `/repo-<command>` in
+Antigravity CLI (`agy`) or `$repo-<command>` in Codex CLI. Run `/repo-help` (`$repo-help`
+in Codex) for the command list, or see `.agents/skills/repo/SKILL.md` for the full guide.
+Hygiene commands apply safe, reversible fixes by default and report each change; run with
+`--ask` to review first, and `--prune` to allow irreversible removals. Managed by
+`install.sh` — edit outside the markers only.
+<!-- END REPO-SKILLS -->

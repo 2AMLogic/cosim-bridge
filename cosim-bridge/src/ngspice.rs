@@ -536,16 +536,6 @@ pub enum Error {
         /// Bits from the most significant `1` down.
         bits: usize,
     },
-    /// A binding asks for something the manifest path does not implement,
-    /// found before the child started (module docs, the manifest path).
-    UnsupportedBinding {
-        /// The binding, by its index in the manifest's document order.
-        binding: usize,
-        /// The digital port the binding names.
-        port: String,
-        /// What it asks for.
-        setting: &'static str,
-    },
     /// The solved rails of a receiver with a supply-relative threshold, or of
     /// a driver with supply-relative levels, do
     /// not satisfy `v_dd > v_ss`.
@@ -703,15 +693,6 @@ impl fmt::Display for Error {
             Self::UnsupportedCode { bits } => write!(
                 f,
                 "the drive cannot take an output code of {bits} significant bits"
-            ),
-            Self::UnsupportedBinding {
-                binding,
-                port,
-                setting,
-            } => write!(
-                f,
-                "bindings[{binding}] (`{port}`) asks for {setting}, which the ngspice adapter \
-                 does not implement"
             ),
             Self::InvalidRails {
                 binding,

@@ -131,7 +131,6 @@ impl From<ngspice::Error> for Error {
             IncludeFile { .. } => return Self::Input(error.to_string()),
             LibrarySection { .. } => "ngspice_library_section",
             IncludeCycle { .. } => "ngspice_include_cycle",
-            UnsupportedBinding { .. } => "ngspice_unsupported_binding",
             ReservedIdentifier { .. } => "ngspice_reserved_identifier",
             IntervalTooShort { .. } => "ngspice_interval_too_short",
             BeyondStop { .. } => "ngspice_beyond_stop",

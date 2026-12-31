@@ -7,12 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-30T01:40:20Z (snapshot; compare against live labels)_
+_Generated: 2026-12-31T11:30:05Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **PR #92**: Bump Repo Skills 0.29.29 -> 0.31.11 *(Champion merge-risk hold)*
+- **#92**: Bump Repo Skills 0.29.29 -> 0.31.11 *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -54,7 +54,7 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides), and PRs marked `*(draft: not queued)*` are drafts the Champion queue skips.
 
-- **PR #92**: Bump Repo Skills 0.29.29 -> 0.31.11 *(held by Champion)*
+- **#92**: Bump Repo Skills 0.29.29 -> 0.31.11 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -64,7 +64,7 @@ _None._
 
 ## Proposed (Architect / Hermit)
 
-- **#137**: Remove the never-constructed ngspice::Error::UnsupportedBinding variant *(hermit)*
+_None._
 
 ## Epics
 
@@ -83,6 +83,6 @@ _None._
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 1 |
 | Curated | 0 |
-| Architect / Hermit proposals | 1 |
+| Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

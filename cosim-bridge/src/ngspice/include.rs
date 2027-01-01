@@ -1,4 +1,4 @@
-//! Expansion of `.include` and `.lib` in a deck with generated drivers
+//! Expansion of `.include` and `.lib` in a manifest deck
 //! (module docs of [`super`], external files). The child never opens these
 //! files: it is sent the cards this expansion returns, the same ones the
 //! deck checks then read.

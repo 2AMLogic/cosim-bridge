@@ -147,10 +147,8 @@ fn run(args: Run, manifest: Manifest, text: &str) -> Result<Value, Error> {
     )?;
     let mut digital =
         RecordingDigital::new(digital, &boundary.output_names(), &boundary.input_names())?;
-    // With a bound output the adapter generates drivers and expands the deck's
-    // includes itself, from the deck's directory. A receiver-only manifest
-    // generates none: ngspice gets the deck as it is and resolves its includes
-    // without that directory.
+    // Top-level .include and .lib paths in every manifest run start at the
+    // deck's directory. Nested paths start at the containing file's directory.
     let analog = NgspiceEngine::from_manifest_in(
         "ngspice",
         &deck,

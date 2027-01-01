@@ -70,7 +70,7 @@
 //!
 //! # Limits observed on the pinned release
 //!
-//! Measured on ngspice-47, x86-64 ([`tests/ngspice_engine.rs`] and
+//! Measured on ngspice-47, x86-64 (`tests/ngspice_engine.rs` and
 //! `docs/notes/ngspice-pipe-feasibility.md`):
 //!
 //! - A `stop when time = T` less than about `1.5e-4` of the maximum step
@@ -178,11 +178,10 @@
 //!
 //! # External files
 //!
-//! A deck with generated drivers may load circuit files with `.include
-//! <file>` (or `.inc`) and `.lib <file> <section>`, a section running from
-//! `.lib <section>` to `.endl`. The adapter reads the files itself, before
-//! the child starts, and sends the child the resulting cards, so the child
-//! loads what was checked and opens none of these files. Files and sections
+//! Every manifest deck, including one with only receivers, may load circuit
+//! files with `.include <file>` (or `.inc`) and `.lib <file> <section>`.
+//! A section runs from `.lib <section>` to `.endl`. The adapter reads the files
+//! before starting the child and sends it the checked cards. Files and sections
 //! nest. Only the selected section of a library is read: what lies outside
 //! it is neither loaded nor checked. The loaded cards are one circuit with
 //! the netlist's: a file's `.subckt` scope, `.global` and `.model` cards act
@@ -206,10 +205,8 @@
 //! refuses with [`Error::UnsupportedDeckLine`] a directive that is quoted,
 //! escaped or continued or has other than these arguments, a path holding
 //! `$` or starting with `~`, a section delimiter outside a selection, and a
-//! loaded file or section whose first card is a continuation. Without
-//! generated drivers, as for a receiver-only manifest or the `Drive` path,
-//! the netlist goes to the child as it is and the child resolves its
-//! directives.
+//! loaded file or section whose first card is a continuation. On the separate
+//! [`Drive`] path, the child resolves external-file directives itself.
 //!
 //! Manifest drivers support ramps, load capacitance and every `x_policy`.
 //! Their `v_low` and `v_high` are fixed or follow the rails (below).
@@ -1441,10 +1438,11 @@ impl NgspiceEngine {
     /// its index in it, and every node is a sample column, its voltage at
     /// its index. A rail net of a supply-relative receiver that is not among
     /// them is a further column (module docs, moving inputs and thresholds).
-    /// When the adapter generates drivers, it reserves their top-level names
-    /// and loads the netlist's `.include` and `.lib` files itself, relative
-    /// paths from the process's working directory (module docs, external
-    /// files).
+    /// For every binding direction the adapter expands `.include` and `.lib`
+    /// before starting the child. Relative paths in the netlist start from
+    /// the process's working directory, and nested paths from the containing
+    /// file's directory. Generated drivers reserve their top-level names
+    /// (module docs, external files).
     /// At initialisation, driven nodes and driver rails are checked against
     /// the user's devices before the first solve. Other sample columns are
     /// checked when the child prints the first point.
@@ -1461,9 +1459,8 @@ impl NgspiceEngine {
 
     /// [`Self::from_manifest`] for a netlist whose relative `.include` and
     /// `.lib` paths are taken from `base_dir`, usually the netlist file's
-    /// directory. It applies where the adapter generates drivers: the netlist
-    /// of a receiver-only manifest goes to the child as it is, and the child
-    /// resolves its paths without `base_dir`.
+    /// directory, for every binding direction. Nested paths resolve from
+    /// the directory of the file containing the directive.
     pub fn from_manifest_in(
         program: &str,
         netlist: &str,
@@ -1607,14 +1604,10 @@ impl NgspiceEngine {
                 shown: has_timers(profile).then_some(Logic::X),
             });
         }
-        let named = nodes
-            .iter()
-            .map(AsRef::as_ref)
-            .chain(rails)
-            .collect::<Vec<_>>();
-        let checked_deck = (!pins.is_empty())
-            .then(|| manifest_deck(&include::expand(netlist, base_dir)?, &pins, &named))
-            .transpose()?;
+        let deck = include::expand(netlist, base_dir)?;
+        if !pins.is_empty() {
+            check_reserved_names(&deck, &pins, nodes.iter().map(AsRef::as_ref).chain(rails))?;
+        }
         let generated = pins
             .iter()
             .zip(outputs)
@@ -1622,7 +1615,7 @@ impl NgspiceEngine {
             .collect::<String>();
         Self::start(
             program,
-            checked_deck.as_deref().unwrap_or(netlist),
+            &deck,
             &generated,
             Coupling::Bits(Box::new(BitsDrive {
                 boundary,
@@ -3075,10 +3068,13 @@ fn claims(binding: &Binding, port: &str, bit: Option<u32>) -> bool {
     }
 }
 
-/// Validate the same cards that will be sent to the child: those of
-/// [`include::expand`], which has refused the owned lines. ngspice folds case
-/// and expands subcircuits before solving the deck.
-fn manifest_deck(expanded: &str, pins: &[Pin], nodes: &[impl AsRef<str>]) -> Result<String, Error> {
+/// Check the expanded cards and bound nodes for names reserved by the
+/// generated drivers. ngspice folds case and expands subcircuits before solving.
+fn check_reserved_names<'a>(
+    expanded: &str,
+    pins: &[Pin],
+    nodes: impl Iterator<Item = &'a str>,
+) -> Result<(), Error> {
     let reserved_nodes: Vec<String> = pins.iter().flat_map(Pin::internal_nodes).collect();
     let reserved_elements: Vec<String> = pins.iter().flat_map(Pin::elements).collect();
     let node_name = |token: &str| {
@@ -3094,18 +3090,17 @@ fn manifest_deck(expanded: &str, pins: &[Pin], nodes: &[impl AsRef<str>]) -> Res
             .find(|name| name.eq_ignore_ascii_case(token))
     };
     for node in nodes {
-        if let Some(identifier) = node_name(node.as_ref()) {
+        if let Some(identifier) = node_name(node) {
             return Err(Error::ReservedIdentifier {
                 identifier: identifier.to_owned(),
-                line: format!("analog node {}", node.as_ref()),
+                line: format!("analog node {node}"),
             });
         }
     }
 
     // The expansion left one card a line after the title's.
-    let cards: Vec<&str> = expanded.lines().skip(1).collect();
-
-    let names: Vec<String> = cards.iter().map(|line| deck_names(line)).collect();
+    let cards = expanded.lines().skip(1);
+    let names: Vec<String> = cards.clone().map(deck_names).collect();
     let models: BTreeSet<String> = names
         .iter()
         .filter_map(|line| {
@@ -3117,9 +3112,7 @@ fn manifest_deck(expanded: &str, pins: &[Pin], nodes: &[impl AsRef<str>]) -> Res
         })
         .collect();
     let mut depth = 0usize;
-    // The loader replaces the title. A blank first line still reserves it.
-    let mut deck = String::from("\n");
-    for (line, card) in cards.into_iter().zip(names) {
+    for (line, card) in cards.zip(names) {
         let keyword = card.split_whitespace().next().unwrap_or("");
         let lower = keyword.to_ascii_lowercase();
         let identifier = match lower.as_str() {
@@ -3151,10 +3144,8 @@ fn manifest_deck(expanded: &str, pins: &[Pin], nodes: &[impl AsRef<str>]) -> Res
                 line: line.to_owned(),
             });
         }
-        deck.push_str(line);
-        deck.push('\n');
     }
-    Ok(deck)
+    Ok(())
 }
 
 /// Inspect the names seen after shell quoting and escapes are removed.

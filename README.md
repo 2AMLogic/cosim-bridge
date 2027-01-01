@@ -135,14 +135,11 @@ and refuses other `inout` nets. The ngspice adapter owns the transient
 analysis, so a deck may not hold its own analysis or control block, or use
 names reserved for generated sources.
 
-A deck may use `.include FILE` and `.lib FILE SECTION`. When the manifest
-binds an output, a relative path in the
-`--spice` deck is resolved from that deck's directory, and one in an included
-file from that file's directory, whatever the working directory. With only
-`e2l` bindings the deck goes to ngspice as it is, and ngspice resolves these
-directives itself: a relative path in the deck is not taken from the deck's
-directory, so run from that directory or use absolute paths. The
-[Icarus](cosim-bridge/src/iverilog.rs) and
+For every manifest, including a receiver-only monitor, the adapter expands
+`.include FILE` and `.lib FILE SECTION` and checks the selected circuit cards
+before starting ngspice. Relative paths in the `--spice` deck resolve from the
+deck's directory. Relative paths inside a loaded file resolve from that
+file's directory. The [Icarus](cosim-bridge/src/iverilog.rs) and
 [ngspice](cosim-bridge/src/ngspice.rs) module docs detail the limits.
 
 For a foundry model library, see the opt-in

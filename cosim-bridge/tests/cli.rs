@@ -2,16 +2,20 @@
 #[allow(dead_code)]
 #[path = "common/oracle.rs"]
 mod oracle;
+#[allow(dead_code)]
+#[path = "common/rawfile.rs"]
+mod rawfile;
 
-use cosim_bridge::boundary::{Boundary, Port};
+use cosim_bridge::boundary::{Boundary, Port, PortDirection};
+use cosim_bridge::connect::Logic;
 use cosim_bridge::iverilog::{IcarusDigital, Options as IcarusOptions};
 use cosim_bridge::manifest::{Limits, Manifest};
-use cosim_bridge::ngspice::{NgspiceEngine, Options as NgspiceOptions};
-use cosim_bridge::scheduler::Coordinator;
-use cosim_bridge::trace::{RAW_FILE, SUMMARY_FILE, VCD_FILE};
+use cosim_bridge::ngspice::{Error as NgspiceError, NgspiceEngine, Options as NgspiceOptions};
+use cosim_bridge::scheduler::{AnalogEngine, Coordinator};
+use cosim_bridge::trace::{AnalogProbe, RAW_FILE, SUMMARY_FILE, VCD_FILE};
 use serde_json::{json, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
@@ -40,6 +44,11 @@ impl Fixture {
 
     fn write(&self, name: &str, text: &str) {
         fs::write(self.0.join(name), text).unwrap();
+    }
+
+    fn manifest(&self) -> Manifest {
+        let text = fs::read_to_string(self.0.join("manifest.toml")).unwrap();
+        Manifest::from_toml(&text, Limits::default()).unwrap()
     }
 
     fn cli(&self) -> Command {
@@ -261,7 +270,7 @@ fn run_publishes_repeatable_closed_loop_traces_and_counts() {
 /// The same run through the library, for the adapter's own count.
 fn library_replays(f: &Fixture) -> u64 {
     let read = |name: &str| fs::read_to_string(f.0.join(name)).unwrap();
-    let manifest = Manifest::from_toml(&read("manifest.toml"), Limits::default()).unwrap();
+    let manifest = f.manifest();
     let inventory: Value = serde_json::from_str(INVENTORY).unwrap();
     let ports: Vec<Port> = serde_json::from_value(inventory["ports"].clone()).unwrap();
     let nodes: Vec<String> = serde_json::from_value(inventory["nodes"].clone()).unwrap();
@@ -588,7 +597,7 @@ fn receiver_only(name: &str, design: &str, complement: bool) -> Fixture {
     f
 }
 
-fn monitor(f: &Fixture, out: &str) -> Command {
+fn monitor(f: &Fixture, deck: &str) -> Command {
     let mut command = f.cli();
     command.args([
         "run",
@@ -600,9 +609,9 @@ fn monitor(f: &Fixture, out: &str) -> Command {
         "--verilog",
         "design.v",
         "--spice",
-        "plant.cir",
+        deck,
         "--out",
-        out,
+        "out",
     ]);
     command
 }
@@ -658,9 +667,9 @@ fn a_receiver_only_monitor_sees_each_edge_once_and_repeats_exactly() {
 endmodule
 "#;
     let f = receiver_only("monitor", design, true);
-    let first = invoke(&mut monitor(&f, "out"), 0);
+    let first = invoke(&mut monitor(&f, "plant.cir"), 0);
     let bundle = f.bundle();
-    let second = invoke(&mut monitor(&f, "out"), 0);
+    let second = invoke(&mut monitor(&f, "plant.cir"), 0);
     assert_eq!(first.stdout, second.stdout);
     assert_eq!(bundle, f.bundle());
     let report = document(&first.stdout);
@@ -688,7 +697,7 @@ fn a_receiver_only_monitor_can_finish_at_a_settled_tick() {
         "module monitor(input sense);\n    always @(negedge sense) if ($time > 0) #13320000 $finish;\nendmodule\n",
         false,
     );
-    let report = document(&invoke(&mut monitor(&f, "out"), 0).stdout);
+    let report = document(&invoke(&mut monitor(&f, "plant.cir"), 0).stdout);
     assert_eq!(report["final_fs"], 30_000_000);
     assert_eq!(report["stop_reason"], "design_finished");
     let [vcd, raw, summary] = f.bundle();
@@ -713,7 +722,7 @@ fn a_fatal_receiver_only_monitor_publishes_no_bundle_and_reaps_both_children() {
         "module monitor(input sense);\n    always @(posedge sense) $fatal(1, \"monitor tripped\");\nendmodule\n",
         false,
     );
-    let mut command = monitor(&f, "out");
+    let mut command = monitor(&f, "plant.cir");
     watch_children(&f, &mut command, None);
     let output = invoke(&mut command, 1);
     let report = document(&output.stdout);
@@ -724,24 +733,246 @@ fn a_fatal_receiver_only_monitor_publishes_no_bundle_and_reaps_both_children() {
     assert!(!f.0.join("out").exists());
 }
 
-/// Without generated drivers the deck reaches ngspice as it is, so ngspice
-/// resolves a relative include, here from the CLI's working directory and not
-/// from the deck's.
+/// The library entry points for the single-input monitor in `receiver_only`.
+fn monitor_engine(
+    program: &str,
+    deck: &str,
+    base: Option<&Path>,
+    manifest: &Manifest,
+) -> Result<NgspiceEngine, NgspiceError> {
+    let ports = [Port {
+        name: "sense".to_owned(),
+        direction: PortDirection::Input,
+        width: 1,
+    }];
+    let nodes = ["cap"];
+    let boundary = Boundary::bind(manifest, &ports, &nodes, Limits::default()).unwrap();
+    let options = NgspiceOptions {
+        max_step_fs: manifest.precision_fs.get(),
+        stop_fs: manifest.stop_time_fs,
+        timeout: Duration::from_secs(60),
+    };
+    match base {
+        Some(dir) => {
+            NgspiceEngine::from_manifest_in(program, deck, dir, manifest, boundary, &nodes, options)
+        }
+        None => NgspiceEngine::from_manifest(program, deck, manifest, boundary, &nodes, options),
+    }
+}
+
+const MONITOR: &str = "module monitor(input sense);\nendmodule\n";
+
 #[test]
-fn a_receiver_only_include_is_resolved_by_ngspice() {
+fn receiver_only_files_are_resolved_and_checked_before_spawn() {
+    let f = receiver_only("monitor-files", MONITOR, false);
+    let manifest = f.manifest();
+    let error = |cards: &str, base| {
+        monitor_engine(
+            "cosim-bridge-no-such-program",
+            &format!("Monitor\n{cards}\n.end\n"),
+            base,
+            &manifest,
+        )
+        .expect_err("nonexistent simulator")
+    };
+    let base = Some(f.0.as_path());
+    f.write("analysis.inc", ".tran 1n 2n\n");
+    f.write(
+        "models.lib",
+        ".lib good\nR1 cap 0 1k\n.endl\n.lib bad\n.control\n.endc\n.endl\n",
+    );
+    f.write("loop.inc", ".include loop.inc\n");
+    for (cards, line) in [
+        (".include analysis.inc", ".tran 1n 2n"),
+        (".lib models.lib bad", ".control"),
+    ] {
+        assert_eq!(
+            error(cards, base),
+            NgspiceError::UnsupportedDeckLine {
+                line: line.to_owned()
+            }
+        );
+    }
+    assert!(matches!(
+        error(".lib models.lib good", base),
+        NgspiceError::Spawn { .. }
+    ));
+    assert_eq!(
+        error(".lib models.lib missing", base),
+        NgspiceError::LibrarySection {
+            path: f.0.join("models.lib").display().to_string(),
+            section: "missing".to_owned(),
+        }
+    );
+    assert!(matches!(
+        error(".include loop.inc", base),
+        NgspiceError::IncludeCycle { .. }
+    ));
+
+    // Both files exist only relative to Cargo's test working directory.
+    for cards in [
+        ".include tests/ngspice/include/shared/supply.inc",
+        ".lib tests/ngspice/include/corners.lib fast",
+    ] {
+        assert!(
+            matches!(error(cards, None), NgspiceError::Spawn { .. }),
+            "{cards}"
+        );
+        let missing = error(cards, base);
+        assert!(
+            matches!(missing, NgspiceError::IncludeFile { .. }),
+            "{cards}: {missing}"
+        );
+    }
+
+    // The 65th nested file exists, but exceeds the expansion depth limit.
+    for i in 0..64 {
+        f.write(&format!("{i}.inc"), &format!(".include {}.inc\n", i + 1));
+    }
+    f.write("64.inc", "R1 cap 0 1k\n");
+    match error(".include 0.inc", base) {
+        NgspiceError::IncludeFile { path, message } => {
+            assert_eq!(Path::new(&path), f.0.join("64.inc"));
+            assert!(message.contains("limit"), "{message}");
+        }
+        other => panic!("expected the include depth limit, got {other}"),
+    }
+}
+
+/// Batch ngspice reads the same deck with its own include and section lookup.
+fn batch_monitor(dir: &Path, deck: &str) -> rawfile::Raw {
+    fs::write(
+        dir.join("batch.cir"),
+        deck.replace(".end", ".tran 5p 50n 0 5p\n.end"),
+    )
+    .unwrap();
+    oracle::run_stage(
+        dir,
+        "ngspice",
+        &["-n", "-b", "-r", "batch.raw", "batch.cir"],
+        "batch.log",
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    rawfile::read_raw(&fs::read(dir.join("batch.raw")).unwrap(), "cap").unwrap()
+}
+
+/// The ramp's hysteretic receiver crosses high once, then low once.
+fn monitor_crossings(batch: &rawfile::Raw) -> [f64; 2] {
+    let mut edges = Vec::new();
+    let mut high = false;
+    for (time, v) in batch.times_s.windows(2).zip(batch.volts.windows(2)) {
+        let threshold = if high { 1.1 } else { 2.2 };
+        if rawfile::trips(high, v[0], v[1], threshold) {
+            let crossing = rawfile::interpolate((time[0], v[0]), (time[1], v[1]), threshold);
+            edges.push(crossing * 1e15);
+            high = !high;
+        }
+    }
+    edges.try_into().expect("one rise and one fall")
+}
+
+#[test]
+fn receiver_only_library_and_cli_traces_match_a_batch_multi_file_plant() {
     if !simulators_available() {
         return;
     }
-    let f = receiver_only(
-        "monitor-include",
-        "module monitor(input sense);\nendmodule\n",
-        false,
+    let f = receiver_only("monitor-include", MONITOR, false);
+    let manifest = f.manifest();
+    let dir = f.0.join("analog");
+    fs::create_dir_all(dir.join("parts")).unwrap();
+    let deck = "Ramp\n.lib corners.lib typ\n.include parts/plant.inc\n.end\n";
+    f.write("analog/plant.cir", deck);
+    // The selected peak also differs from the inline plant in the caller's directory.
+    f.write(
+        "analog/corners.lib",
+        ".lib low\n.param peak=0.5\n.endl\n.lib typ\n.param peak=3.0\n.endl\n",
     );
-    fs::create_dir(f.0.join("analog")).unwrap();
-    f.write("analog/plant.cir", "Ramp\n.include parts.inc\n.end\n");
-    fs::rename(f.0.join("analog/plant.cir"), f.0.join("plant.cir")).unwrap();
-    f.write("parts.inc", "V1 cap 0 PWL(0 0 10n 3.3 20n 0)\n");
-    invoke(&mut monitor(&f, "out"), 0);
+    f.write("analog/parts/plant.inc", ".include source.inc\n");
+    f.write(
+        "analog/parts/source.inc",
+        "V1 cap 0 PWL(0 0 10n {peak} 20n 0)\n",
+    );
+
+    let batch = batch_monitor(&dir, deck);
+    let [rise, fall] = monitor_crossings(&batch);
+    // The source is piecewise linear. Allow 1 µV of voltage error between
+    // batch points, including the initial ramp back to tick zero.
+    let check_sample = |time: f64, volts: f64| {
+        let hi = batch
+            .times_s
+            .partition_point(|&t| t < time)
+            .clamp(1, batch.len() - 1);
+        let lo = hi - 1;
+        let fraction = (time - batch.times_s[lo]) / (batch.times_s[hi] - batch.times_s[lo]);
+        let expected = batch.volts[lo] + fraction * (batch.volts[hi] - batch.volts[lo]);
+        assert!(
+            (volts - expected).abs() <= 1e-6,
+            "at {time} s: {volts} V, batch {expected} V"
+        );
+    };
+
+    let mut engine = monitor_engine("ngspice", deck, Some(&dir), &manifest).unwrap();
+    engine.try_initialize(&[]).unwrap();
+    assert_eq!(engine.comparator_levels(), [Logic::Zero]);
+    let mut at = 0;
+    let mut commits = vec![at];
+    for (crossing, level) in [(rise, Logic::One), (fall, Logic::Zero)] {
+        let step = engine.try_advance(at, manifest.stop_time_fs).unwrap();
+        at = step.reached_fs;
+        commits.push(at);
+        // The analog engine reports the crossing rounded up to a femtosecond.
+        assert!(
+            (at as f64 - crossing).abs() <= 1.0,
+            "{at} fs, batch {crossing} fs"
+        );
+        assert_eq!(step.crossings.len(), 1);
+        assert_eq!(engine.comparator_levels(), [level]);
+    }
+    let last = engine.try_advance(at, manifest.stop_time_fs).unwrap();
+    assert_eq!(last.reached_fs, manifest.stop_time_fs);
+    assert!(last.crossings.is_empty());
+    commits.push(last.reached_fs);
+    let mut sampled = Vec::new();
+    engine.drain_samples(|fs, values| {
+        sampled.push(fs);
+        check_sample(fs as f64 / 1e15, values[0]);
+    });
+    assert_eq!(sampled, commits);
+    engine.shutdown(Duration::from_secs(5)).unwrap();
+
+    let report = document(&invoke(&mut monitor(&f, "analog/plant.cir"), 0).stdout);
+    let [vcd, raw, summary] = f.bundle();
+    let summary: Value = serde_json::from_slice(&summary).unwrap();
+    for doc in [&report, &summary] {
+        assert_eq!(doc["final_fs"], 50_000_000);
+        assert_eq!(doc["stop_reason"], "stop_tick");
+    }
+    // The coordinator delivers each edge at the first 20 ps grid tick at or
+    // after the batch crossing. The VCD also holds the power-on X.
+    let grid = manifest.precision_fs.get();
+    let delivered = |fs: f64| (fs / grid as f64).ceil() as u64 * grid;
+    assert_eq!(
+        vcd_changes(std::str::from_utf8(&vcd).unwrap(), "sense"),
+        [
+            (0, 'x'),
+            (0, '0'),
+            (delivered(rise), '1'),
+            (delivered(fall), '0')
+        ],
+    );
+    let cap = rawfile::read_raw(&raw, "cap").unwrap();
+    assert_eq!(summary["raw"]["point_count"], cap.len());
+    assert_eq!(
+        cap.len() as u64,
+        summary["step_count"].as_u64().unwrap() + 1
+    );
+    assert_eq!(cap.at_tick(0).unwrap(), 0.0);
+    assert!((cap.at_tick(10_000_000).unwrap() - 3.0).abs() <= 1e-6);
+    assert_eq!(cap.at_tick(manifest.stop_time_fs).unwrap(), 0.0);
+    for (time, volts) in cap.times_s.into_iter().zip(cap.volts) {
+        check_sample(time, volts);
+    }
 }
 
 #[test]

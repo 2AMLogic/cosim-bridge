@@ -218,6 +218,26 @@ fn reject_renamed_variable(ascii: &Bundle, summary: &Value) {
     fs::remove_dir_all(copy).unwrap();
 }
 
+fn publish(run: &Run, encoding: RawEncoding) -> Bundle {
+    let name = format!("wavequery-{encoding:?}");
+    bundle(run, &name, Timescale::Femtosecond, encoding)
+}
+
+#[test]
+fn overlapping_queries_keep_their_own_logs() {
+    let run = simulate(false);
+    let first = publish(&run, RawEncoding::Ascii);
+    let log = "wq-slice-trace.raw.log";
+    let truncated = r#"{"truncated":true}"#;
+    fs::write(first.dir.join(log), truncated).unwrap();
+
+    // A second run finishes between the first child's write and run_stage
+    // reopening its log by path.
+    let second = publish(&run, RawEncoding::Ascii);
+    fs::write(second.dir.join(log), r#"{"truncated":false}"#).unwrap();
+    assert_eq!(fs::read_to_string(first.dir.join(log)).unwrap(), truncated);
+}
+
 #[test]
 fn reads_both_trace_bundles_at_every_solution_point() {
     if oracle::probe("wq", &["--help"], TIMEOUT).unwrap().is_none() {
@@ -230,8 +250,7 @@ fn reads_both_trace_bundles_at_every_solution_point() {
 
     let run = simulate(false);
     for encoding in [RawEncoding::Ascii, RawEncoding::Binary] {
-        let name = format!("wavequery-{encoding:?}");
-        let bundle = bundle(&run, &name, Timescale::Femtosecond, encoding);
+        let bundle = publish(&run, encoding);
         let summary: Value = serde_json::from_str(&bundle.json).unwrap();
         assert_eq!(summary["schema_version"], 3);
         assert_eq!(summary["final_fs"], STOP_FS);

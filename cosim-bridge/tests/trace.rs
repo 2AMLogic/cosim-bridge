@@ -473,8 +473,18 @@ struct Bundle {
     json: String,
 }
 
+impl Drop for Bundle {
+    fn drop(&mut self) {
+        // Keep the files and oracle logs for diagnosis on failure.
+        if !std::thread::panicking() {
+            fs::remove_dir_all(&self.dir).unwrap();
+        }
+    }
+}
+
 fn bundle(run: &Run, name: &str, timescale: Timescale, raw_encoding: RawEncoding) -> Bundle {
-    let dir = bundle_dir(name);
+    // A reader may still be querying a previous bundle with the same name.
+    let dir = unique_dir("trace", name);
     let options = BundleOptions {
         timescale,
         raw_encoding,

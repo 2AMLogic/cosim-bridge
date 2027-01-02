@@ -15,10 +15,8 @@ runs ([`README.md` §Correctness](README.md#correctness)). That is the target,
 not the present state: [Where it stands](#where-it-stands) records how much of
 it runs today.
 
-Status as of 2026-12-28, `main` @ `c50a4bc`, with the `ngspice` checks of #82
-and #88, the Icarus Verilog check of #85, the Icarus Verilog adapter of #90,
-the `ngspice` adapter of #91, the two together of #108, and manifest binding
-for the `ngspice` adapter from #109 applied.
+Status as of 2027-01-02, reviewed against `origin/main` at
+`8ac7eae90ce81417042a7fc173a3f263c9ff34ba`.
 This file orders the work. It is not the evidence: the plan of record is
 [`README.md`](README.md), the licence rules are in
 [`CONTRIBUTING.md`](CONTRIBUTING.md), and the proof that something works is the
@@ -101,6 +99,18 @@ The README plan has five items. Against them:
   form and bound as the Rust inverter), a register's sampling edge, a pulse
   between poll points, four states and bit order through the manifest
   binder, byte-identical bundles, and every failure.
+  Polling stays: a probe of Icarus 12.0 and 13.0 found that the VPI
+  next-time callback fires only as `vvp` enters the next time slot, too late
+  for the coordinator to choose its horizon, so the adapter still offers
+  lattice ticks (#136,
+  [`docs/notes/iverilog-next-time.md`](docs/notes/iverilog-next-time.md)).
+  An `inout` port can be bound as `bidir` when each bit of its net has at
+  most one driver, of default strength; other `inout` nets are refused
+  (#128, [`cosim-bridge/tests/iverilog_bidir.rs`](cosim-bridge/tests/iverilog_bidir.rs)).
+  A design with inputs only, such as a monitor behind `e2l` receivers, runs
+  too (#154, `an_input_only_design_settles_with_no_outputs` in
+  `iverilog_engine.rs`).
+
   Since #91, `cosim_bridge::ngspice` is an `AnalogEngine` over one external
   `ngspice` child driven over pipes: a user's netlist takes the boundary
   outputs as an ideal source, watched nodes become comparators with
@@ -132,7 +142,22 @@ The README plan has five items. Against them:
   wakeups (#115). When it generates drivers the adapter reserves their
   top-level names and expands the deck's `.include` and `.lib` files itself,
   checking the cards it sends the child (#129,
-  `cosim-bridge/tests/ngspice_include.rs`). The required manifest cases in `ngspice_engine.rs` cover
+  `cosim-bridge/tests/ngspice_include.rs`). Receiver-only manifests get the
+  same expansion and checks before `ngspice` starts (#157,
+  `receiver_only_files_are_resolved_and_checked_before_spawn` in
+  [`cosim-bridge/tests/cli.rs`](cosim-bridge/tests/cli.rs)). A generated
+  driver on a node the user's circuit lacks fails with
+  `ngspice_unknown_node`, even if the inventory repeats the misspelling
+  (#149, `a_drive_misspelled_in_both_manifest_and_inventory_publishes_no_bundle`
+  in the same file).
+  Driver levels can also be supply-relative and follow the solved rails
+  (#135, `a_held_high_follows_its_own_rails_as_closed_form_and_switches_do` in
+  [`cosim-bridge/tests/ngspice_supply_drivers.rs`](cosim-bridge/tests/ngspice_supply_drivers.rs)).
+  By default such a driver only senses the rails; opt-in `rail_current`
+  makes it draw its output current from them (#144,
+  `the_output_current_is_split_between_the_rails_by_its_direction` and
+  `a_cycle_takes_the_load_charge_from_the_supply` in the same file).
+  The required manifest cases in `ngspice_engine.rs` cover
   two switched RC nodes through the coordinator with a descending and an ascending bit
   slice, two drivers of unequal resistance on one node with a
   crossing-triggered replay after both changed, a node released through its
@@ -140,6 +165,7 @@ The README plan has five items. Against them:
   tri-state contention, bidirectional receiver timers and the low-at-equality
   rule. `cosim-bridge/tests/ngspice_ramps.rs` checks the ramps and load
   capacitance.
+
   Since #108, the two external engines run together under the
   coordinator ([`cosim-bridge/tests/both_engines.rs`](cosim-bridge/tests/both_engines.rs),
   required in CI like the adapters' own files): a SAR converter's loop
@@ -149,8 +175,24 @@ The README plan has five items. Against them:
   either side of a decision threshold included; two runs give
   byte-identical bundles; and a netlist that cannot converge, a `$fatal`
   in the Verilog and a `$finish` between settled ticks end the run with
-  their typed outcomes, neither child process left. No
-  adapter exists for `iapyx` or `capsaicin`, and no issue for them.
+  their typed outcomes, neither child process left.
+
+  The native runner puts both adapters behind two commands: `check`
+  validates a manifest with bounded JSON diagnostics, and `run` couples
+  Icarus Verilog and `ngspice` and publishes a trace bundle on success
+  (#126, `check_is_standalone_and_its_diagnostics_are_bounded` and
+  `run_publishes_repeatable_closed_loop_traces_and_counts` in
+  [`cosim-bridge/tests/cli.rs`](cosim-bridge/tests/cli.rs)). Its report
+  counts history replays, each of which costs the whole run so far;
+  [`docs/notes/run-length-cost.md`](docs/notes/run-length-cost.md) records
+  the variants measured, their conditions, and why replay batching still
+  pauses at every landing (#142). An opt-in example closes a
+  transistor-level SKY130 relaxation oscillator through a Verilog controller
+  and compares it with a standalone `ngspice` run; it needs a local PDK and
+  CI does not run it (#141,
+  [`cosim-bridge/examples/sky130_relaxation/`](cosim-bridge/examples/sky130_relaxation/README.md)).
+
+  No adapter exists for `iapyx` or `capsaicin`, and no issue for them.
   `cosim-bridge-wasm` binds manifests to an in-crate test plant for the browser
   workbench in [`site/`](site/); it is not one either.
 - **Item 5, trace multiplexer: done.** `cosim_bridge::trace` records a
@@ -158,10 +200,11 @@ The README plan has five items. Against them:
   under a versioned sidecar schema (#35, closed), taking its signal names from
   the binder's table (#42).
 
-Two things on `main` lag this state and should be read with care:
+Limits to keep in mind when reading this state:
 
-- [`cosim-bridge/Cargo.toml`](cosim-bridge/Cargo.toml) still describes the
-  crate as a placeholder with no functionality, at version `0.0.0`.
+- The workspace is at version `0.0.0`
+  ([`Cargo.toml`](Cargo.toml)); what makes a first release is open
+  question 5 below.
 - The differential checks CI exercises are the three switched-RC fixtures
   and the relaxation oscillator against `ngspice` (#82, #88), two
   bidirectional pins on a shared open-drain and tri-state node against
@@ -169,16 +212,21 @@ Two things on `main` lag this state and should be read with care:
   coordinator against Icarus Verilog (#85), and, since #108, a closed-loop
   SAR converter with its controller in Icarus Verilog and its plant in
   `ngspice`, against the closed form; the adapters' own files (#90, #91)
-  check each against the closed form with a Rust stand-in on the other side. The rawfile
+  check each against the closed form with a Rust stand-in on the other side.
+  The other
+  `cosim-bridge/tests/` files named under item 4 add their own comparisons. The rawfile
   read-back in `tests/trace.rs` runs on CI's `ngspice` but is not required
-  there. [`docs/specs/`](docs/specs/README.md) holds no specification yet,
-  and the `docs/sources.md` that `CONTRIBUTING.md` names does not exist.
+  there. [`docs/specs/`](docs/specs/README.md) holds no specification yet.
+  A future spec-route pull request would add one there, with its source
+  register in `docs/sources.md`
+  ([`CONTRIBUTING.md` §The spec route](CONTRIBUTING.md#the-spec-route-for-copyleft-sources)).
 
 ## Now
 
-#110, the bidirectional connect module checked against `ngspice`, is in
-review with its pull request: the comparison, its negative controls and this
-file recording it.
+- **Plan item 5, an external check of the trace bundle:** #160, approved and
+  not started at this review, adds a required CI test that reads the
+  published bundles through the `wavequery` command line and compares them
+  with the recorder.
 
 ## Next
 
@@ -193,10 +241,8 @@ file recording it.
 
 ## Later
 
-Nothing is scheduled after plan item 4. The switched-RC, relaxation
-oscillator and Icarus Verilog comparisons are the required differential
-gates; open question 3 below decides whether the other oracles follow them
-before plan item 4.
+Nothing is scheduled after plan item 4. Open question 3 below decides whether
+the `ngspice` rawfile read-back joins the required differential gates.
 
 ## Blocked and waiting
 
@@ -228,4 +274,4 @@ Only what the repository already rules out:
 2. Plan item 4: the black-box adapters are Icarus Verilog (#90) and `ngspice` (#91). Which of `iapyx` and `capsaicin` comes first, in-process or IPC?
 3. Settled by #82, #85 and #88: CI builds the pinned ngspice-47 from its release tarball, installs `iverilog`, and requires the three switched-RC comparisons and the relaxation oscillator's against the former and the receiver comparison against the latter, so both oracles the README names run as required gates. #88 moved CI to the oscillator's pin, ngspice-47, rather than the pin to the distribution's ngspice-42, which chatters on that deck. Still open: whether the rawfile read-back in `tests/trace.rs` becomes required too.
 4. Settled for the [native runner](README.md#command-line-runner) in #126. With both black-box adapters in place, `cosim-bridge check` validates a partition manifest and `cosim-bridge run` runs it through Icarus Verilog and ngspice and publishes the trace bundle. The decision covers these two commands.
-5. The crate is at version `0.0.0` and its manifest still calls it a placeholder release. What state of the plan constitutes a first published release?
+5. The workspace is at version `0.0.0`. What state of the plan constitutes a first published release?

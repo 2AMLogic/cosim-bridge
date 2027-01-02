@@ -1,16 +1,19 @@
 //! End-to-end trace bundle. A logic-to-electrical driver charges a capacitor
 //! that an electrical-to-logic receiver watches, with both engines behind the
-//! trace recorders and the real coordinator between them. Each test reads the
-//! files back with a minimal reader of its own and derives what it expects
+//! trace recorders and the real coordinator between them. The tests read the
+//! files back with minimal readers and derive their expectations
 //! from the circuit: the driver's ramp corners from the source voltage in the
 //! rawfile, the receiver's crossings from the node voltage in the rawfile,
-//! and the digital events from the VCD file.
+//! and the digital events from the VCD file. The wavequery comparison checks
+//! the external reader against the recorders directly.
 
 // The required ngspice guard is not used here: the read-back skips without
 // the flag.
 #[allow(dead_code)]
 #[path = "common/oracle.rs"]
 mod oracle;
+#[path = "trace/wavequery.rs"]
+mod wavequery;
 
 use cosim_bridge::connect::e2l::{self, E2lReceiver, Sample, Threshold};
 use cosim_bridge::connect::l2e::{self, L2eDriver, XPolicy};
@@ -463,14 +466,25 @@ fn bundle_dir(name: &str) -> PathBuf {
 }
 
 struct Bundle {
+    dir: PathBuf,
     summary: Summary,
     vcd: Vec<u8>,
     raw: Vec<u8>,
     json: String,
 }
 
+impl Drop for Bundle {
+    fn drop(&mut self) {
+        // Keep the files and oracle logs for diagnosis on failure.
+        if !std::thread::panicking() {
+            fs::remove_dir_all(&self.dir).unwrap();
+        }
+    }
+}
+
 fn bundle(run: &Run, name: &str, timescale: Timescale, raw_encoding: RawEncoding) -> Bundle {
-    let dir = bundle_dir(name);
+    // A reader may still be querying a previous bundle with the same name.
+    let dir = unique_dir("trace", name);
     let options = BundleOptions {
         timescale,
         raw_encoding,
@@ -495,6 +509,7 @@ fn bundle(run: &Run, name: &str, timescale: Timescale, raw_encoding: RawEncoding
         vcd: fs::read(dir.join(VCD_FILE)).unwrap(),
         raw: fs::read(dir.join(RAW_FILE)).unwrap(),
         json: fs::read_to_string(dir.join(SUMMARY_FILE)).unwrap(),
+        dir,
     }
 }
 
@@ -962,18 +977,19 @@ fn ascii_and_binary_rawfiles_read_back_to_the_same_values() {
     }
 }
 
+fn logic_text(bits: &[Logic]) -> String {
+    bits.iter()
+        .map(|bit| match bit {
+            Logic::Zero => '0',
+            Logic::One => '1',
+            Logic::X => 'x',
+            Logic::Z => 'z',
+        })
+        .collect()
+}
+
 #[test]
 fn the_traces_read_back_to_what_their_files_write() {
-    let text = |bits: &[Logic]| {
-        bits.iter()
-            .map(|bit| match bit {
-                Logic::Zero => '0',
-                Logic::One => '1',
-                Logic::X => 'x',
-                Logic::Z => 'z',
-            })
-            .collect::<String>()
-    };
     for (timescale, speculative) in [
         (Timescale::Femtosecond, false),
         (Timescale::Picosecond, true),
@@ -1010,7 +1026,7 @@ fn the_traces_read_back_to_what_their_files_write() {
         let trace: Vec<(u64, usize, String)> = run
             .digital
             .values()
-            .map(|(tick_fs, index, value)| (timescale.timestamp(tick_fs), index, text(value)))
+            .map(|(tick_fs, index, value)| (timescale.timestamp(tick_fs), index, logic_text(value)))
             .collect();
         assert_eq!(
             trace.len(),

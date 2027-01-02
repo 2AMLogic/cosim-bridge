@@ -55,6 +55,7 @@ jobs:
       # release never reuses an old build.
       NGSPICE_VERSION: "47"
       NGSPICE_SHA256: "894e649651f1838a14095e5a5439e7d3aa63e87ede14d283173fda4fcdef675f"
+      WAVEQUERY_REV: "b6fb5578fb1e06ee64b49f0f629a73aa075d37df"
     steps:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain
@@ -74,19 +75,33 @@ jobs:
         run: scripts/install-ngspice.sh "$RUNNER_TEMP/ngspice"
       - name: Put the pinned ngspice on the path
         run: echo "$RUNNER_TEMP/ngspice/bin" >> "$GITHUB_PATH"
+      - name: Cache the pinned wavequery CLI
+        id: wavequery
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/wavequery/bin/wq
+          key: wq-${{ env.WAVEQUERY_REV }}-${{ runner.arch }}
+      - name: Install the pinned wavequery CLI
+        if: steps.wavequery.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked --git https://github.com/2AMLogic/wavequery.git \
+            --rev "$WAVEQUERY_REV" --root "$RUNNER_TEMP/wavequery" --bin wq wavequery
+      - name: Put the pinned wq on the path
+        run: echo "$RUNNER_TEMP/wavequery/bin" >> "$GITHUB_PATH"
       - name: Show the oracles' versions
         run: |
           ngspice --version
           iverilog -V
-      # The comparisons against ngspice and Icarus Verilog, and the live
-      # ngspice engine, skip where the programs are not installed; here they
-      # are required, so a missing one fails the job. The comparisons print
+          echo "wavequery revision $WAVEQUERY_REV"
+      # The comparisons skip locally where the programs are missing.
+      # Here a missing oracle fails the job. The comparisons print
       # their measurements, and --nocapture lets them reach the job log.
       - name: Test, with the oracle comparisons required
         run: cargo test --workspace -- --nocapture
         env:
           COSIM_BRIDGE_REQUIRE_NGSPICE: "1"
           COSIM_BRIDGE_REQUIRE_IVERILOG: "1"
+          COSIM_BRIDGE_REQUIRE_WQ: "1"
       # `cargo test` builds an example and does not run it. This one exits
       # nonzero when the run or its check of the period fails.
       - name: Run the quick-start example

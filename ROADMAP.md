@@ -223,10 +223,10 @@ Limits to keep in mind when reading this state:
 
 ## Now
 
-- **Plan item 5, an external check of the trace bundle:** #160, approved and
-  not started at this review, adds a required CI test that reads the
-  published bundles through the `wavequery` command line and compares them
-  with the recorder.
+- **Plan item 5, an external check of the trace bundle:** #160, in
+  progress at this review, adds a required CI test that reads the published
+  bundles through the `wavequery` command line and compares them with the
+  recorder.
 
 ## Next
 

@@ -183,8 +183,7 @@ impl Stream {
     ) -> io::Result<()> {
         digital.write_changes(&mut self.vcd, self.options.timescale, &mut self.timestamp)?;
         self.changes += digital.change_count() as u64;
-        digital.changes.clear();
-        digital.values.clear();
+        digital.discard_written_changes();
 
         // Keep only the last revision of the newest sample. A later
         // initialisation settle at this tick may report it again. A fresh

@@ -399,8 +399,10 @@ pub struct SignalId(usize);
 #[derive(Debug, Clone)]
 struct Signal {
     name: String,
+    /// Value at tick zero, or at the last flush when streaming.
     initial: Vec<Logic>,
-    current: Vec<Logic>,
+    /// Start of the latest change in `DigitalTrace.values`, if any.
+    current_start: Option<usize>,
 }
 
 /// Named four-state signals and their value changes in recording order.
@@ -436,7 +438,7 @@ impl DigitalTrace {
         self.signals.push(Signal {
             name: name.to_owned(),
             initial: initial.to_vec(),
-            current: initial.to_vec(),
+            current_start: None,
         });
         Ok(SignalId(self.signals.len() - 1))
     }
@@ -449,10 +451,11 @@ impl DigitalTrace {
         let Some(record) = self.signals.get_mut(signal.0) else {
             return Err(Error::UnknownSignal(signal.0));
         };
-        if value.len() != record.current.len() {
+        let width = record.initial.len();
+        if value.len() != width {
             return Err(Error::WidthMismatch {
                 what: format!("signal {}", record.name),
-                expected: record.current.len(),
+                expected: width,
                 found: value.len(),
             });
         }
@@ -462,13 +465,32 @@ impl DigitalTrace {
                 last_fs: self.last_fs,
             });
         }
-        if record.current != value {
-            record.current.copy_from_slice(value);
+        let current = match record.current_start {
+            Some(start) => &self.values[start..start + width],
+            None => &record.initial,
+        };
+        if current != value {
+            record.current_start = Some(self.values.len());
             self.changes.push((tick_fs, signal.0));
             self.values.extend_from_slice(value);
             self.last_fs = tick_fs;
         }
         Ok(())
+    }
+
+    /// The streaming writer has already emitted the header and these changes.
+    /// Carry each changed signal's final value into the next interval once.
+    fn discard_written_changes(&mut self) {
+        for (_, index) in self.changes.drain(..) {
+            let signal = &mut self.signals[index];
+            if let Some(start) = signal.current_start.take() {
+                let width = signal.initial.len();
+                signal
+                    .initial
+                    .copy_from_slice(&self.values[start..start + width]);
+            }
+        }
+        self.values.clear();
     }
 
     /// Number of declared signals.
@@ -1434,6 +1456,84 @@ mod tests {
              z\"\n\
              #3000\n"
         );
+    }
+
+    #[test]
+    fn interleaved_changes_compare_each_signal_with_its_last_accepted_value() {
+        use Logic::{One, Zero, X, Z};
+
+        let mut trace = DigitalTrace::new();
+        let idle = &[X, Z, Zero, One][..];
+        let driven = &[One, Zero, Z, X][..];
+        let bus = trace.add_signal("bus", idle).unwrap();
+        let clk = trace.add_signal("clk", &[Zero]).unwrap();
+        trace.change(1, bus, idle).unwrap();
+        trace.change(2, bus, driven).unwrap();
+        trace.change(2, clk, &[One]).unwrap();
+        trace.change(2, bus, driven).unwrap();
+        assert!(matches!(
+            trace.change(1, bus, idle),
+            Err(Error::OutOfOrder {
+                tick_fs: 1,
+                last_fs: 2
+            })
+        ));
+        trace.change(2, bus, idle).unwrap();
+        trace.change(3, clk, &[One]).unwrap();
+        trace.change(3, bus, idle).unwrap();
+        assert_eq!(trace.last_fs(), 2);
+        trace.change(3, bus, driven).unwrap();
+
+        assert_eq!(trace.change_count(), 4);
+        assert_eq!(
+            trace.values().collect::<Vec<_>>(),
+            [
+                (0, 0, idle),
+                (0, 1, &[Zero]),
+                (2, 0, driven),
+                (2, 1, &[One]),
+                (2, 0, idle),
+                (3, 0, driven),
+            ]
+        );
+        assert_eq!(
+            vcd(&trace, Timescale::Femtosecond, 3),
+            "$version cosim-bridge trace $end\n\
+             $timescale 1fs $end\n\
+             $scope module cosim $end\n\
+             $var wire 4 ! bus [3:0] $end\n\
+             $var wire 1 \" clk $end\n\
+             $upscope $end\n\
+             $enddefinitions $end\n\
+             #0\n\
+             $dumpvars\n\
+             bxz01 !\n\
+             0\"\n\
+             $end\n\
+             #2\n\
+             b10zx !\n\
+             1\"\n\
+             bxz01 !\n\
+             #3\n\
+             b10zx !\n"
+        );
+    }
+
+    #[test]
+    fn a_streaming_flush_keeps_the_last_of_several_same_tick_changes() {
+        use Logic::{One, Zero, X, Z};
+
+        let mut trace = DigitalTrace::new();
+        let bus = trace.add_signal("bus", &[X, X]).unwrap();
+        trace.change(5, bus, &[One, Zero]).unwrap();
+        trace.change(5, bus, &[Zero, Z]).unwrap();
+        trace.discard_written_changes();
+
+        trace.change(6, bus, &[Zero, Z]).unwrap();
+        assert_eq!(trace.change_count(), 0);
+        assert_eq!(trace.last_fs(), 5);
+        trace.change(6, bus, &[One, Zero]).unwrap();
+        assert_eq!(trace.change_count(), 1);
     }
 
     #[test]

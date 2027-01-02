@@ -877,11 +877,12 @@ impl RawPoints {
             }
             match encoding {
                 RawEncoding::Ascii => {
+                    // wq expects the next point's index immediately after
+                    // this point's last variable, with no blank separator.
                     writeln!(out, "{}\t{time:.16e}", self.count)?;
                     for value in values {
                         writeln!(out, "\t{value:.16e}")?;
                     }
-                    writeln!(out)?;
                 }
                 RawEncoding::Binary => {
                     out.write_all(&time.to_le_bytes())?;
@@ -1562,11 +1563,9 @@ mod tests {
              0\t0.0000000000000000e0\n\
              \t0.0000000000000000e0\n\
              \t-0.0000000000000000e0\n\
-             \n\
              1\t1.5000000000000001e-12\n\
              \t1.2500000000000000e0\n\
-             \t1.0000000000000000e-3\n\
-             \n"
+             \t1.0000000000000000e-3\n"
         );
     }
 
@@ -1595,7 +1594,6 @@ mod tests {
         // Each point's first field is "<index>\t<time>"; drop the index.
         let parsed: Vec<f64> = text
             .lines()
-            .filter(|line| !line.is_empty())
             .map(|line| line.rsplit('\t').next().unwrap().parse().unwrap())
             .collect();
         let expected = [0.0, 0.1, -2.5e-6, 1.0e-15, 0.1 + 0.2, f64::MIN_POSITIVE];

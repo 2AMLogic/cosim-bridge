@@ -157,6 +157,12 @@ The README plan has five items. Against them:
   coordinator run and writes a `(trace.vcd, trace.raw, summary.json)` bundle
   under a versioned sidecar schema (#35, closed), taking its signal names from
   the binder's table (#42).
+  CI requires [the switched-RC trace comparison](cosim-bridge/tests/trace/wavequery.rs)
+  with the external `wq` CLI from [wavequery at `b6fb5578fb1e06ee64b49f0f629a73aa075d37df`](https://github.com/2AMLogic/wavequery/commit/b6fb5578fb1e06ee64b49f0f629a73aa075d37df)
+  (#160). It checks the signal declarations and sidecar counts, then compares
+  the digital values and both node voltages with the recorders at every
+  solution point, including every coordinator landing, for ASCII and binary
+  rawfiles.
 
 Two things on `main` lag this state and should be read with care:
 
